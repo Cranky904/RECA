@@ -26,6 +26,7 @@ thread_local! { static COMPOSER_MODEL_RECT: std::cell::Cell<Option<Rect>> = cons
 thread_local! { static LAST_POPUP_RECT: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) }; }
 thread_local! { static TAB_HOVER_RECT: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) }; }
 thread_local! { static RENDERING_OVERLAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+thread_local! { static SETTINGS_CONTENT_RECT: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) }; }
 
 #[derive(Default)]
 pub struct RenderArtifacts {
@@ -52,6 +53,7 @@ pub struct RenderArtifacts {
     pub conversation_viewport_height: usize,
     pub conversation_text_rows: Vec<SelectableTextRow>,
     pub overlay_rows: Vec<(Rect, usize)>,
+    pub settings_nav_regions: Vec<(Rect, usize)>,
     pub memory_card_regions: Vec<(Rect, usize)>,
     pub memory_node_regions: Vec<(Rect, usize)>,
     pub memory_map_rect: Option<Rect>,
@@ -66,7 +68,6 @@ pub struct RenderArtifacts {
     pub composer_reasoning: Option<Rect>,
     pub composer_search: Option<Rect>,
     pub modal_rect: Option<Rect>,
-    pub changelog_max_scroll: u16,
     pub audio_regions: Vec<(Rect, uuid::Uuid)>,
     pub work_mode_switches: Vec<(Rect, String)>,
 }
@@ -1091,7 +1092,26 @@ fn render_overlay(
     let was_rendering_overlay = RENDERING_OVERLAY.with(std::cell::Cell::get);
     RENDERING_OVERLAY.with(|value| value.set(true));
     LAST_POPUP_RECT.with(|rect| rect.set(None));
+    artifacts.settings_nav_regions.clear();
     PICKER_ANCHOR.with(|anchor| anchor.set(overlay == Overlay::Models));
+    let settings_content = if matches!(
+        overlay,
+        Overlay::Settings
+            | Overlay::Preferences
+            | Overlay::Appearance
+            | Overlay::ApiKey
+            | Overlay::ModelSettings
+            | Overlay::Presets
+            | Overlay::Memories
+            | Overlay::Recall
+            | Overlay::SearchSettings
+            | Overlay::Keybinds
+    ) {
+        render_settings_shell(frame, app, theme, overlay, artifacts)
+    } else {
+        None
+    };
+    SETTINGS_CONTENT_RECT.with(|rect| rect.set(settings_content));
     match overlay {
         Overlay::None => {}
         Overlay::Chats => render_chats(frame, app, theme),
@@ -1123,12 +1143,12 @@ fn render_overlay(
         Overlay::CodeSavePath => render_code_save_path(frame, app, theme),
         Overlay::CodeRunConfirm => render_code_run_confirm(frame, app, theme),
         Overlay::CodeRunOutput => render_code_run_output(frame, app, theme),
-        Overlay::Changelog => render_changelog(frame, app, theme, artifacts),
         Overlay::Keybinds => render_keybinds(frame, app, theme, artifacts),
         Overlay::KeybindConflict => render_keybind_conflict(frame, app, theme),
         Overlay::Select => render_select(frame, app, theme, artifacts),
         Overlay::WorkToolDetail => render_work_tool_detail(frame, app, theme, artifacts),
     }
+    SETTINGS_CONTENT_RECT.with(|rect| rect.set(None));
     PICKER_ANCHOR.with(|anchor| anchor.set(false));
     RENDERING_OVERLAY.with(|value| value.set(was_rendering_overlay));
 }
@@ -3690,6 +3710,10 @@ fn money(value: f64, currency: crate::theme::CostCurrency) -> String {
     }
 }
 fn popup(frame: &Frame, width: u16, height: u16) -> Rect {
+    if let Some(area) = SETTINGS_CONTENT_RECT.with(std::cell::Cell::get) {
+        LAST_POPUP_RECT.with(|rect| rect.set(Some(area)));
+        return area;
+    }
     let scale = MODAL_SCALE.with(std::cell::Cell::get).clamp(0.9, 1.0);
     let final_width = width.min(frame.area().width.saturating_sub(2));
     let final_height = height.min(frame.area().height.saturating_sub(2));
@@ -3763,6 +3787,9 @@ fn popup_above(frame: &Frame, width: u16, height: u16, anchor: Option<Rect>) -> 
 }
 
 fn popup_block<'a>(title: &'a str, t: &Theme) -> Block<'a> {
+    if SETTINGS_CONTENT_RECT.with(std::cell::Cell::get).is_some() {
+        return Block::default().style(Style::default().bg(t.background));
+    }
     let emphasis = MODAL_SCALE.with(std::cell::Cell::get);
     let pulse = SUCCESS_PULSE.with(std::cell::Cell::get);
     Block::default()
@@ -3897,78 +3924,205 @@ fn render_help(frame: &mut Frame, app: &App, t: &Theme) {
     );
 }
 
-const CHANGELOG: &str = include_str!("../CHANGELOG.md");
-
-fn render_changelog(frame: &mut Frame, app: &App, t: &Theme, artifacts: &mut RenderArtifacts) {
-    let area = popup(frame, 76, 28);
-    frame.render_widget(Clear, area);
-    let block = popup_block(crate::i18n::tr(app.language, "Changelog"), t);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    let content_area = Rect::new(
-        inner.x,
-        inner.y,
-        inner.width.saturating_sub(1).max(1),
-        inner.height,
-    );
-    let rendered = markdown::render_structured(CHANGELOG, t, content_area.width);
-    let content_length = rendered.lines.len();
-    let max_scroll = content_length.saturating_sub(content_area.height as usize);
-    artifacts.changelog_max_scroll = max_scroll.min(u16::MAX as usize) as u16;
-    let scroll = app.changelog_scroll.min(artifacts.changelog_max_scroll);
-    frame.render_widget(
-        Paragraph::new(rendered.lines)
-            .scroll((scroll, 0))
-            .style(Style::default().fg(t.text)),
-        content_area,
-    );
-
-    if max_scroll > 0 {
-        let mut state = ScrollbarState::new(content_length)
-            .position(scroll as usize)
-            .viewport_content_length(content_area.height as usize);
-        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-            .thumb_symbol("█")
-            .track_symbol(Some("│"))
-            .begin_symbol(None)
-            .end_symbol(None)
-            .thumb_style(t.accent)
-            .track_style(t.surface_high);
-        frame.render_stateful_widget(
-            scrollbar,
-            Rect::new(inner.right().saturating_sub(1), inner.y, 1, inner.height),
-            &mut state,
-        );
-    }
-}
-
-#[cfg(test)]
-fn settings_label(icons: Icons, label: &str) -> String {
-    let semantic = match label {
-        "Provider" => icons.provider_settings(),
-        "Models" => icons.models(),
-        "Presets" => icons.presets(),
-        "Appearance" => icons.settings(),
-        "Memory" => icons.memory(),
-        "Recall" => icons.recall(),
-        "Keybinds" => icons.settings(),
-        "Search" => icons.search(),
-        "Changelog" => icons.changelog(),
-        _ => "",
-    };
-    icons.decorate(semantic, label)
-}
-
 fn pad_display(text: &str, width: usize) -> String {
     format!("{text}{}", " ".repeat(width.saturating_sub(text.width())))
 }
 
+fn settings_nav_index(overlay: Overlay, selection: usize) -> usize {
+    match overlay {
+        Overlay::Settings => selection.min(5),
+        Overlay::ApiKey => 0,
+        Overlay::ModelSettings => 1,
+        Overlay::Appearance => 2,
+        Overlay::Preferences | Overlay::SearchSettings | Overlay::Recall | Overlay::Keybinds => 3,
+        Overlay::Presets => 4,
+        Overlay::Memories => 5,
+        _ => 0,
+    }
+}
+
+fn settings_page_title(overlay: Overlay, selection: usize) -> &'static str {
+    match overlay {
+        Overlay::Settings => [
+            "Provider",
+            "Models",
+            "Appearance",
+            "Preferences",
+            "Presets",
+            "Memory",
+        ][selection.min(5)],
+        Overlay::ApiKey => "Provider",
+        Overlay::ModelSettings => "Models",
+        Overlay::Appearance => "Appearance",
+        Overlay::Preferences => "Preferences",
+        Overlay::SearchSettings => "Search",
+        Overlay::Recall => "Recall",
+        Overlay::Keybinds => "Keybinds",
+        Overlay::Presets => "Presets",
+        Overlay::Memories => "Memory",
+        _ => "Settings",
+    }
+}
+
+fn render_settings_shell(
+    frame: &mut Frame,
+    app: &App,
+    t: &Theme,
+    overlay: Overlay,
+    artifacts: &mut RenderArtifacts,
+) -> Option<Rect> {
+    let screen = frame.area();
+    if screen.width < 96 || screen.height < 25 {
+        return None;
+    }
+    let area = screen.inner(Margin {
+        horizontal: 1,
+        vertical: 1,
+    });
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(t.surface_high))
+            .style(Style::default().bg(t.background)),
+        area,
+    );
+    let nav_width = (area.width / 3).clamp(23, 34);
+    let right = app.theme_config.conversation_layout == ConversationLayout::Right;
+    let nav = if right {
+        Rect::new(area.right() - nav_width, area.y, nav_width, area.height)
+    } else {
+        Rect::new(area.x, area.y, nav_width, area.height)
+    };
+    let detail = if right {
+        Rect::new(area.x, area.y, area.width - nav_width, area.height)
+    } else {
+        Rect::new(nav.right(), area.y, area.width - nav_width, area.height)
+    };
+    let seam = if right { nav.x } else { nav.right() - 1 };
+    let active = settings_nav_index(overlay, app.overlay_selection);
+    for y in area.y + 1..area.bottom().saturating_sub(1) {
+        frame.render_widget(
+            Paragraph::new("│").style(Style::default().fg(t.surface_high)),
+            Rect::new(seam, y, 1, 1),
+        );
+    }
+    let nav_title = crate::i18n::tr(app.language, "Settings");
+    frame.render_widget(
+        Paragraph::new(nav_title).style(Style::default().fg(t.text).add_modifier(Modifier::BOLD)),
+        Rect::new(nav.x + 3, nav.y + 1, nav.width.saturating_sub(5), 1),
+    );
+    let title = crate::i18n::tr(
+        app.language,
+        settings_page_title(overlay, app.overlay_selection),
+    );
+    frame.render_widget(
+        Paragraph::new(title).style(Style::default().fg(t.text).add_modifier(Modifier::BOLD)),
+        Rect::new(
+            detail.x + 3,
+            detail.y + 1,
+            detail.width.saturating_sub(5),
+            1,
+        ),
+    );
+    for (index, name) in [
+        "Provider",
+        "Models",
+        "Appearance",
+        "Preferences",
+        "Presets",
+        "Memory",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let button_height = if nav.height < 25 { 2 } else { 3 };
+        let y = nav.y + 3 + index as u16 * button_height;
+        if y + button_height > nav.bottom().saturating_sub(2) {
+            break;
+        }
+        let rect = if right {
+            Rect::new(nav.x, y, nav.width.saturating_sub(2), button_height)
+        } else {
+            Rect::new(nav.x + 2, y, nav.width.saturating_sub(2), button_height)
+        };
+        let selected = active == index;
+        let pointed = hovered(app, rect);
+        let borders = if selected {
+            if right {
+                Borders::TOP | Borders::BOTTOM | Borders::RIGHT
+            } else {
+                Borders::TOP | Borders::BOTTOM | Borders::LEFT
+            }
+        } else {
+            Borders::ALL
+        };
+        frame.render_widget(
+            Block::default()
+                .borders(borders)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(if selected || pointed {
+                    t.accent
+                } else {
+                    t.surface_high
+                }))
+                .style(Style::default().bg(if selected || pointed {
+                    t.surface
+                } else {
+                    t.background
+                })),
+            rect,
+        );
+        if selected {
+            for row in rect.y..rect.bottom() {
+                frame.render_widget(
+                    Paragraph::new(" ").style(Style::default().bg(t.surface)),
+                    Rect::new(seam, row, 1, 1),
+                );
+            }
+        }
+        frame.render_widget(
+            Paragraph::new(crate::i18n::tr(app.language, name))
+                .style(Style::default().fg(if selected || pointed { t.text } else { t.muted })),
+            Rect::new(
+                rect.x + 2,
+                rect.y + button_height - 2,
+                rect.width.saturating_sub(3),
+                1,
+            ),
+        );
+        artifacts.settings_nav_regions.push((rect, index));
+    }
+    let version = env!("CARGO_PKG_VERSION");
+    frame.render_widget(
+        Paragraph::new(version).style(Style::default().fg(t.muted)),
+        Rect::new(
+            nav.x + 3,
+            nav.bottom().saturating_sub(2),
+            nav.width.saturating_sub(5),
+            1,
+        ),
+    );
+    Some(Rect::new(
+        detail.x + 3,
+        detail.y + 3,
+        detail.width.saturating_sub(5),
+        detail.height.saturating_sub(5),
+    ))
+}
+
 fn render_settings(frame: &mut Frame, app: &App, t: &Theme, artifacts: &mut RenderArtifacts) {
     let tr = |text| crate::i18n::tr(app.language, text);
-    let area = popup(frame, 58, 17);
+    let area = popup(frame, 58, 16);
     frame.render_widget(Clear, area);
     let inner = popup_block(tr("Settings"), t).inner(area);
+    if SETTINGS_CONTENT_RECT.with(std::cell::Cell::get).is_some() {
+        frame.render_widget(
+            Block::default().style(Style::default().bg(t.background)),
+            area,
+        );
+    }
     let credit_value = if app.provider_hint == "Not configured" {
         String::new()
     } else if app.credits_pending
@@ -3996,95 +4150,84 @@ fn render_settings(frame: &mut Frame, app: &App, t: &Theme, artifacts: &mut Rend
             .map_or(app.provider_hint.as_str(), |(masked, _)| masked);
         format!("{masked_key} · {credit_value}")
     };
-    let changelog_version = format!("Version {}", env!("CARGO_PKG_VERSION"));
-    let rows = [
-        ("Provider", tr("Provider"), provider_value.as_str()),
-        ("Models", tr("Models"), app.chat().model.as_str()),
-        (
-            "Presets",
-            tr("Presets"),
-            app.chat().preset_name.as_deref().unwrap_or("None"),
-        ),
-        (
+    if SETTINGS_CONTENT_RECT.with(std::cell::Cell::get).is_none() {
+        let rows = [
+            "Provider",
+            "Models",
             "Appearance",
-            tr("Appearance"),
-            app.theme_config.theme.label(),
-        ),
-        ("Memory", tr("Memory"), "SQLite · separate from chats"),
-        (
-            "Recall",
-            tr("Recall"),
-            app.recall_config.indexing_mode.label(),
-        ),
-        (
-            "Keybinds",
-            tr("Keybinds"),
-            "Custom shortcuts · F12 recovery",
-        ),
-        ("Search", tr("Search"), app.search_config.backend.label()),
-        ("Preferences", tr("Preferences"), app.language.label()),
-        ("Changelog", tr("Changelog"), changelog_version.as_str()),
-    ];
-    let items = rows
-        .into_iter()
-        .enumerate()
-        .map(|(index, (semantic, label, value))| {
-            let icons = Icons::from_config(&app.theme_config);
-            let label = icons.decorate(
-                match semantic {
-                    "Provider" => icons.provider_settings(),
-                    "Models" => icons.models(),
-                    "Presets" => icons.presets(),
-                    "Appearance" | "Preferences" => icons.settings(),
-                    "Memory" => icons.memory(),
-                    "Recall" => icons.recall(),
-                    "Keybinds" => icons.settings(),
-                    "Search" => icons.search(),
-                    "Changelog" => icons.changelog(),
-                    _ => "",
-                },
-                label,
-            );
-            ListItem::new(Line::from(vec![
-                Span::styled(pad_display(&label, 16), Style::default().fg(t.text)),
-                Span::styled(value, Style::default().fg(t.muted)),
-            ]))
-            .style(Style::default().bg(
-                if hovered(
-                    app,
-                    Rect::new(inner.x, inner.y + index as u16, inner.width, 1),
-                ) {
-                    t.surface_high
-                } else {
-                    t.surface
-                },
-            ))
-        })
-        .collect::<Vec<_>>();
-    artifacts.overlay_rows.extend((0..rows.len()).map(|index| {
-        (
-            Rect::new(inner.x, inner.y + index as u16, inner.width, 1),
-            index,
-        )
-    }));
-    let mut state = ListState::default().with_selected(Some(animated_selection(app)));
-    frame.render_stateful_widget(
-        List::new(items)
-            .block(popup_block(tr("Settings"), t))
-            .highlight_symbol(selection_symbol(app))
-            .highlight_style(
-                Style::default()
-                    .bg(t.surface_high)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        area,
-        &mut state,
+            "Preferences",
+            "Presets",
+            "Memory",
+        ];
+        let items = rows
+            .iter()
+            .map(|name| ListItem::new(tr(name)))
+            .collect::<Vec<_>>();
+        artifacts.overlay_rows.extend((0..rows.len()).map(|index| {
+            (
+                Rect::new(inner.x, inner.y + index as u16, inner.width, 1),
+                index,
+            )
+        }));
+        let mut state = ListState::default().with_selected(Some(animated_selection(app)));
+        frame.render_stateful_widget(
+            List::new(items)
+                .block(popup_block(tr("Settings"), t))
+                .highlight_style(Style::default().bg(t.surface_high)),
+            area,
+            &mut state,
+        );
+        frame.render_widget(
+            Paragraph::new(ellipsize_display(&provider_value, inner.width as usize))
+                .style(Style::default().fg(t.muted)),
+            Rect::new(inner.x, inner.y + 8, inner.width, 1),
+        );
+        return;
+    }
+    let lines = match app.overlay_selection.min(5) {
+        0 => vec![
+            tr("Provider").to_owned(),
+            provider_value,
+            "Open provider credentials and account status".into(),
+        ],
+        1 => vec![
+            tr("Models").to_owned(),
+            app.chat().model.clone(),
+            "Choose chat and auxiliary models".into(),
+        ],
+        2 => vec![
+            tr("Appearance").to_owned(),
+            app.theme_config.theme.label().into(),
+            "Theme, layout, and display options".into(),
+        ],
+        3 => vec![
+            tr("Preferences").to_owned(),
+            app.language.label().into(),
+            "Startup, search, recall, and keybinds".into(),
+        ],
+        4 => vec![
+            tr("Presets").to_owned(),
+            app.chat()
+                .preset_name
+                .clone()
+                .unwrap_or_else(|| "None".into()),
+            "Manage conversation presets".into(),
+        ],
+        _ => vec![
+            tr("Memory").to_owned(),
+            "SQLite · separate from chats".into(),
+            "Browse and edit stored memories".into(),
+        ],
+    };
+    frame.render_widget(
+        Paragraph::new(lines.join("\n\n")).style(Style::default().fg(t.text)),
+        inner,
     );
 }
 
 fn render_preferences(frame: &mut Frame, app: &App, t: &Theme, artifacts: &mut RenderArtifacts) {
     let tr = |text| crate::i18n::tr(app.language, text);
-    let area = popup(frame, 58, 11);
+    let area = popup(frame, 58, 15);
     frame.render_widget(Clear, area);
     let inner = popup_block(tr("Preferences"), t).inner(area);
     let rows = [
@@ -4101,6 +4244,9 @@ fn render_preferences(frame: &mut Frame, app: &App, t: &Theme, artifacts: &mut R
             }),
         ),
         (tr("Language"), app.language.label()),
+        (tr("Search"), app.search_config.backend.label()),
+        (tr("Recall"), app.recall_config.indexing_mode.label()),
+        (tr("Keybinds"), "Customize shortcuts"),
     ];
     let items = rows
         .into_iter()
@@ -6610,11 +6756,9 @@ mod tests {
         app.codex_limits = crate::codex::Limits::parse(
             &serde_json::json!({"primary":{"usedPercent":25,"windowDurationMins":300,"resetsAt":2000000000},"secondary":{"usedPercent":50,"windowDurationMins":10080,"resetsAt":2000600000}}),
         );
-        terminal
-            .draw(|frame| {
-                render_settings(frame, &app, &app.theme(), &mut RenderArtifacts::default())
-            })
-            .unwrap();
+        app.overlay = Overlay::Settings;
+        app.theme_config.animations = crate::theme::AnimationLevel::Off;
+        terminal.draw(|frame| _ = render(frame, &app)).unwrap();
         assert!(rendered_text(&terminal).contains("Codex · 5h 25% · w 50%"));
     }
 
@@ -6865,32 +7009,6 @@ mod tests {
     }
 
     #[test]
-    fn settings_alignment_is_stable_in_all_icon_modes() {
-        for style in [
-            crate::theme::IconStyle::None,
-            crate::theme::IconStyle::Unicode,
-            crate::theme::IconStyle::NerdFont,
-        ] {
-            let icons = Icons::for_style(style);
-            for label in [
-                "Provider",
-                "Models",
-                "Presets",
-                "Appearance",
-                "Memory",
-                "Recall",
-                "Changelog",
-            ] {
-                let rendered = settings_label(icons, label);
-                assert_eq!(pad_display(&rendered, 16).width(), 16);
-                if style == crate::theme::IconStyle::None {
-                    assert_eq!(rendered, label);
-                }
-            }
-        }
-    }
-
-    #[test]
     fn settings_show_converted_openrouter_credits_without_footer_help() {
         let mut app = App::default();
         app.overlay = Overlay::Settings;
@@ -6907,31 +7025,43 @@ mod tests {
         assert!(!text.contains("· local"));
         assert!(!text.contains("Enter open"));
         assert!(!text.contains("Esc close"));
-        assert!(text.contains("Changelog"));
-        assert!(text.contains("Version 1.0.0"));
+        assert!(!text.contains("Changelog"));
+        assert!(text.contains("1.0.0"));
     }
 
     #[test]
-    fn changelog_renders_markdown_and_reports_a_bounded_scroll_range() {
+    fn settings_navigation_follows_conversation_side_and_preferences_contain_subpages() {
         let mut app = App::default();
-        app.overlay = Overlay::Changelog;
         app.theme_config.animations = crate::theme::AnimationLevel::Off;
-        let backend = ratatui::backend::TestBackend::new(100, 30);
-        let mut terminal = ratatui::Terminal::new(backend).unwrap();
-        let mut artifacts = RenderArtifacts::default();
-        terminal
-            .draw(|frame| artifacts = render(frame, &app))
-            .unwrap();
-        let top = rendered_text(&terminal);
-        assert!(top.contains("RECA Changelog"));
-        assert!(top.contains("1.0"));
-        assert!(artifacts.changelog_max_scroll > 0);
-
-        app.changelog_scroll = artifacts.changelog_max_scroll;
-        terminal.draw(|frame| _ = render(frame, &app)).unwrap();
-        let bottom = rendered_text(&terminal);
-        assert!(bottom.contains("Compatibility"));
-        assert_ne!(top, bottom);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 34)).unwrap();
+        for (layout, nav_on_right) in [
+            (ConversationLayout::Left, false),
+            (ConversationLayout::Top, false),
+            (ConversationLayout::Right, true),
+        ] {
+            app.theme_config.conversation_layout = layout;
+            app.overlay = Overlay::Preferences;
+            let mut artifacts = RenderArtifacts::default();
+            terminal
+                .draw(|frame| artifacts = render(frame, &app))
+                .unwrap();
+            assert_eq!(artifacts.settings_nav_regions.len(), 6);
+            assert_eq!(artifacts.settings_nav_regions[0].0.x > 55, nav_on_right);
+            let active = artifacts.settings_nav_regions[3].0;
+            let seam = if nav_on_right { active.x } else { active.right() - 1 };
+            assert_eq!(
+                terminal.backend().buffer().cell((seam, active.y + 1)).unwrap().symbol(),
+                " "
+            );
+            let text = rendered_text(&terminal);
+            assert!(text.contains("Search"));
+            assert!(text.contains("Recall"));
+            assert!(text.contains("Keybinds"));
+            assert!(!text.contains("Changelog"));
+            app.overlay = Overlay::Memories;
+            terminal.draw(|frame| _ = render(frame, &app)).unwrap();
+        }
     }
 
     #[test]

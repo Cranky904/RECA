@@ -105,26 +105,8 @@ impl Icons {
     pub fn pause(self) -> &'static str {
         self.select("Ⅱ", "󰏤")
     }
-    pub fn memory(self) -> &'static str {
-        self.select("◉", "󰍛")
-    }
-    pub fn recall(self) -> &'static str {
-        self.select("↶", "󰑐")
-    }
     pub fn reasoning(self) -> &'static str {
         self.select("∴", "󰧑")
-    }
-    pub fn provider_settings(self) -> &'static str {
-        self.select("◎", "󰒍")
-    }
-    pub fn models(self) -> &'static str {
-        self.select("◇", "󰚩")
-    }
-    pub fn presets(self) -> &'static str {
-        self.select("▦", "󰆼")
-    }
-    pub fn changelog(self) -> &'static str {
-        self.select("≣", "󰂚")
     }
     pub fn copy(self) -> &'static str {
         self.select("⧉", "󰆏")
@@ -178,7 +160,6 @@ mod tests {
         assert_eq!(none.success(), "");
         assert_eq!(none.spinner(0), "");
         assert_eq!(unicode.task_pending(), "○");
-        assert_eq!(unicode.changelog(), "≣");
         assert_eq!(unicode.spinner(0), "⠋");
         assert_eq!(nerd.provider("openai/gpt"), "\u{ec81}");
         assert_eq!(nerd.provider("anthropic/claude"), "\u{ec82}");
@@ -190,7 +171,6 @@ mod tests {
             ]
         );
         assert_eq!(nerd.spinner(7), nerd.spinner(0));
-        assert!(!nerd.changelog().is_empty());
         assert!(!nerd.success().is_empty());
     }
 }

@@ -127,8 +127,6 @@ pub async fn run(
         let mut artifacts = ui::RenderArtifacts::default();
         terminal.draw(|frame| artifacts = ui::render(frame, &app))?;
         app.editor_width = artifacts.editor_width.max(1);
-        app.changelog_max_scroll = artifacts.changelog_max_scroll;
-        app.changelog_scroll = app.changelog_scroll.min(app.changelog_max_scroll);
         app.work_tool_call_scroll = app
             .work_tool_call_scroll
             .min(artifacts.work_tool_call_max_scroll);
@@ -183,11 +181,28 @@ pub async fn run(
                     MouseEventKind::Down(MouseButton::Left)
                         if app.overlay != Overlay::None
                             && app.overlay != Overlay::Select
+                            && !artifacts.settings_nav_regions.iter().any(|(rect, _)| {
+                                rect.contains((mouse.column, mouse.row).into())
+                            })
                             && artifacts.modal_rect.is_some_and(|rect| {
                                 !rect.contains((mouse.column, mouse.row).into())
                             }) =>
                     {
                         handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+                    }
+                    MouseEventKind::Down(MouseButton::Left)
+                        if artifacts
+                            .settings_nav_regions
+                            .iter()
+                            .any(|(rect, _)| rect.contains((mouse.column, mouse.row).into())) =>
+                    {
+                        if let Some((_, index)) = artifacts
+                            .settings_nav_regions
+                            .iter()
+                            .find(|(rect, _)| rect.contains((mouse.column, mouse.row).into()))
+                        {
+                            open_settings_category(&mut app, *index);
+                        }
                     }
                     MouseEventKind::Down(MouseButton::Left)
                         if matches!(
@@ -554,9 +569,6 @@ pub async fn run(
                             app.close_select(true);
                         }
                     }
-                    MouseEventKind::ScrollUp if app.overlay == Overlay::Changelog => {
-                        app.changelog_scroll = app.changelog_scroll.saturating_sub(3)
-                    }
                     MouseEventKind::ScrollUp if app.overlay == Overlay::WorkToolDetail => {
                         let point = (mouse.column, mouse.row).into();
                         if artifacts
@@ -589,12 +601,6 @@ pub async fn run(
                                 .saturating_add(3)
                                 .min(artifacts.work_tool_result_max_scroll);
                         }
-                    }
-                    MouseEventKind::ScrollDown if app.overlay == Overlay::Changelog => {
-                        app.changelog_scroll = app
-                            .changelog_scroll
-                            .saturating_add(3)
-                            .min(app.changelog_max_scroll)
                     }
                     MouseEventKind::ScrollUp
                         if artifacts.sidebar_rect.is_some_and(|rect| {
@@ -2108,32 +2114,6 @@ fn handle_overlay(app: &mut App, key: KeyEvent) {
         }
         return;
     }
-    if app.overlay == Overlay::Changelog {
-        match key.code {
-            KeyCode::Esc => {
-                app.overlay = Overlay::Settings;
-                app.overlay_selection = 9;
-            }
-            KeyCode::Up => app.changelog_scroll = app.changelog_scroll.saturating_sub(1),
-            KeyCode::Down => {
-                app.changelog_scroll = app
-                    .changelog_scroll
-                    .saturating_add(1)
-                    .min(app.changelog_max_scroll)
-            }
-            KeyCode::PageUp => app.changelog_scroll = app.changelog_scroll.saturating_sub(8),
-            KeyCode::PageDown => {
-                app.changelog_scroll = app
-                    .changelog_scroll
-                    .saturating_add(8)
-                    .min(app.changelog_max_scroll)
-            }
-            KeyCode::Home => app.changelog_scroll = 0,
-            KeyCode::End => app.changelog_scroll = app.changelog_max_scroll,
-            _ => {}
-        }
-        return;
-    }
     if app.overlay == Overlay::Appearance {
         handle_appearance(app, key);
         return;
@@ -2325,7 +2305,7 @@ fn handle_overlay(app: &mut App, key: KeyEvent) {
                 (app.overlay_selection + 1).min(app.filtered_chat_indices().len().saturating_sub(1))
         }
         KeyCode::Down if app.overlay == Overlay::Settings => {
-            app.overlay_selection = (app.overlay_selection + 1).min(9)
+            app.overlay_selection = (app.overlay_selection + 1).min(5)
         }
         KeyCode::Enter if app.overlay == Overlay::Chats => {
             if let Some(index) = app
@@ -2396,62 +2376,37 @@ fn handle_overlay(app: &mut App, key: KeyEvent) {
             app.conversation_query.push(c);
             app.overlay_selection = 0;
         }
-        KeyCode::Enter if app.overlay == Overlay::Settings && app.overlay_selection == 3 => {
-            app.appearance_draft = app.theme_config.clone();
-            app.overlay_selection = 0;
-            app.overlay = Overlay::Appearance;
+        KeyCode::Enter if app.overlay == Overlay::Settings => {
+            open_settings_category(app, app.overlay_selection)
         }
-        KeyCode::Enter if app.overlay == Overlay::Settings && app.overlay_selection == 0 => {
+        _ => {}
+    }
+}
+
+fn open_settings_category(app: &mut App, index: usize) {
+    app.overlay_selection = 0;
+    match index {
+        0 => {
             app.secret_input.clear();
             app.overlay = Overlay::ApiKey;
         }
-        KeyCode::Enter if app.overlay == Overlay::Settings && app.overlay_selection == 1 => {
-            app.overlay_selection = 0;
-            app.overlay = Overlay::ModelSettings;
+        1 => app.overlay = Overlay::ModelSettings,
+        2 => {
+            app.appearance_draft = app.theme_config.clone();
+            app.overlay = Overlay::Appearance;
         }
-        KeyCode::Enter if app.overlay == Overlay::Settings && app.overlay_selection == 2 => {
-            app.overlay_selection = 0;
-            app.overlay = Overlay::Presets;
-        }
-        KeyCode::Enter if app.overlay == Overlay::Settings && app.overlay_selection == 4 => {
+        3 => app.overlay = Overlay::Preferences,
+        4 => app.overlay = Overlay::Presets,
+        5 => {
             app.memory_query.clear();
             app.memory_query_cursor = 0;
             app.memory_query_selection_anchor = None;
             app.memory_list_offset = 0;
-            app.overlay_selection = 0;
             app.load_memories();
             app.select_memory(0, true);
             app.overlay = Overlay::Memories;
         }
-        KeyCode::Enter if app.overlay == Overlay::Settings && app.overlay_selection == 5 => {
-            app.recall_draft = app.recall_config.clone();
-            app.recall_field = 0;
-            app.recall_editing = false;
-            app.overlay = Overlay::Recall;
-        }
-        KeyCode::Enter if app.overlay == Overlay::Settings && app.overlay_selection == 6 => {
-            app.keybind_draft = app.keybinds.clone();
-            app.keybind_capture = false;
-            app.overlay_selection = 0;
-            app.overlay = Overlay::Keybinds;
-        }
-        KeyCode::Enter if app.overlay == Overlay::Settings && app.overlay_selection == 7 => {
-            app.search_draft = app.search_config.clone();
-            app.search_field = 0;
-            app.overlay = Overlay::SearchSettings;
-        }
-        KeyCode::Enter if app.overlay == Overlay::Settings && app.overlay_selection == 8 => {
-            app.overlay_selection = 0;
-            app.overlay = Overlay::Preferences;
-        }
-        KeyCode::Enter if app.overlay == Overlay::Settings && app.overlay_selection == 9 => {
-            app.changelog_scroll = 0;
-            app.overlay = Overlay::Changelog;
-        }
-        KeyCode::Enter if app.overlay == Overlay::Settings => {
-            app.flash("This setting will be available in a future milestone")
-        }
-        _ => {}
+        _ => app.overlay = Overlay::Settings,
     }
 }
 
@@ -2459,10 +2414,10 @@ fn handle_preferences(app: &mut App, key: KeyEvent) {
     match key.code {
         KeyCode::Esc => {
             app.overlay = Overlay::Settings;
-            app.overlay_selection = 8;
+            app.overlay_selection = 3;
         }
         KeyCode::Up => app.overlay_selection = app.overlay_selection.saturating_sub(1),
-        KeyCode::Down => app.overlay_selection = (app.overlay_selection + 1).min(2),
+        KeyCode::Down => app.overlay_selection = (app.overlay_selection + 1).min(5),
         KeyCode::Enter if app.overlay_selection == 0 => {
             app.new_chat_on_startup = !app.new_chat_on_startup;
             app.dirty = true;
@@ -2471,8 +2426,25 @@ fn handle_preferences(app: &mut App, key: KeyEvent) {
             app.new_chat_suggestions = !app.new_chat_suggestions;
             app.dirty = true;
         }
-        KeyCode::Enter => {
+        KeyCode::Enter if app.overlay_selection == 2 => {
             app.open_select(crate::app::SelectKind::Language, Overlay::Preferences, 2)
+        }
+        KeyCode::Enter if app.overlay_selection == 3 => {
+            app.search_draft = app.search_config.clone();
+            app.search_field = 0;
+            app.overlay = Overlay::SearchSettings;
+        }
+        KeyCode::Enter if app.overlay_selection == 4 => {
+            app.recall_draft = app.recall_config.clone();
+            app.recall_field = 0;
+            app.recall_editing = false;
+            app.overlay = Overlay::Recall;
+        }
+        KeyCode::Enter if app.overlay_selection == 5 => {
+            app.keybind_draft = app.keybinds.clone();
+            app.keybind_capture = false;
+            app.overlay_selection = 0;
+            app.overlay = Overlay::Keybinds;
         }
         _ => {}
     }
@@ -2555,8 +2527,8 @@ fn handle_keybinds(app: &mut App, key: KeyEvent) {
     match key.code {
         KeyCode::Esc => {
             app.keybind_draft = app.keybinds.clone();
-            app.overlay = Overlay::Settings;
-            app.overlay_selection = 6;
+            app.overlay = Overlay::Preferences;
+            app.overlay_selection = 5;
         }
         KeyCode::Up => app.overlay_selection = app.overlay_selection.saturating_sub(1),
         KeyCode::Down => {
@@ -2628,8 +2600,8 @@ fn handle_recall(app: &mut App, key: KeyEvent) {
     if !app.recall_editing {
         match key.code {
             KeyCode::Esc => {
-                app.overlay = Overlay::Settings;
-                app.overlay_selection = 5;
+                app.overlay = Overlay::Preferences;
+                app.overlay_selection = 4;
             }
             KeyCode::Up => app.recall_field = app.recall_field.saturating_sub(1),
             KeyCode::Down => app.recall_field = (app.recall_field + 1).min(10),
@@ -2908,8 +2880,8 @@ fn handle_search_settings(app: &mut App, key: KeyEvent) {
     match key.code {
         KeyCode::Esc => {
             app.search_draft = app.search_config.clone();
-            app.overlay = Overlay::Settings;
-            app.overlay_selection = 7;
+            app.overlay = Overlay::Preferences;
+            app.overlay_selection = 3;
         }
         KeyCode::Up => app.search_field = app.search_field.saturating_sub(1),
         KeyCode::Down => app.search_field = (app.search_field + 1).min(3),
@@ -3180,7 +3152,7 @@ fn handle_presets(app: &mut App, key: KeyEvent) {
     match key.code {
         KeyCode::Esc => {
             app.overlay = Overlay::Settings;
-            app.overlay_selection = 2;
+            app.overlay_selection = 4;
         }
         KeyCode::Up => app.overlay_selection = app.overlay_selection.saturating_sub(1),
         KeyCode::Down => {
@@ -3329,7 +3301,7 @@ fn handle_memories(app: &mut App, key: KeyEvent) {
             app.memory_map_drag = None;
             app.memory_list_dragging = false;
             app.overlay = Overlay::Settings;
-            app.overlay_selection = 4
+            app.overlay_selection = 5
         }
         KeyCode::Up if !app.memories.is_empty() => {
             let index = if app.memory_selected {
@@ -3548,7 +3520,7 @@ fn handle_appearance(app: &mut App, key: KeyEvent) {
         KeyCode::Esc => {
             app.appearance_draft = app.theme_config.clone();
             app.overlay = Overlay::Settings;
-            app.overlay_selection = 3;
+            app.overlay_selection = 2;
         }
         KeyCode::Char('s') if control => {
             if app.appearance_draft.validate() {
@@ -4174,6 +4146,28 @@ mod tests {
         assert!(!app.appearance_draft.group_conversations_by_age);
     }
     #[test]
+    fn settings_categories_and_preference_subpages_keep_navigation() {
+        let mut app = App::default();
+        app.overlay = Overlay::Settings;
+        open_settings_category(&mut app, 3);
+        assert_eq!(app.overlay, Overlay::Preferences);
+        for (index, expected) in [
+            (3, Overlay::SearchSettings),
+            (4, Overlay::Recall),
+            (5, Overlay::Keybinds),
+        ] {
+            app.overlay = Overlay::Preferences;
+            app.overlay_selection = index;
+            handle_preferences(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert_eq!(app.overlay, expected);
+            handle_overlay(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            assert_eq!(app.overlay, Overlay::Preferences);
+            assert_eq!(app.overlay_selection, index);
+        }
+        open_settings_category(&mut app, 5);
+        assert_eq!(app.overlay, Overlay::Memories);
+    }
+    #[test]
     fn configured_global_binding_replaces_the_default() {
         let mut app = App::default();
         app.keybinds.bindings.insert(
@@ -4190,31 +4184,6 @@ mod tests {
             KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
         );
         assert_eq!(app.chats.len(), 2);
-    }
-    #[test]
-    fn changelog_opens_from_settings_and_scrolls_within_bounds() {
-        let mut app = App::default();
-        app.overlay = Overlay::Settings;
-        app.overlay_selection = 8;
-        handle_overlay(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-        assert_eq!(app.overlay_selection, 9);
-        handle_overlay(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(app.overlay, Overlay::Changelog);
-
-        app.changelog_max_scroll = 20;
-        handle_overlay(
-            &mut app,
-            KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
-        );
-        assert_eq!(app.changelog_scroll, 8);
-        handle_overlay(&mut app, KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
-        handle_overlay(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-        assert_eq!(app.changelog_scroll, 20);
-        handle_overlay(&mut app, KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
-        assert_eq!(app.changelog_scroll, 0);
-        handle_overlay(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert_eq!(app.overlay, Overlay::Settings);
-        assert_eq!(app.overlay_selection, 9);
     }
     #[test]
     fn control_arrows_switch_between_idea_drawer_and_composer() {

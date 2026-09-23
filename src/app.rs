@@ -691,7 +691,6 @@ pub enum Overlay {
     CodeSavePath,
     CodeRunConfirm,
     CodeRunOutput,
-    Changelog,
     Keybinds,
     KeybindConflict,
     Select,
@@ -1052,8 +1051,6 @@ pub struct App {
     pub code_save_path: Vec<char>,
     pub code_run_output: String,
     pub code_run_output_scroll: u16,
-    pub changelog_scroll: u16,
-    pub changelog_max_scroll: u16,
     pub audio_playback: Option<AudioPlayback>,
 }
 impl Default for App {
@@ -1212,8 +1209,6 @@ impl Default for App {
             code_save_path: vec![],
             code_run_output: String::new(),
             code_run_output_scroll: 0,
-            changelog_scroll: 0,
-            changelog_max_scroll: 0,
             audio_playback: None,
         }
     }
@@ -1591,17 +1586,16 @@ impl App {
             | Overlay::ApiKey
             | Overlay::ModelSettings
             | Overlay::Presets
-            | Overlay::Memories
-            | Overlay::Recall
-            | Overlay::SearchSettings
-            | Overlay::Changelog
-            | Overlay::Keybinds => Some(1),
+            | Overlay::Memories => Some(1),
             Overlay::Models
             | Overlay::PresetEdit
             | Overlay::MemoryEdit
             | Overlay::MemoryDeleteConfirm
             | Overlay::MemoryConfirm
-            | Overlay::KeybindConflict => Some(2),
+            | Overlay::KeybindConflict
+            | Overlay::Recall
+            | Overlay::SearchSettings
+            | Overlay::Keybinds => Some(2),
             _ => None,
         }
     }
