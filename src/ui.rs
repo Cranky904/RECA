@@ -4050,9 +4050,22 @@ fn render_settings_shell(
     let seam = if right { nav.x } else { nav.right() - 1 };
     let active = settings_nav_index(overlay, app.overlay_selection);
     if detail.width > 0 {
+        let button_height = if nav.height < 23 { 2 } else { 3 };
+        let selected_top = nav.y + 3 + active as u16 * button_height;
+        let selected_bottom = selected_top + button_height - 1;
         for y in area.y + 1..area.bottom().saturating_sub(1) {
+            let distance = if y < selected_top {
+                selected_top - y
+            } else {
+                y.saturating_sub(selected_bottom)
+            };
+            let accent = (1.0 - distance as f32 / 6.0).clamp(0.0, 1.0);
             frame.render_widget(
-                Paragraph::new("│").style(Style::default().fg(t.surface_high)),
+                Paragraph::new("│").style(Style::default().fg(blend_color(
+                    t.surface_high,
+                    t.accent,
+                    accent,
+                ))),
                 Rect::new(seam, y, 1, 1),
             );
         }
@@ -7128,6 +7141,7 @@ mod tests {
     fn settings_navigation_follows_conversation_side_and_preferences_contain_subpages() {
         let mut app = App::default();
         app.theme_config.animations = crate::theme::AnimationLevel::Off;
+        app.theme_config.theme = crate::theme::ThemeMode::RecaDark;
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 34)).unwrap();
         for (layout, nav_on_right) in [
@@ -7185,6 +7199,21 @@ mod tests {
                     .symbol(),
                 "─"
             );
+            let near = terminal
+                .backend()
+                .buffer()
+                .cell((seam, active.y - 1))
+                .unwrap()
+                .fg;
+            let far = terminal
+                .backend()
+                .buffer()
+                .cell((seam, active.y - 6))
+                .unwrap()
+                .fg;
+            assert_ne!(near, app.theme().accent);
+            assert_ne!(near, app.theme().surface_high);
+            assert_eq!(far, app.theme().surface_high);
             assert!(if nav_on_right {
                 seam + 1 < active.x
             } else {
