@@ -4169,15 +4169,21 @@ fn render_settings_nav(
                 }
             }
             for row in rect.y..rect.bottom() {
-                let border = row == rect.y || row == rect.bottom() - 1;
+                let symbol = if row == rect.y {
+                    if right { "╰" } else { "╯" }
+                } else if row == rect.bottom() - 1 {
+                    if right { "╭" } else { "╮" }
+                } else {
+                    " "
+                };
                 frame.render_widget(
-                    Paragraph::new(if border { "─" } else { " " }).style(
-                        Style::default().fg(t.accent).bg(if border {
+                    Paragraph::new(symbol).style(Style::default().fg(t.accent).bg(
+                        if symbol != " " {
                             t.background
                         } else {
                             t.surface
-                        }),
-                    ),
+                        },
+                    )),
                     Rect::new(seam, row, 1, 1),
                 );
             }
@@ -7157,6 +7163,24 @@ mod tests {
                     .backend()
                     .buffer()
                     .cell((seam, active.y))
+                    .unwrap()
+                    .symbol(),
+                if nav_on_right { "╰" } else { "╯" }
+            );
+            assert_eq!(
+                terminal
+                    .backend()
+                    .buffer()
+                    .cell((seam, active.bottom() - 1))
+                    .unwrap()
+                    .symbol(),
+                if nav_on_right { "╭" } else { "╮" }
+            );
+            assert_eq!(
+                terminal
+                    .backend()
+                    .buffer()
+                    .cell((if nav_on_right { seam + 1 } else { seam - 1 }, active.y))
                     .unwrap()
                     .symbol(),
                 "─"
