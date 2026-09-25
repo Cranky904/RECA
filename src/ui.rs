@@ -361,17 +361,26 @@ pub fn render(frame: &mut Frame, app: &App) -> RenderArtifacts {
     };
     MODAL_SCALE.with(|scale| scale.set(modal_value));
     let page_progress = app.animations.settings_page.value(now);
+    let sliding_from_list = app.animations.previous_settings_page == Some(Overlay::Settings)
+        && !app.animations.settings_page.finished(now);
+    let sliding_to_list = display_overlay == Overlay::Settings
+        && app.animations.previous_settings_page.is_some()
+        && !app.animations.settings_page.finished(now);
     if let Some(previous) = app.animations.previous_settings_page
         && !app.animations.settings_page.finished(now)
     {
-        let distance = frame.area().width.min(12) as f32;
-        let direction = app.animations.settings_direction;
-        POPUP_OFFSET_X
-            .with(|offset| offset.set((-direction * page_progress * distance).round() as i16));
-        render_overlay(frame, app, &theme, previous, &mut artifacts);
-        POPUP_OFFSET_X.with(|offset| {
-            offset.set((direction * (1.0 - page_progress) * distance).round() as i16)
-        });
+        if sliding_to_list {
+            render_overlay(frame, app, &theme, previous, &mut artifacts);
+        } else if !sliding_from_list {
+            let distance = frame.area().width.min(12) as f32;
+            let direction = app.animations.settings_direction;
+            POPUP_OFFSET_X
+                .with(|offset| offset.set((-direction * page_progress * distance).round() as i16));
+            render_overlay(frame, app, &theme, previous, &mut artifacts);
+            POPUP_OFFSET_X.with(|offset| {
+                offset.set((direction * (1.0 - page_progress) * distance).round() as i16)
+            });
+        }
     }
     let shake = if app.animations.shake_target == Some(display_overlay)
         && !app.animations.shake.finished(now)
@@ -400,7 +409,9 @@ pub fn render(frame: &mut Frame, app: &App) -> RenderArtifacts {
         render_overlay(frame, app, &theme, Overlay::Models, &mut artifacts);
         MODAL_SCALE.with(|scale| scale.set(1.0));
     }
-    render_overlay(frame, app, &theme, display_overlay, &mut artifacts);
+    if !sliding_to_list {
+        render_overlay(frame, app, &theme, display_overlay, &mut artifacts);
+    }
     POPUP_OFFSET_X.with(|offset| offset.set(0));
     SUCCESS_PULSE.with(|value| value.set(0.0));
     if display_overlay != Overlay::None {
@@ -1096,8 +1107,7 @@ fn render_overlay(
     PICKER_ANCHOR.with(|anchor| anchor.set(overlay == Overlay::Models));
     let settings_content = if matches!(
         overlay,
-        Overlay::Settings
-            | Overlay::Preferences
+        Overlay::Preferences
             | Overlay::Appearance
             | Overlay::ApiKey
             | Overlay::ModelSettings
@@ -1112,6 +1122,12 @@ fn render_overlay(
         None
     };
     SETTINGS_CONTENT_RECT.with(|rect| rect.set(settings_content));
+    if settings_content.is_some_and(|rect| rect.width < 20) {
+        SETTINGS_CONTENT_RECT.with(|rect| rect.set(None));
+        PICKER_ANCHOR.with(|anchor| anchor.set(false));
+        RENDERING_OVERLAY.with(|value| value.set(was_rendering_overlay));
+        return;
+    }
     match overlay {
         Overlay::None => {}
         Overlay::Chats => render_chats(frame, app, theme),
@@ -3972,13 +3988,44 @@ fn render_settings_shell(
     artifacts: &mut RenderArtifacts,
 ) -> Option<Rect> {
     let screen = frame.area();
-    if screen.width < 96 || screen.height < 25 {
+    if screen.width < 72 || screen.height < 25 {
         return None;
     }
-    let area = screen.inner(Margin {
-        horizontal: 1,
-        vertical: 1,
-    });
+    let width = (if overlay == Overlay::Memories {
+        110
+    } else {
+        90
+    })
+    .min(screen.width.saturating_sub(2));
+    let height = 31.min(screen.height.saturating_sub(2));
+    let mut area = Rect::new(
+        screen.x + (screen.width - width) / 2,
+        screen.y + (screen.height - height) / 2,
+        width,
+        height,
+    );
+    let previous = app.animations.previous_settings_page;
+    let transitioning = !app
+        .animations
+        .settings_page
+        .finished(std::time::Instant::now());
+    if transitioning && (previous == Some(Overlay::Settings) || app.overlay == Overlay::Settings) {
+        let progress = app
+            .animations
+            .settings_page
+            .value(std::time::Instant::now());
+        let progress = if app.overlay == Overlay::Settings {
+            1.0 - progress
+        } else {
+            progress
+        };
+        let compact_width = 32.min(width);
+        let compact_height = 23.min(height);
+        area.width = compact_width + ((width - compact_width) as f32 * progress).round() as u16;
+        area.height = compact_height + ((height - compact_height) as f32 * progress).round() as u16;
+        area.x = screen.x + (screen.width - area.width) / 2;
+        area.y = screen.y + (screen.height - area.height) / 2;
+    }
     frame.render_widget(Clear, area);
     frame.render_widget(
         Block::default()
@@ -3988,7 +4035,7 @@ fn render_settings_shell(
             .style(Style::default().bg(t.background)),
         area,
     );
-    let nav_width = (area.width / 3).clamp(23, 34);
+    let nav_width = 32.min(area.width);
     let right = app.theme_config.conversation_layout == ConversationLayout::Right;
     let nav = if right {
         Rect::new(area.right() - nav_width, area.y, nav_width, area.height)
@@ -4002,29 +4049,60 @@ fn render_settings_shell(
     };
     let seam = if right { nav.x } else { nav.right() - 1 };
     let active = settings_nav_index(overlay, app.overlay_selection);
-    for y in area.y + 1..area.bottom().saturating_sub(1) {
+    if detail.width > 0 {
+        for y in area.y + 1..area.bottom().saturating_sub(1) {
+            frame.render_widget(
+                Paragraph::new("│").style(Style::default().fg(t.surface_high)),
+                Rect::new(seam, y, 1, 1),
+            );
+        }
+    }
+    render_settings_nav(
+        frame,
+        app,
+        t,
+        nav,
+        (detail.width > 0).then_some(seam),
+        active,
+        artifacts,
+    );
+    if detail.width > 6 {
+        let title = crate::i18n::tr(
+            app.language,
+            settings_page_title(overlay, app.overlay_selection),
+        );
         frame.render_widget(
-            Paragraph::new("│").style(Style::default().fg(t.surface_high)),
-            Rect::new(seam, y, 1, 1),
+            Paragraph::new(title).style(Style::default().fg(t.text).add_modifier(Modifier::BOLD)),
+            Rect::new(
+                detail.x + 3,
+                detail.y + 1,
+                detail.width.saturating_sub(5),
+                1,
+            ),
         );
     }
-    let nav_title = crate::i18n::tr(app.language, "Settings");
+    Some(Rect::new(
+        detail.x + 3,
+        detail.y + 3,
+        detail.width.saturating_sub(5),
+        detail.height.saturating_sub(5),
+    ))
+}
+
+fn render_settings_nav(
+    frame: &mut Frame,
+    app: &App,
+    t: &Theme,
+    nav: Rect,
+    seam: Option<u16>,
+    active: usize,
+    artifacts: &mut RenderArtifacts,
+) {
+    let right = app.theme_config.conversation_layout == ConversationLayout::Right;
     frame.render_widget(
-        Paragraph::new(nav_title).style(Style::default().fg(t.text).add_modifier(Modifier::BOLD)),
+        Paragraph::new(crate::i18n::tr(app.language, "Settings"))
+            .style(Style::default().fg(t.text).add_modifier(Modifier::BOLD)),
         Rect::new(nav.x + 3, nav.y + 1, nav.width.saturating_sub(5), 1),
-    );
-    let title = crate::i18n::tr(
-        app.language,
-        settings_page_title(overlay, app.overlay_selection),
-    );
-    frame.render_widget(
-        Paragraph::new(title).style(Style::default().fg(t.text).add_modifier(Modifier::BOLD)),
-        Rect::new(
-            detail.x + 3,
-            detail.y + 1,
-            detail.width.saturating_sub(5),
-            1,
-        ),
     );
     for (index, name) in [
         "Provider",
@@ -4037,19 +4115,21 @@ fn render_settings_shell(
     .into_iter()
     .enumerate()
     {
-        let button_height = if nav.height < 25 { 2 } else { 3 };
+        let button_height = if nav.height < 23 { 2 } else { 3 };
         let y = nav.y + 3 + index as u16 * button_height;
         if y + button_height > nav.bottom().saturating_sub(2) {
             break;
         }
-        let rect = if right {
-            Rect::new(nav.x, y, nav.width.saturating_sub(2), button_height)
+        let rect = if seam.is_some() && right {
+            Rect::new(nav.x + 3, y, nav.width.saturating_sub(5), button_height)
+        } else if seam.is_some() {
+            Rect::new(nav.x + 2, y, nav.width.saturating_sub(5), button_height)
         } else {
-            Rect::new(nav.x + 2, y, nav.width.saturating_sub(2), button_height)
+            Rect::new(nav.x + 2, y, nav.width.saturating_sub(4), button_height)
         };
         let selected = active == index;
         let pointed = hovered(app, rect);
-        let borders = if selected {
+        let borders = if selected && seam.is_some() {
             if right {
                 Borders::TOP | Borders::BOTTOM | Borders::RIGHT
             } else {
@@ -4074,10 +4154,30 @@ fn render_settings_shell(
                 })),
             rect,
         );
-        if selected {
+        if selected && let Some(seam) = seam {
+            let (start, end) = if right {
+                (seam + 1, rect.x)
+            } else {
+                (rect.right(), seam)
+            };
+            for x in start..end {
+                for (y, symbol) in [(rect.y, "─"), (rect.bottom() - 1, "─")] {
+                    frame.render_widget(
+                        Paragraph::new(symbol).style(Style::default().fg(t.accent)),
+                        Rect::new(x, y, 1, 1),
+                    );
+                }
+            }
             for row in rect.y..rect.bottom() {
+                let border = row == rect.y || row == rect.bottom() - 1;
                 frame.render_widget(
-                    Paragraph::new(" ").style(Style::default().bg(t.surface)),
+                    Paragraph::new(if border { "─" } else { " " }).style(
+                        Style::default().fg(t.accent).bg(if border {
+                            t.background
+                        } else {
+                            t.surface
+                        }),
+                    ),
                     Rect::new(seam, row, 1, 1),
                 );
             }
@@ -4104,124 +4204,27 @@ fn render_settings_shell(
             1,
         ),
     );
-    Some(Rect::new(
-        detail.x + 3,
-        detail.y + 3,
-        detail.width.saturating_sub(5),
-        detail.height.saturating_sub(5),
-    ))
 }
 
 fn render_settings(frame: &mut Frame, app: &App, t: &Theme, artifacts: &mut RenderArtifacts) {
-    let tr = |text| crate::i18n::tr(app.language, text);
-    let area = popup(frame, 58, 16);
+    let area = popup(frame, 32, 23);
     frame.render_widget(Clear, area);
-    let inner = popup_block(tr("Settings"), t).inner(area);
-    if SETTINGS_CONTENT_RECT.with(std::cell::Cell::get).is_some() {
-        frame.render_widget(
-            Block::default().style(Style::default().bg(t.background)),
-            area,
-        );
-    }
-    let credit_value = if app.provider_hint == "Not configured" {
-        String::new()
-    } else if app.credits_pending
-        || (app.openrouter_credits_usd.is_none() && app.openrouter_credits_error.is_none())
-    {
-        "Loading…".to_owned()
-    } else if let Some(remaining) = app.openrouter_credits_usd {
-        format!(
-            "{} remaining",
-            money(remaining, app.theme_config.cost_currency)
-        )
-    } else {
-        app.openrouter_credits_error
-            .clone()
-            .unwrap_or_else(|| "Unavailable".into())
-    };
-    let provider_value = if crate::provider::is_codex(&app.chat().model) {
-        format!("Codex · {}", app.codex_limits.label())
-    } else if app.provider_hint == "Not configured" {
-        tr("Not configured").to_owned()
-    } else {
-        let masked_key = app
-            .provider_hint
-            .split_once(" · ")
-            .map_or(app.provider_hint.as_str(), |(masked, _)| masked);
-        format!("{masked_key} · {credit_value}")
-    };
-    if SETTINGS_CONTENT_RECT.with(std::cell::Cell::get).is_none() {
-        let rows = [
-            "Provider",
-            "Models",
-            "Appearance",
-            "Preferences",
-            "Presets",
-            "Memory",
-        ];
-        let items = rows
-            .iter()
-            .map(|name| ListItem::new(tr(name)))
-            .collect::<Vec<_>>();
-        artifacts.overlay_rows.extend((0..rows.len()).map(|index| {
-            (
-                Rect::new(inner.x, inner.y + index as u16, inner.width, 1),
-                index,
-            )
-        }));
-        let mut state = ListState::default().with_selected(Some(animated_selection(app)));
-        frame.render_stateful_widget(
-            List::new(items)
-                .block(popup_block(tr("Settings"), t))
-                .highlight_style(Style::default().bg(t.surface_high)),
-            area,
-            &mut state,
-        );
-        frame.render_widget(
-            Paragraph::new(ellipsize_display(&provider_value, inner.width as usize))
-                .style(Style::default().fg(t.muted)),
-            Rect::new(inner.x, inner.y + 8, inner.width, 1),
-        );
-        return;
-    }
-    let lines = match app.overlay_selection.min(5) {
-        0 => vec![
-            tr("Provider").to_owned(),
-            provider_value,
-            "Open provider credentials and account status".into(),
-        ],
-        1 => vec![
-            tr("Models").to_owned(),
-            app.chat().model.clone(),
-            "Choose chat and auxiliary models".into(),
-        ],
-        2 => vec![
-            tr("Appearance").to_owned(),
-            app.theme_config.theme.label().into(),
-            "Theme, layout, and display options".into(),
-        ],
-        3 => vec![
-            tr("Preferences").to_owned(),
-            app.language.label().into(),
-            "Startup, search, recall, and keybinds".into(),
-        ],
-        4 => vec![
-            tr("Presets").to_owned(),
-            app.chat()
-                .preset_name
-                .clone()
-                .unwrap_or_else(|| "None".into()),
-            "Manage conversation presets".into(),
-        ],
-        _ => vec![
-            tr("Memory").to_owned(),
-            "SQLite · separate from chats".into(),
-            "Browse and edit stored memories".into(),
-        ],
-    };
     frame.render_widget(
-        Paragraph::new(lines.join("\n\n")).style(Style::default().fg(t.text)),
-        inner,
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(t.surface_high))
+            .style(Style::default().bg(t.background)),
+        area,
+    );
+    render_settings_nav(
+        frame,
+        app,
+        t,
+        area,
+        None,
+        app.overlay_selection.min(5),
+        artifacts,
     );
 }
 
@@ -4519,6 +4522,37 @@ fn render_api_key(frame: &mut Frame, app: &App, t: &Theme) {
             .style(Style::default().fg(t.muted)),
         Rect::new(inner.x, inner.y + 2, inner.width, 1),
     );
+    let account = if app.credits_pending
+        || (app.openrouter_credits_usd.is_none() && app.openrouter_credits_error.is_none())
+    {
+        "Loading…".to_owned()
+    } else if let Some(remaining) = app.openrouter_credits_usd {
+        format!(
+            "{} remaining",
+            money(remaining, app.theme_config.cost_currency)
+        )
+    } else {
+        app.openrouter_credits_error
+            .clone()
+            .unwrap_or_else(|| "Unavailable".into())
+    };
+    let masked_key = app
+        .provider_hint
+        .split_once(" · ")
+        .map_or(app.provider_hint.as_str(), |(masked, _)| masked);
+    let openrouter_status = if app.provider_hint == "Not configured" {
+        format!(
+            "OpenRouter: {}",
+            crate::i18n::tr(app.language, "Not configured")
+        )
+    } else {
+        format!("OpenRouter: {masked_key} · {account}")
+    };
+    frame.render_widget(
+        Paragraph::new(ellipsize_display(&openrouter_status, inner.width as usize))
+            .style(Style::default().fg(t.muted)),
+        Rect::new(inner.x, inner.y + 3, inner.width, 1),
+    );
     frame.set_cursor_position((
         inner.x
             + app
@@ -4528,7 +4562,7 @@ fn render_api_key(frame: &mut Frame, app: &App, t: &Theme) {
         inner.y,
     ));
     frame.render_widget(
-        Paragraph::new(format!("OpenRouter: Enter save · Ctrl+D remove\n\nCodex: Ctrl+L sign in · Ctrl+O sign out (also CLI)\nCtrl+K cancels login\n{}\n{}\n{}\nUses Codex CLI credentials; Esc closes this panel.", app.codex_status, app.codex_limits.label(), app.codex_limits.resets()))
+        Paragraph::new(format!("OpenRouter: Enter save · Ctrl+D remove\n\nCodex: Ctrl+L sign in · Ctrl+O sign out (also CLI)\nCtrl+K cancels login\n{}\nCodex · {}\n{}\nUses Codex CLI credentials; Esc closes this panel.", app.codex_status, app.codex_limits.label(), app.codex_limits.resets()))
             .wrap(Wrap { trim:false }).style(Style::default().fg(t.text)),
         Rect::new(inner.x,inner.y+4,inner.width,inner.height.saturating_sub(4)),
     );
@@ -6756,7 +6790,7 @@ mod tests {
         app.codex_limits = crate::codex::Limits::parse(
             &serde_json::json!({"primary":{"usedPercent":25,"windowDurationMins":300,"resetsAt":2000000000},"secondary":{"usedPercent":50,"windowDurationMins":10080,"resetsAt":2000600000}}),
         );
-        app.overlay = Overlay::Settings;
+        app.overlay = Overlay::ApiKey;
         app.theme_config.animations = crate::theme::AnimationLevel::Off;
         terminal.draw(|frame| _ = render(frame, &app)).unwrap();
         assert!(rendered_text(&terminal).contains("Codex · 5h 25% · w 50%"));
@@ -7009,7 +7043,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_show_converted_openrouter_credits_without_footer_help() {
+    fn provider_page_shows_converted_credits_after_opening() {
         let mut app = App::default();
         app.overlay = Overlay::Settings;
         app.provider_hint = "••••1234 · local".into();
@@ -7019,14 +7053,69 @@ mod tests {
         let backend = ratatui::backend::TestBackend::new(100, 30);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
         terminal.draw(|frame| _ = render(frame, &app)).unwrap();
+        let closed = rendered_text(&terminal);
+        assert!(!closed.contains("4096.88 Ft"));
+        assert!(!closed.contains("Theme, layout, and display options"));
+        assert!(!closed.contains("Enter open"));
+        assert!(!closed.contains("Esc close"));
+        app.overlay = Overlay::ApiKey;
+        terminal.draw(|frame| _ = render(frame, &app)).unwrap();
         let text = rendered_text(&terminal);
         assert!(text.contains("••••1234 · 4096.88 Ft remaining"));
         assert!(!text.contains("Remaining credits"));
         assert!(!text.contains("· local"));
-        assert!(!text.contains("Enter open"));
-        assert!(!text.contains("Esc close"));
         assert!(!text.contains("Changelog"));
         assert!(text.contains("1.0.0"));
+    }
+
+    #[test]
+    fn settings_start_compact_and_show_real_page_after_opening() {
+        let mut app = App::default();
+        app.theme_config.animations = crate::theme::AnimationLevel::Off;
+        app.overlay = Overlay::Settings;
+        app.overlay_selection = 2;
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 34)).unwrap();
+        let mut artifacts = RenderArtifacts::default();
+        terminal
+            .draw(|frame| artifacts = render(frame, &app))
+            .unwrap();
+        let compact_x = artifacts.settings_nav_regions[2].0.x;
+        assert!(compact_x > 30);
+        assert!(!rendered_text(&terminal).contains("Theme, layout, and display options"));
+
+        app.overlay = Overlay::Appearance;
+        terminal
+            .draw(|frame| artifacts = render(frame, &app))
+            .unwrap();
+        assert!(artifacts.settings_nav_regions[2].0.x < compact_x);
+        assert!(rendered_text(&terminal).contains("Theme"));
+    }
+
+    #[test]
+    fn settings_page_slides_out_from_compact_list() {
+        let mut app = App::default();
+        app.overlay = Overlay::Appearance;
+        app.animations.previous_settings_page = Some(Overlay::Settings);
+        app.animations.settings_page = crate::animation::Animation::new(
+            0.0,
+            1.0,
+            std::time::Duration::from_secs(10),
+            crate::animation::Easing::EaseInOut,
+        );
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 34)).unwrap();
+        let mut artifacts = RenderArtifacts::default();
+        terminal
+            .draw(|frame| artifacts = render(frame, &app))
+            .unwrap();
+        let initial_x = artifacts.settings_nav_regions[2].0.x;
+        assert!(initial_x > 30);
+        app.animations.settings_page = crate::animation::Animation::immediate(1.0);
+        terminal
+            .draw(|frame| artifacts = render(frame, &app))
+            .unwrap();
+        assert!(artifacts.settings_nav_regions[2].0.x < initial_x);
     }
 
     #[test]
@@ -7049,11 +7138,34 @@ mod tests {
             assert_eq!(artifacts.settings_nav_regions.len(), 6);
             assert_eq!(artifacts.settings_nav_regions[0].0.x > 55, nav_on_right);
             let active = artifacts.settings_nav_regions[3].0;
-            let seam = if nav_on_right { active.x } else { active.right() - 1 };
+            let seam = if nav_on_right {
+                active.x - 3
+            } else {
+                active.right() + 2
+            };
             assert_eq!(
-                terminal.backend().buffer().cell((seam, active.y + 1)).unwrap().symbol(),
+                terminal
+                    .backend()
+                    .buffer()
+                    .cell((seam, active.y + 1))
+                    .unwrap()
+                    .symbol(),
                 " "
             );
+            assert_eq!(
+                terminal
+                    .backend()
+                    .buffer()
+                    .cell((seam, active.y))
+                    .unwrap()
+                    .symbol(),
+                "─"
+            );
+            assert!(if nav_on_right {
+                seam + 1 < active.x
+            } else {
+                active.right() < seam
+            });
             let text = rendered_text(&terminal);
             assert!(text.contains("Search"));
             assert!(text.contains("Recall"));
