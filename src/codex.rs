@@ -131,8 +131,128 @@ fn logout_signal() -> &'static tokio::sync::watch::Sender<u64> {
     SIGNAL.get_or_init(|| tokio::sync::watch::channel(0).0)
 }
 
-struct Rpc {
+/// Raw JSON-RPC failures stay structured until the caller renders diagnostics.
+#[derive(Debug)]
+pub(crate) enum RpcCallError {
+    Transport(String),
+    Remote { method: String, error: Value },
+}
+impl std::fmt::Display for RpcCallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transport(message) => f.write_str(message),
+            Self::Remote { method, error } => {
+                let error = diagnostic_value(error);
+                write!(
+                    f,
+                    "Codex {method} failed (JSON-RPC code {}): {}",
+                    error["code"],
+                    error["message"].as_str().unwrap_or("missing error message")
+                )?;
+                if let Some(data) = error.get("data") {
+                    write!(f, "; data: {data}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+impl std::error::Error for RpcCallError {}
+impl RpcCallError {
+    fn legacy_message(self) -> String {
+        match self {
+            Self::Transport(message) => message,
+            Self::Remote { method, .. } => format!(
+                "Codex {method} failed. Check your account login and update Codex CLI if needed."
+            ),
+        }
+    }
+}
+impl From<String> for RpcCallError {
+    fn from(message: String) -> Self {
+        Self::Transport(message)
+    }
+}
+impl From<&str> for RpcCallError {
+    fn from(message: &str) -> Self {
+        Self::Transport(message.to_owned())
+    }
+}
+
+/// Preserve useful error data, but never print credential-bearing fields.
+fn diagnostic_value(value: &Value) -> Value {
+    match value {
+        Value::Object(fields) => Value::Object(
+            fields
+                .iter()
+                .map(|(key, value)| {
+                    let normalized = key.to_ascii_lowercase().replace(['_', '-'], "");
+                    let secret = matches!(
+                        normalized.as_str(),
+                        "token" | "accesstoken" | "refreshtoken" | "idtoken" | "authtoken"
+                    ) || [
+                        "password",
+                        "secret",
+                        "authorization",
+                        "cookie",
+                        "apikey",
+                        "credential",
+                    ]
+                    .iter()
+                    .any(|word| normalized.contains(word));
+                    (
+                        key.clone(),
+                        if secret {
+                            json!("[redacted]")
+                        } else {
+                            diagnostic_value(value)
+                        },
+                    )
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(diagnostic_value).collect()),
+        Value::String(text) => {
+            let mut text = text.clone();
+            // Common bearer/API credentials can occur inside prose too.
+            for prefix in ["Bearer ", "bearer ", "sk-", "eyJ"] {
+                let mut offset = 0;
+                while let Some(index) = text[offset..].find(prefix) {
+                    let start = offset + index;
+                    let end = text[start..]
+                        .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';'))
+                        .map(|n| start + n)
+                        .unwrap_or(text.len());
+                    // Include the space separating Bearer from its token.
+                    let end = if prefix.ends_with(' ') {
+                        let token_start = start + prefix.len();
+                        text[token_start..]
+                            .find(|c: char| {
+                                c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';')
+                            })
+                            .map(|n| token_start + n)
+                            .unwrap_or(text.len())
+                    } else {
+                        end
+                    };
+                    text.replace_range(start..end, "[redacted]");
+                    offset = start + "[redacted]".len();
+                }
+            }
+            Value::String(
+                text.chars()
+                    .filter(|c| matches!(c, '\n' | '\t') || !c.is_control())
+                    .take(8192)
+                    .collect(),
+            )
+        }
+        _ => value.clone(),
+    }
+}
+
+pub(crate) struct Rpc {
     child: Option<Child>,
+    process_group: Option<u32>,
     input: Box<dyn AsyncWrite + Unpin + Send>,
     lines: Lines<BufReader<Box<dyn AsyncRead + Unpin + Send>>>,
     queued: VecDeque<Value>,
@@ -178,7 +298,14 @@ impl Rpc {
         ]);
         Self::spawn(command).await
     }
-    async fn spawn(mut command: Command) -> Result<Self, String> {
+    pub(crate) async fn spawn(command: Command) -> Result<Self, String> {
+        Self::spawn_detailed(command)
+            .await
+            .map_err(RpcCallError::legacy_message)
+    }
+    pub(crate) async fn spawn_detailed(mut command: Command) -> Result<Self, RpcCallError> {
+        #[cfg(unix)]
+        command.process_group(0);
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -190,26 +317,37 @@ impl Rpc {
             })?;
         let input = child.stdin.take().ok_or("Codex stdin unavailable")?;
         let output = child.stdout.take().ok_or("Codex stdout unavailable")?;
-        Self::connect(Some(child), Box::new(input), Box::new(output)).await
+        Self::connect_detailed(Some(child), Box::new(input), Box::new(output)).await
     }
+    #[cfg(test)]
     async fn connect(
         child: Option<Child>,
         input: Box<dyn AsyncWrite + Unpin + Send>,
         output: Box<dyn AsyncRead + Unpin + Send>,
     ) -> Result<Self, String> {
+        Self::connect_detailed(child, input, output)
+            .await
+            .map_err(RpcCallError::legacy_message)
+    }
+    async fn connect_detailed(
+        child: Option<Child>,
+        input: Box<dyn AsyncWrite + Unpin + Send>,
+        output: Box<dyn AsyncRead + Unpin + Send>,
+    ) -> Result<Self, RpcCallError> {
         let lines = BufReader::new(output).lines();
         let mut rpc = Self {
+            process_group: child.as_ref().and_then(Child::id),
             child,
             input,
             lines,
             queued: VecDeque::new(),
             next_id: 0,
         };
-        rpc.call("initialize",json!({"clientInfo":{"name":"reca","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}})).await?;
+        rpc.call_detailed("initialize",json!({"clientInfo":{"name":"reca","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}})).await?;
         rpc.write(json!({"method":"initialized"})).await?;
         Ok(rpc)
     }
-    async fn write(&mut self, value: Value) -> Result<(), String> {
+    pub(crate) async fn write(&mut self, value: Value) -> Result<(), String> {
         let mut bytes = serde_json::to_vec(&value).map_err(|_| "Could not encode Codex request")?;
         bytes.push(b'\n');
         self.input
@@ -226,14 +364,24 @@ impl Rpc {
         serde_json::from_str(&line)
             .map_err(|_| "Invalid Codex protocol response; update Codex CLI".into())
     }
-    async fn next(&mut self) -> Result<Value, String> {
+    pub(crate) async fn next(&mut self) -> Result<Value, String> {
         if let Some(v) = self.queued.pop_front() {
             Ok(v)
         } else {
             self.read().await
         }
     }
-    async fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+    pub(crate) async fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        // The original chat UI keeps its existing deliberately generic errors.
+        self.call_detailed(method, params)
+            .await
+            .map_err(RpcCallError::legacy_message)
+    }
+    pub(crate) async fn call_detailed(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, RpcCallError> {
         self.next_id += 1;
         let id = self.next_id;
         self.write(json!({"id":id,"method":method,"params":params}))
@@ -241,11 +389,11 @@ impl Rpc {
         loop {
             let value = self.read().await?;
             if value["id"] == id && value.get("method").is_none() {
-                if value.get("error").is_some() {
-                    // Do not echo arbitrary upstream text (which can contain credentials).
-                    return Err(format!(
-                        "Codex {method} failed. Check your account login and update Codex CLI if needed."
-                    ));
+                if let Some(error) = value.get("error") {
+                    return Err(RpcCallError::Remote {
+                        method: method.to_owned(),
+                        error: error.clone(),
+                    });
                 }
                 return Ok(value["result"].clone());
             }
@@ -291,6 +439,12 @@ impl Rpc {
 }
 impl Drop for Rpc {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(id) = self.process_group {
+            unsafe {
+                libc::kill(-(id as i32), libc::SIGKILL);
+            }
+        }
         if let Some(child) = self.child.as_mut() {
             let _ = child.start_kill();
         }
@@ -813,6 +967,14 @@ mod tests {
                     "model/list" => {
                         json!({"data":[{"model":"fixture-model","inputModalities":["text","image"],"supportedReasoningEfforts":[{"reasoningEffort":"high"}]}]})
                     }
+                    "diagnostic/failure" => {
+                        let error = json!({"id":request["id"],"error":{"code":-32603,"message":"filesystem helper failed","data":{"path":"/tmp/nix-shell-example","access_token":"retained-in-raw-error","details":"Bearer private-token","tokenLimit":128}}});
+                        write
+                            .write_all(format!("{error}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        continue;
+                    }
                     "thread/start" => {
                         assert_eq!(p["config"]["mcp_servers"]["inherited"]["enabled"], false);
                         assert_eq!(p["sandbox"], "read-only");
@@ -893,6 +1055,30 @@ mod tests {
                 .is_none()
         );
         assert_eq!(Limits::default().label(), "5h — · w —");
+    }
+    #[tokio::test]
+    async fn detailed_rpc_error_retains_raw_fields_and_redacts_only_at_display() {
+        let mut rpc = mock_rpc().await;
+        let error = rpc
+            .call_detailed("diagnostic/failure", json!({}))
+            .await
+            .unwrap_err();
+        match &error {
+            RpcCallError::Remote { method, error } => {
+                assert_eq!(method, "diagnostic/failure");
+                assert_eq!(error["code"], -32603);
+                assert_eq!(error["message"], "filesystem helper failed");
+                assert_eq!(error["data"]["access_token"], "retained-in-raw-error");
+            }
+            _ => panic!("JSON-RPC error lost its structured fields"),
+        }
+        let diagnostic = error.to_string();
+        assert!(diagnostic.contains("JSON-RPC code -32603"));
+        assert!(diagnostic.contains("/tmp/nix-shell-example"));
+        assert!(diagnostic.contains("\"tokenLimit\":128"));
+        assert!(!diagnostic.contains("retained-in-raw-error"));
+        assert!(!diagnostic.contains("private-token"));
+        assert!(diagnostic.contains("[redacted]"));
     }
     #[test]
     fn switching_preserves_roles_images_and_tool_identity() {

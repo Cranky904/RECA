@@ -144,37 +144,7 @@ pub enum ModelPickerTarget {
     Preset,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SearchBackend {
-    #[default]
-    Bing,
-}
-impl SearchBackend {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Bing => "Bing",
-        }
-    }
-}
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SearchConfig {
-    pub backend: SearchBackend,
-    pub max_results: usize,
-    pub max_retry_queries: usize,
-    pub relevance_threshold: f64,
-}
-impl Default for SearchConfig {
-    fn default() -> Self {
-        Self {
-            backend: SearchBackend::Bing,
-            max_results: 5,
-            max_retry_queries: 1,
-            relevance_threshold: 2.0,
-        }
-    }
-}
+pub use crate::web::SearchConfig;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ConversationFilter {
@@ -1010,6 +980,8 @@ pub struct App {
     pub idea_drawer_focused: bool,
     pub search_config: SearchConfig,
     pub search_draft: SearchConfig,
+    pub search_editing: bool,
+    pub search_input: String,
     pub search_field: usize,
     pub naming_pending: bool,
     pub pending_attachments: Vec<Attachment>,
@@ -1168,6 +1140,8 @@ impl Default for App {
             idea_drawer_focused: false,
             search_config: SearchConfig::default(),
             search_draft: SearchConfig::default(),
+            search_editing: false,
+            search_input: String::new(),
             search_field: 0,
             naming_pending: false,
             pending_attachments: vec![],
@@ -3220,7 +3194,7 @@ impl App {
         self.work_tool_result_scroll = 0;
     }
     pub fn push_work_tool(&mut self, activity: WorkToolActivity) {
-        if !self.chat().work_mode {
+        if !self.chat().work_mode && !crate::web::is_tool(&activity.name) {
             return;
         }
         upsert_work_tool(&mut self.stream_parts, activity.clone());
@@ -3235,11 +3209,9 @@ impl App {
             self.push_work_tool(activity);
             return;
         }
-        if !self
-            .chats
-            .iter()
-            .any(|chat| chat.id == chat_id && chat.work_mode)
-        {
+        if !self.chats.iter().any(|chat| {
+            chat.id == chat_id && (chat.work_mode || crate::web::is_tool(&activity.name))
+        }) {
             return;
         }
         let state = self.chat_runtime.entry(chat_id).or_default();
@@ -4550,6 +4522,37 @@ mod tests {
         );
         app.push_stream_tool("Running read_file…".into());
         assert_eq!(app.stream_parts.len(), 1);
+    }
+    #[test]
+    fn research_activity_survives_chat_mode_and_background_routing_without_other_tool_noise() {
+        let mut app = App::default();
+        let mut activity = WorkToolActivity {
+            id: "web-1".into(),
+            name: "web_search".into(),
+            label: "Search".into(),
+            arguments: serde_json::json!({"query":"Rust"}),
+            result: None,
+            detail: String::new(),
+            status: WorkToolStatus::Running,
+            elapsed_ms: 0,
+        };
+        app.push_work_tool(activity.clone());
+        assert_eq!(app.stream_parts.len(), 1);
+        activity.status = WorkToolStatus::Success;
+        app.push_work_tool(activity.clone());
+        assert_eq!(app.stream_parts.len(), 1);
+        activity.id = "internal-1".into();
+        activity.name = "read_file".into();
+        app.push_work_tool(activity.clone());
+        assert_eq!(app.stream_parts.len(), 1);
+        let chat = Chat::new("openrouter/test".into());
+        let id = chat.id;
+        app.chats.push(chat);
+        app.push_work_tool_for(id, activity.clone());
+        assert!(!app.chat_runtime.contains_key(&id));
+        activity.name = "web_find".into();
+        app.push_work_tool_for(id, activity);
+        assert_eq!(app.chat_runtime[&id].stream_parts.len(), 1);
     }
     #[test]
     fn work_mode_proposal_is_persisted_without_text() {

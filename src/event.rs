@@ -179,6 +179,21 @@ pub async fn run(
                 Event::Mouse(mouse) => match mouse.kind {
                     MouseEventKind::Moved => app.hover_position = Some((mouse.column, mouse.row)),
                     MouseEventKind::Down(MouseButton::Left)
+                        if artifacts
+                            .web_source_regions
+                            .iter()
+                            .any(|(rect, _)| rect.contains((mouse.column, mouse.row).into())) =>
+                    {
+                        if let Some((_, url)) = artifacts
+                            .web_source_regions
+                            .iter()
+                            .find(|(rect, _)| rect.contains((mouse.column, mouse.row).into()))
+                            && let Err(error) = crate::web::open_source(url)
+                        {
+                            app.flash(error);
+                        }
+                    }
+                    MouseEventKind::Down(MouseButton::Left)
                         if app.overlay != Overlay::None
                             && app.overlay != Overlay::Select
                             && !artifacts.settings_nav_regions.iter().any(|(rect, _)| {
@@ -1933,6 +1948,21 @@ fn dispatch_global_action(app: &mut App, key: KeyEvent) -> bool {
 
 fn handle_paste(app: &mut App, text: &str) {
     match app.overlay {
+        Overlay::SearchSettings if app.search_editing => {
+            if app.search_field == 1 {
+                app.secret_input.extend(
+                    text.trim()
+                        .chars()
+                        .take(4096usize.saturating_sub(app.secret_input.len())),
+                );
+            } else {
+                app.search_input.extend(
+                    text.trim()
+                        .chars()
+                        .take(4096usize.saturating_sub(app.search_input.len())),
+                );
+            }
+        }
         Overlay::ApiKey => app.secret_input.extend(text.trim().chars()),
         Overlay::AttachmentPath => app.attachment_path_input.extend(text.trim().chars()),
         Overlay::WorkspacePath => app.workspace_path_input.extend(text.trim().chars()),
@@ -2432,6 +2462,10 @@ fn handle_preferences(app: &mut App, key: KeyEvent) {
         KeyCode::Enter if app.overlay_selection == 3 => {
             app.search_draft = app.search_config.clone();
             app.search_field = 0;
+            app.search_editing = false;
+            app.search_input.clear();
+            app.secret_input.fill('\0');
+            app.secret_input.clear();
             app.overlay = Overlay::SearchSettings;
         }
         KeyCode::Enter if app.overlay_selection == 4 => {
@@ -2639,7 +2673,17 @@ fn handle_recall(app: &mut App, key: KeyEvent) {
                 app.recall_draft.recent_message_window =
                     app.recall_draft.recent_message_window.clamp(2, 100);
                 app.recall_draft.web_cache_ttl_secs =
-                    app.recall_draft.web_cache_ttl_secs.clamp(0, 86_400);
+                    app.recall_draft.web_cache_ttl_secs.clamp(0, 604_800);
+                if app.recall_draft.web_cache_ttl_secs != app.recall_config.web_cache_ttl_secs {
+                    let mut web = app.search_config.clone();
+                    web.page_cache_ttl_secs = app.recall_draft.web_cache_ttl_secs;
+                    if let Err(error) = crate::web::save_config(&web) {
+                        app.flash(error);
+                        return;
+                    }
+                    app.search_config = web.clone();
+                    app.search_draft = web;
+                }
                 app.recall_config = app.recall_draft.clone();
                 app.dirty = true;
                 app.flash("Recall settings saved");
@@ -2740,7 +2784,7 @@ fn handle_recall(app: &mut App, key: KeyEvent) {
                     .web_cache_ttl_secs
                     .saturating_mul(10)
                     .saturating_add(c.to_digit(10).unwrap_or(0) as u64)
-                    .min(86_400)
+                    .min(604_800)
             }
             _ => {}
         },
@@ -2772,7 +2816,7 @@ fn adjust_recall_number(app: &mut App, increase: bool) -> bool {
             1_000_000
         ),
         9 => adjust!(app.recall_draft.recent_message_window, 1, 2, 100),
-        10 => adjust!(app.recall_draft.web_cache_ttl_secs, 30, 0, 86_400),
+        10 => adjust!(app.recall_draft.web_cache_ttl_secs, 30, 0, 604_800),
         _ => false,
     }
 }
@@ -2877,6 +2921,52 @@ fn handle_api_key(app: &mut App, key: KeyEvent) {
 }
 
 fn handle_search_settings(app: &mut App, key: KeyEvent) {
+    if app.search_editing {
+        match key.code {
+            KeyCode::Esc => {
+                app.search_editing = false;
+                app.search_input.clear();
+                app.secret_input.fill('\0');
+                app.secret_input.clear();
+            }
+            KeyCode::Enter => {
+                if app.search_field == 1 {
+                    let secret = app.secret_input.iter().collect::<String>();
+                    match secrets::save_search_key(app.search_draft.backend, &secret) {
+                        Ok(()) => {
+                            app.search_editing = false;
+                            app.secret_input.fill('\0');
+                            app.secret_input.clear();
+                            app.flash("Search key saved; paid searches stay unchanged");
+                        }
+                        Err(error) => app.flash(error.to_string()),
+                    }
+                } else {
+                    app.search_draft.searxng_url = app.search_input.trim().to_owned();
+                    app.search_editing = false;
+                    app.search_input.clear();
+                }
+            }
+            KeyCode::Backspace => {
+                if app.search_field == 1 {
+                    app.secret_input.pop();
+                } else {
+                    app.search_input.pop();
+                }
+            }
+            KeyCode::Char(c)
+                if !key.modifiers.contains(KeyModifiers::CONTROL) && !c.is_control() =>
+            {
+                if app.search_field == 1 && app.secret_input.len() < 4096 {
+                    app.secret_input.push(c);
+                } else if app.search_field == 5 && app.search_input.len() < 4096 {
+                    app.search_input.push(c);
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
     match key.code {
         KeyCode::Esc => {
             app.search_draft = app.search_config.clone();
@@ -2884,36 +2974,98 @@ fn handle_search_settings(app: &mut App, key: KeyEvent) {
             app.overlay_selection = 3;
         }
         KeyCode::Up => app.search_field = app.search_field.saturating_sub(1),
-        KeyCode::Down => app.search_field = (app.search_field + 1).min(3),
-        KeyCode::Left | KeyCode::Right => {
-            let up = key.code == KeyCode::Right;
+        KeyCode::Down => app.search_field = (app.search_field + 1).min(13),
+        KeyCode::Enter if matches!(app.search_field, 1 | 5) => {
+            if app.search_field == 1 && !app.search_draft.backend.paid() {
+                app.flash("This provider does not use an API key");
+                return;
+            }
+            app.search_editing = true;
+            app.secret_input.fill('\0');
+            app.secret_input.clear();
+            app.search_input = if app.search_field == 5 {
+                app.search_draft.searxng_url.clone()
+            } else {
+                String::new()
+            };
+        }
+        KeyCode::Char('d')
+            if key.modifiers.contains(KeyModifiers::CONTROL) && app.search_field == 1 =>
+        {
+            match secrets::delete_search_key(app.search_draft.backend) {
+                Ok(()) => {
+                    app.flash("Local search key removed; environment keys still take precedence")
+                }
+                Err(error) => app.flash(error.to_string()),
+            }
+        }
+        KeyCode::Left | KeyCode::Right | KeyCode::Enter => {
+            let up = key.code != KeyCode::Left;
+            let c = &mut app.search_draft;
+            fn adjust(v: usize, up: bool, step: usize, min: usize, max: usize) -> usize {
+                (if up {
+                    v.saturating_add(step)
+                } else {
+                    v.saturating_sub(step)
+                })
+                .clamp(min, max)
+            }
             match app.search_field {
-                1 => {
-                    app.search_draft.max_results = if up {
-                        (app.search_draft.max_results + 1).min(10)
+                0 => {
+                    let all = crate::web::SearchBackend::ALL;
+                    let index = all.iter().position(|b| *b == c.backend).unwrap_or(0);
+                    c.backend = all[if up {
+                        (index + 1) % all.len()
                     } else {
-                        app.search_draft.max_results.saturating_sub(1).max(1)
-                    }
+                        (index + all.len() - 1) % all.len()
+                    }];
+                    c.mode = c.backend.modes()[0].into();
+                    // Switching providers never transfers a billing grant.
+                    c.allow_paid = false;
                 }
                 2 => {
-                    app.search_draft.max_retry_queries = if up {
-                        (app.search_draft.max_retry_queries + 1).min(2)
+                    let modes = c.backend.modes();
+                    let index = modes
+                        .iter()
+                        .position(|m| *m == c.effective_mode())
+                        .unwrap_or(0);
+                    c.mode = modes[if up {
+                        (index + 1) % modes.len()
                     } else {
-                        app.search_draft.max_retry_queries.saturating_sub(1)
-                    }
+                        (index + modes.len() - 1) % modes.len()
+                    }]
+                    .into();
                 }
-                3 => {
-                    app.search_draft.relevance_threshold = (app.search_draft.relevance_threshold
-                        + if up { 0.5 } else { -0.5 })
-                    .clamp(0.5, 10.0)
+                3 => c.allow_paid = !c.allow_paid,
+                4 => c.max_results = adjust(c.max_results, up, 1, 1, 10),
+                6 => c.allow_private_searxng = !c.allow_private_searxng,
+                7 => c.max_queries = adjust(c.max_queries, up, 1, 1, 100),
+                8 => c.max_pages = adjust(c.max_pages, up, 1, 1, 100),
+                9 => c.max_response_tokens = adjust(c.max_response_tokens, up, 100, 128, 8000),
+                10 => c.max_total_tokens = adjust(c.max_total_tokens, up, 1000, 128, 200000),
+                11 => {
+                    c.max_spend_usd =
+                        (c.max_spend_usd + if up { 0.01 } else { -0.01 }).clamp(0.0, 100.0)
+                }
+                12 => c.timeout_secs = adjust(c.timeout_secs as usize, up, 1, 1, 60) as u64,
+                13 => {
+                    c.page_cache_ttl_secs =
+                        adjust(c.page_cache_ttl_secs as usize, up, 300, 0, 604800) as u64
                 }
                 _ => {}
             }
         }
         KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            app.search_config = app.search_draft.clone();
-            app.dirty = true;
-            app.flash("Search settings saved");
+            match crate::web::save_config(&app.search_draft) {
+                Ok(()) => {
+                    app.search_config = app.search_draft.clone();
+                    app.recall_config.web_cache_ttl_secs = app.search_config.page_cache_ttl_secs;
+                    app.recall_draft.web_cache_ttl_secs = app.search_config.page_cache_ttl_secs;
+                    app.dirty = true;
+                    app.flash("Shared web research settings saved");
+                }
+                Err(error) => app.flash(error),
+            }
         }
         _ => {}
     }
@@ -4345,5 +4497,48 @@ mod tests {
         assert_eq!(word_display_range("  café 界", 5), Some((2, 6)));
         assert_eq!(word_display_range("  café 界", 7), Some((7, 9)));
         assert_eq!(word_display_range("  café 界", 6), None);
+    }
+    #[test]
+    fn search_provider_changes_revoke_billing_and_fields_have_bounded_navigation() {
+        let mut app = App {
+            overlay: Overlay::SearchSettings,
+            search_draft: crate::web::SearchConfig {
+                allow_paid: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        handle_search_settings(&mut app, KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(app.search_draft.backend, crate::web::SearchBackend::Brave);
+        assert!(!app.search_draft.allow_paid);
+        app.search_field = 3;
+        handle_search_settings(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.search_draft.allow_paid);
+        for _ in 0..30 {
+            handle_search_settings(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        assert_eq!(app.search_field, 13);
+        handle_search_settings(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.search_draft.allow_paid);
+        assert_eq!(app.overlay, Overlay::Preferences);
+    }
+    #[test]
+    fn search_key_paste_is_private_and_escape_wipes_the_edit() {
+        let mut app = App {
+            overlay: Overlay::SearchSettings,
+            search_field: 1,
+            ..Default::default()
+        };
+        handle_search_settings(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        handle_paste(&mut app, " fixture-secret ");
+        assert_eq!(
+            app.secret_input.iter().collect::<String>(),
+            "fixture-secret"
+        );
+        assert!(app.search_input.is_empty());
+        assert!(!app.search_draft.allow_paid);
+        handle_search_settings(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.secret_input.is_empty());
+        assert!(!app.search_editing);
     }
 }

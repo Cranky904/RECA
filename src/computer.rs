@@ -879,7 +879,7 @@ pub fn cancel_all() {
     }
 }
 
-fn parse_hyprland_windows(bytes: &[u8]) -> Result<Vec<ComputerWindow>, String> {
+pub(crate) fn parse_hyprland_windows(bytes: &[u8]) -> Result<Vec<ComputerWindow>, String> {
     let values: Value = serde_json::from_slice(bytes)
         .map_err(|error| format!("Invalid Hyprland client list: {error}"))?;
     let clients = values
@@ -976,7 +976,7 @@ fn parse_hyprland_monitors(bytes: &[u8]) -> Result<Vec<ComputerMonitor>, String>
         .collect()
 }
 
-fn normalized_window_id(value: &str) -> Result<String, String> {
+pub(crate) fn normalized_window_id(value: &str) -> Result<String, String> {
     let value = value.trim().to_ascii_lowercase();
     let Some(hex) = value.strip_prefix("0x") else {
         return Err(
@@ -1007,7 +1007,7 @@ fn mouse_button_code(value: &str) -> Result<&'static str, String> {
     }
 }
 
-fn normalized_key(value: &str) -> Result<String, String> {
+pub(crate) fn normalized_key(value: &str) -> Result<String, String> {
     let lower = value.trim().to_ascii_lowercase();
     let key = match lower.as_str() {
         "ctrl" | "control" | "leftctrl" | "ctrl_l" => "CTRL_L",
@@ -1056,7 +1056,7 @@ fn normalized_key(value: &str) -> Result<String, String> {
     Ok(key.into())
 }
 
-fn character_shortcut(character: char) -> Option<(&'static str, &'static str)> {
+pub(crate) fn character_shortcut(character: char) -> Option<(&'static str, &'static str)> {
     let simple = match character {
         'a'..='z' | '0'..='9' => return Some(("", ascii_key(character)?)),
         'A'..='Z' => return Some(("SHIFT", ascii_key(character.to_ascii_lowercase())?)),

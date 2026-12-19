@@ -43,6 +43,7 @@ pub struct RenderArtifacts {
     pub checklist_region: Option<Rect>,
     pub work_activity_rect: Option<Rect>,
     pub work_tool_regions: Vec<(Rect, String)>,
+    pub web_source_regions: Vec<(Rect, String)>,
     pub work_tool_call_rect: Option<Rect>,
     pub work_tool_result_rect: Option<Rect>,
     pub work_tool_call_max_scroll: u16,
@@ -415,6 +416,9 @@ pub fn render(frame: &mut Frame, app: &App) -> RenderArtifacts {
     POPUP_OFFSET_X.with(|offset| offset.set(0));
     SUCCESS_PULSE.with(|value| value.set(0.0));
     if display_overlay != Overlay::None {
+        if display_overlay != Overlay::WorkToolDetail {
+            artifacts.web_source_regions.clear();
+        }
         if !(display_overlay == Overlay::WorkToolDetail
             && app.overlay == Overlay::WorkToolDetail
             && app.work_tool_detail_id.is_some())
@@ -949,6 +953,101 @@ fn render_work_tool_media(
     }
 }
 
+fn append_web_activity(
+    lines: &mut Vec<Line<'_>>,
+    sources: &mut Vec<(usize, String)>,
+    activity: &crate::app::WorkToolActivity,
+    width: u16,
+    t: &Theme,
+) {
+    if !crate::web::is_tool(&activity.name) {
+        return;
+    }
+    lines.push(Line::styled(
+        crate::web::activity(&activity.name, &activity.arguments),
+        Style::default().fg(t.muted),
+    ));
+    if let Some(result) = activity.result.as_ref() {
+        lines.push(Line::styled(
+            crate::web::summary(&activity.name, result),
+            Style::default().fg(t.muted),
+        ));
+        for (title, url) in crate::web::source_links(result).into_iter().take(3) {
+            sources.push((rendered_lines_height(lines, width), url.clone()));
+            let host = reqwest::Url::parse(&url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_owned))
+                .unwrap_or_default();
+            lines.push(Line::styled(
+                ellipsize_display(&format!("  {title} · {host}"), width as usize),
+                Style::default()
+                    .fg(t.accent)
+                    .add_modifier(Modifier::UNDERLINED),
+            ));
+        }
+    }
+    lines.push(Line::from(""));
+}
+
+fn render_web_result(
+    frame: &mut Frame,
+    area: Rect,
+    activity: &crate::app::WorkToolActivity,
+    scroll: u16,
+    t: &Theme,
+    artifacts: &mut RenderArtifacts,
+) -> u16 {
+    let result = activity.result.as_ref().unwrap();
+    let mut lines = vec![
+        Line::styled(
+            crate::web::summary(&activity.name, result),
+            Style::default().fg(t.muted),
+        ),
+        Line::from(""),
+    ];
+    let mut sources = Vec::new();
+    for (title, url) in crate::web::source_links(result) {
+        sources.push((rendered_lines_height(&lines, area.width), url.clone()));
+        lines.push(Line::styled(
+            ellipsize_display(&format!("{title} · {url}"), area.width as usize),
+            Style::default()
+                .fg(t.accent)
+                .add_modifier(Modifier::UNDERLINED),
+        ));
+    }
+    lines.push(Line::from(""));
+    lines.extend(
+        crate::web::readable_content(result)
+            .lines()
+            .map(|s| Line::raw(s.to_owned())),
+    );
+    let max_scroll = rendered_lines_height(&lines, area.width)
+        .saturating_sub(area.height as usize)
+        .min(u16::MAX as usize) as u16;
+    let scroll = scroll.min(max_scroll);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((scroll, 0))
+            .style(Style::default().fg(t.text).bg(t.surface)),
+        area,
+    );
+    for (row, url) in sources {
+        if row >= scroll as usize && row < scroll as usize + area.height as usize {
+            artifacts.web_source_regions.push((
+                Rect::new(
+                    area.x,
+                    area.y + (row - scroll as usize) as u16,
+                    area.width,
+                    1,
+                ),
+                url,
+            ));
+        }
+    }
+    max_scroll
+}
+
 fn render_work_tool_detail(
     frame: &mut Frame,
     app: &App,
@@ -968,6 +1067,7 @@ fn render_work_tool_detail(
     artifacts.modal_rect = Some(area);
     artifacts.image_placements.clear();
     artifacts.audio_regions.clear();
+    artifacts.web_source_regions.clear();
     frame.render_widget(Clear, area);
 
     let Some(activity) = work_activity_by_id(app, id) else {
@@ -1068,20 +1168,32 @@ fn render_work_tool_detail(
             .height
             .saturating_sub(media_height + media_gap),
     );
-    artifacts.work_tool_result_max_scroll = render_tool_value(
-        frame,
-        result_body,
-        tool_value_text(
-            activity.result.as_ref(),
-            if activity.status == crate::app::WorkToolStatus::Running {
-                "Waiting for tool return…"
-            } else {
-                "No return value"
-            },
-        ),
-        app.work_tool_result_scroll,
-        t,
-    );
+    artifacts.work_tool_result_max_scroll =
+        if crate::web::is_tool(&activity.name) && activity.result.is_some() {
+            render_web_result(
+                frame,
+                result_body,
+                activity,
+                app.work_tool_result_scroll,
+                t,
+                artifacts,
+            )
+        } else {
+            render_tool_value(
+                frame,
+                result_body,
+                tool_value_text(
+                    activity.result.as_ref(),
+                    if activity.status == crate::app::WorkToolStatus::Running {
+                        "Waiting for tool return…"
+                    } else {
+                        "No return value"
+                    },
+                ),
+                app.work_tool_result_scroll,
+                t,
+            )
+        };
     if let Some(attachment) = media.filter(|_| media_height > 0) {
         let media_area = Rect::new(
             result_content.x,
@@ -2161,6 +2273,7 @@ fn render_conversation_content(
     let mut assistant_rows = Vec::new();
     let mut selectable_rows = Vec::new();
     let mut work_mode_proposal_buttons = Vec::new();
+    let mut web_source_rows = Vec::new();
     let mut code_block_index = 0;
     for (message_index, message) in chat.messages.iter().enumerate() {
         let message_start = lines.len();
@@ -2281,8 +2394,14 @@ fn render_conversation_content(
                                 &mut code_block_index,
                                 &mut assistant_rows,
                             ),
-                            crate::app::ResponsePart::Tool(_)
-                            | crate::app::ResponsePart::WorkTool(_) => {}
+                            crate::app::ResponsePart::Tool(_) => {}
+                            crate::app::ResponsePart::WorkTool(activity) => append_web_activity(
+                                &mut lines,
+                                &mut web_source_rows,
+                                activity,
+                                inner.width,
+                                t,
+                            ),
                             crate::app::ResponsePart::WorkSeparator(elapsed_ms) => {
                                 if chat.work_mode {
                                     append_work_separator(
@@ -2394,7 +2513,10 @@ fn render_conversation_content(
                 crate::app::ResponsePart::Text(text) => {
                     lines.extend(markdown::render_structured(text, t, inner.width).lines)
                 }
-                crate::app::ResponsePart::Tool(_) | crate::app::ResponsePart::WorkTool(_) => {}
+                crate::app::ResponsePart::Tool(_) => {}
+                crate::app::ResponsePart::WorkTool(activity) => {
+                    append_web_activity(&mut lines, &mut web_source_rows, activity, inner.width, t)
+                }
                 crate::app::ResponsePart::WorkSeparator(elapsed_ms) => {
                     if chat.work_mode {
                         append_work_separator(&mut lines, *elapsed_ms, inner.width as usize, t);
@@ -2462,6 +2584,14 @@ fn render_conversation_content(
             .saturating_sub(chat_scroll as usize)
     };
     frame.render_widget(paragraph.scroll((scroll as u16, 0)), inner);
+    for (row, url) in web_source_rows {
+        if row >= scroll && row < scroll + inner.height as usize {
+            artifacts.web_source_regions.push((
+                Rect::new(inner.x, inner.y + (row - scroll) as u16, inner.width, 1),
+                url,
+            ));
+        }
+    }
     for (logical, text, message_index, right_aligned) in selectable_rows {
         if logical >= scroll && logical < scroll + inner.height as usize {
             let text_width = text.width().min(inner.width as usize) as u16;
@@ -4848,63 +4978,124 @@ fn render_search_settings(
     t: &Theme,
     artifacts: &mut RenderArtifacts,
 ) {
-    let area = popup(frame, 66, 13);
+    let area = popup(frame, 72, 19);
     frame.render_widget(Clear, area);
-    let inner = popup_block(crate::i18n::tr(app.language, "Search"), t).inner(area);
+    let block = popup_block("Web research", t);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let c = &app.search_draft;
+    let key = if app.search_editing && app.search_field == 1 {
+        "•".repeat(app.secret_input.len().min(30))
+    } else {
+        crate::secrets::search_key_hint(c.backend)
+    };
     let values = [
-        app.search_draft.backend.label().to_owned(),
-        app.search_draft.max_results.to_string(),
-        app.search_draft.max_retry_queries.to_string(),
-        format!("{:.1}", app.search_draft.relevance_threshold),
+        c.backend.label().to_owned(),
+        key,
+        c.effective_mode().into(),
+        if c.allow_paid {
+            "Allowed · consumes credits"
+        } else {
+            "Blocked"
+        }
+        .into(),
+        c.max_results.to_string(),
+        if app.search_editing && app.search_field == 5 {
+            app.search_input.clone()
+        } else {
+            if c.searxng_url.is_empty() {
+                "Not configured".into()
+            } else {
+                c.searxng_url.clone()
+            }
+        },
+        if c.allow_private_searxng {
+            "Allowed for configured instance only"
+        } else {
+            "Blocked"
+        }
+        .into(),
+        c.max_queries.to_string(),
+        c.max_pages.to_string(),
+        format!("~{}", c.max_response_tokens),
+        format!("~{}", c.max_total_tokens),
+        format!("\u{24}{:.2} per turn", c.max_spend_usd),
+        format!("{}s", c.timeout_secs),
+        format!("{} minutes", c.page_cache_ttl_secs / 60),
     ];
     let labels = [
-        "Backend",
-        "Maximum results",
-        "Maximum retry queries",
-        "Relevance threshold",
+        "Provider",
+        "API key",
+        "Search mode",
+        "Paid searches",
+        "Results per query",
+        "SearXNG URL",
+        "Private SearXNG",
+        "Query limit",
+        "Page limit",
+        "Excerpt token limit",
+        "Total web token limit",
+        "Spending limit",
+        "Request timeout",
+        "Page cache TTL",
     ];
+    let visible = inner.height.saturating_sub(2) as usize;
+    let start = app.search_field.saturating_sub(visible.saturating_sub(1));
     let items = labels
-        .into_iter()
+        .iter()
         .zip(values)
         .enumerate()
+        .skip(start)
+        .take(visible)
         .map(|(index, (label, value))| {
+            let rect = Rect::new(inner.x, inner.y + (index - start) as u16, inner.width, 1);
+            artifacts.overlay_rows.push((rect, index));
             ListItem::new(Line::from(vec![
-                Span::styled(format!("{label:<25}"), Style::default().fg(t.text)),
-                Span::styled(value, Style::default().fg(t.muted)),
+                Span::styled(format!("{label:<23}"), Style::default().fg(t.text)),
+                Span::styled(
+                    value,
+                    Style::default().fg(if index == 3 && c.allow_paid {
+                        t.user
+                    } else {
+                        t.muted
+                    }),
+                ),
             ]))
-            .style(Style::default().bg(
-                if hovered(
-                    app,
-                    Rect::new(inner.x, inner.y + index as u16, inner.width, 1),
-                ) {
-                    t.surface_high
-                } else {
-                    t.surface
-                },
-            ))
+            .style(Style::default().bg(if hovered(app, rect) {
+                t.surface_high
+            } else {
+                t.surface
+            }))
         })
         .collect::<Vec<_>>();
-    artifacts
-        .overlay_rows
-        .extend((0..labels.len()).map(|index| {
-            (
-                Rect::new(inner.x, inner.y + index as u16, inner.width, 1),
-                index,
-            )
-        }));
-    let mut state = ListState::default().with_selected(Some(app.search_field));
+    let mut state = ListState::default().with_selected(Some(app.search_field - start));
     frame.render_stateful_widget(
         List::new(items)
-            .block(popup_block(crate::i18n::tr(app.language, "Search"), t))
             .highlight_symbol(selection_symbol(app))
             .highlight_style(
                 Style::default()
                     .bg(t.surface_high)
                     .add_modifier(Modifier::BOLD),
             ),
-        area,
+        Rect::new(inner.x, inner.y, inner.width, visible as u16),
         &mut state,
     );
+    if inner.height >= 2 {
+        frame.render_widget(
+            Paragraph::new(if app.search_editing {
+                "Enter save field · Esc cancel"
+            } else {
+                "↑↓ select · ←→ change · Enter edit · Ctrl+S save · Ctrl+D remove key"
+            })
+            .style(Style::default().fg(t.muted)),
+            Rect::new(inner.x, inner.bottom() - 2, inner.width, 1),
+        );
+        frame.render_widget(
+            Paragraph::new("Keys never authorize billing. No automatic provider fallback.")
+                .style(Style::default().fg(t.muted)),
+            Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
+        );
+    }
 }
 
 fn render_text_actions(frame: &mut Frame, app: &App, t: &Theme, artifacts: &mut RenderArtifacts) {
@@ -7985,6 +8176,69 @@ mod tests {
                 assert!(!screen.sidebar.unwrap().intersects(screen.main));
             }
         }
+    }
+    #[test]
+    fn web_result_view_is_readable_clickable_and_resize_safe() {
+        let activity = crate::app::WorkToolActivity {
+            id: "research-1".into(),
+            name: "web_search".into(),
+            label: "Search".into(),
+            arguments: serde_json::json!({"query":"Rust"}),
+            result: Some(
+                serde_json::json!({"results":[{"title":"Official Rust","url":"https://rust-lang.org/","snippet":"Readable research excerpt"}]}),
+            ),
+            detail: String::new(),
+            status: crate::app::WorkToolStatus::Success,
+            elapsed_ms: 0,
+        };
+        for (width, height) in [(80, 20), (30, 8), (12, 3)] {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+            let app = App::default();
+            let mut artifacts = RenderArtifacts::default();
+            terminal
+                .draw(|frame| {
+                    render_web_result(
+                        frame,
+                        frame.area(),
+                        &activity,
+                        0,
+                        &app.theme(),
+                        &mut artifacts,
+                    );
+                })
+                .unwrap();
+            let text = rendered_text(&terminal);
+            assert!(!text.contains("\"results\""));
+            if height <= 3 {
+                assert!(artifacts.web_source_regions.is_empty());
+                continue;
+            }
+            assert_eq!(artifacts.web_source_regions.len(), 1);
+            let (rect, url) = &artifacts.web_source_regions[0];
+            assert!(rect.right() <= width && rect.bottom() <= height);
+            assert_eq!(url, "https://rust-lang.org/");
+        }
+    }
+    #[test]
+    fn search_key_edit_never_renders_the_secret() {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 30)).unwrap();
+        let app = App {
+            overlay: Overlay::SearchSettings,
+            search_editing: true,
+            search_field: 1,
+            secret_input: "never-show-this-key".chars().collect(),
+            ..Default::default()
+        };
+        terminal
+            .draw(|frame| {
+                let _ = render(frame, &app);
+            })
+            .unwrap();
+        let text = rendered_text(&terminal);
+        assert!(!text.contains("never-show"));
+        assert!(text.contains('•'));
     }
 
     #[test]

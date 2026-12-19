@@ -70,7 +70,12 @@ pub fn load() -> Result<App> {
     let root = data_root()?;
     let index_path = root.join("index.json");
     if !index_path.exists() {
-        return Ok(App::default());
+        let mut app = App::default();
+        app.search_config = crate::web::load_config().map_err(anyhow::Error::msg)?;
+        app.search_draft = app.search_config.clone();
+        app.recall_config.web_cache_ttl_secs = app.search_config.page_cache_ttl_secs;
+        app.recall_draft.web_cache_ttl_secs = app.search_config.page_cache_ttl_secs;
+        return Ok(app);
     }
     let index: Index = read_json(&index_path)?;
     let needs_message_id_migration = index.version < 2;
@@ -82,7 +87,12 @@ pub fn load() -> Result<App> {
         }
     }
     if chats.is_empty() {
-        return Ok(App::default());
+        let mut app = App::default();
+        app.search_config = crate::web::load_config().map_err(anyhow::Error::msg)?;
+        app.search_draft = app.search_config.clone();
+        app.recall_config.web_cache_ttl_secs = app.search_config.page_cache_ttl_secs;
+        app.recall_draft.web_cache_ttl_secs = app.search_config.page_cache_ttl_secs;
+        return Ok(app);
     }
     let active_chat = chats
         .iter()
@@ -115,8 +125,10 @@ pub fn load() -> Result<App> {
     app.new_chat_on_startup = settings.new_chat_on_startup;
     app.default_reasoning_mode = settings.default_reasoning_mode;
     app.language = settings.language;
-    app.search_config = settings.search.clone();
-    app.search_draft = settings.search;
+    app.search_config = crate::web::load_config().map_err(anyhow::Error::msg)?;
+    app.search_draft = app.search_config.clone();
+    app.recall_config.web_cache_ttl_secs = app.search_config.page_cache_ttl_secs;
+    app.recall_draft.web_cache_ttl_secs = app.search_config.page_cache_ttl_secs;
     app.keybinds = settings.keybinds.clone();
     app.keybind_draft = settings.keybinds;
     app.presets = load_presets().unwrap_or_default();
@@ -247,6 +259,25 @@ fn load_settings() -> Result<Settings> {
     } else {
         Ok(Settings::default())
     }
+}
+
+// Read the same settings/presets without loading chats, recall, or saving UI state.
+pub(crate) fn coding_defaults(name: Option<&str>) -> Result<(Option<Preset>, ReasoningMode)> {
+    let settings = load_settings()?;
+    let presets = load_presets()?;
+    let preset = if let Some(name) = name {
+        Some(
+            presets
+                .into_iter()
+                .find(|p| p.name == name || p.id.to_string() == name)
+                .with_context(|| format!("RECA preset {name:?} not found"))?,
+        )
+    } else {
+        presets
+            .into_iter()
+            .find(|p| Some(p.id) == settings.default_preset)
+    };
+    Ok((preset, settings.default_reasoning_mode))
 }
 fn data_root() -> Result<PathBuf> {
     Ok(dirs::data_local_dir()

@@ -1,0 +1,14 @@
+~/Development/test 󰣏󰨐󰜋󰨐󰣏
+❯ cargo test
+running 2 tests
+test árvíz 👩‍💻 ... ok
+
+test result: ok
+
+~/Development/test 󰣏󰨐󰜋󰨐󰣏
+❯ rg --files
+src/main.rs
+
+~/Development/test 󰣏󰨐󰜋󰨐󰣏
+❯ implemented this and that
+fish: Unknown command: implemented

@@ -1243,6 +1243,15 @@ async fn agent_loop(
     let mut visible_tools_used = false;
     let mut empty_final_retries = 0;
     let mut work_mode_proposed = false;
+    let research = std::sync::Arc::new(crate::web::Research::new(
+        search_config.clone(),
+        web_search_enabled,
+    ));
+    if let Some(system) = messages.iter_mut().find(|m| m["role"] == "system")
+        && let Some(text) = system["content"].as_str()
+    {
+        system["content"] = json!(format!("{text}\n{}", crate::web::INSTRUCTIONS));
+    }
     let mut inferred_changes = BTreeMap::<String, (u64, u64)>::new();
     let computer_session = (computer_access != ComputerAccess::None).then(|| {
         std::sync::Arc::new(std::sync::Mutex::new(
@@ -1444,7 +1453,7 @@ async fn agent_loop(
         };
         let _ = tx.send(ProviderEvent::AgentActivity(activity.into()));
         for call in &result.tool_calls {
-            if show_tool_activity(&call.name, work_mode) {
+            if show_tool_activity(&call.name, work_mode) || is_web_tool(&call.name) {
                 let _ = tx.send(ProviderEvent::WorkTool(work_tool_activity(
                     call,
                     WorkToolStatus::Running,
@@ -1461,8 +1470,7 @@ async fn agent_loop(
             preset_id: preset_id.map(str::to_owned),
             max_recall_results: recall_config.max_results.clamp(1, 25),
             work_mode,
-            web_cache_ttl_secs: recall_config.web_cache_ttl_secs,
-            search_config: search_config.clone(),
+            research: Some(research.clone()),
             image_api_key: image_api_key.clone(),
             image_model: image_model.to_owned(),
             image_capabilities: image_capabilities.cloned(),
@@ -1708,7 +1716,7 @@ async fn agent_loop(
                 let _ = tx.send(ProviderEvent::Title(title.to_owned(), keywords));
                 needs_title = false;
             }
-            if show_tool_activity(&call.name, work_mode) {
+            if show_tool_activity(&call.name, work_mode) || is_web_tool(&call.name) {
                 let _ = tx.send(ProviderEvent::WorkTool(work_tool_activity_with_result(
                     &call,
                     tool_status,
@@ -1760,7 +1768,7 @@ fn execute_tool_with_media_events(
 }
 
 fn is_web_tool(name: &str) -> bool {
-    matches!(name, "web_search" | "fetch_url")
+    crate::web::is_tool(name)
 }
 fn is_memory_or_conversation_tool(name: &str) -> bool {
     name.starts_with("memory_") || name.starts_with("conversation_")
@@ -1793,7 +1801,19 @@ fn work_tool_activity_with_result(
         "search_files" | "web_search" | "conversation_search" | "conversation_search_messages" => {
             ("Search", quoted_detail(&query()))
         }
-        "fetch_url" => ("Fetch", args["url"].as_str().unwrap_or("").to_owned()),
+        "web_search_many" => (
+            "Search",
+            format!("{} queries", args["queries"].as_array().map_or(0, Vec::len)),
+        ),
+        "web_open" | "web_extract" | "fetch_url" => (
+            "Open",
+            args["url_or_result_id"]
+                .as_str()
+                .or_else(|| args["url"].as_str())
+                .unwrap_or("")
+                .to_owned(),
+        ),
+        "web_find" => ("Find", quoted_detail(args["text"].as_str().unwrap_or(""))),
         "generate_image" => (
             "Generate image",
             args["output_path"]

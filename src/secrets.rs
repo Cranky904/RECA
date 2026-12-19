@@ -3,6 +3,97 @@ use std::{fs, io::Write, path::PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+/// Atomically save user configuration/credentials with private permissions.
+pub(crate) fn save_private_json(path: &std::path::Path, value: &impl Serialize) -> Result<()> {
+    let parent = path.parent().context("private file has no parent")?;
+    fs::create_dir_all(parent)?;
+    restrict_directory(parent)?;
+    let temp = parent.join(format!(".reca-save-{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| {
+        write_private_result(&temp, &serde_json::to_vec_pretty(value)?)?;
+        fs::rename(&temp, path)?;
+        restrict_file(path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct SearchCredentials {
+    #[serde(default)]
+    version: u8,
+    #[serde(default)]
+    keys: std::collections::BTreeMap<String, String>,
+}
+fn search_credentials_path() -> Result<PathBuf> {
+    Ok(dirs::config_dir()
+        .context("no config directory")?
+        .join("reca/search-credentials.json"))
+}
+fn search_credentials() -> Result<SearchCredentials> {
+    let path = search_credentials_path()?;
+    if !path.exists() {
+        return Ok(SearchCredentials::default());
+    }
+    serde_json::from_slice(&fs::read(path)?).context("invalid search credentials file")
+}
+pub fn get_search_key(backend: crate::web::SearchBackend) -> Result<Option<String>> {
+    if !backend.paid() {
+        return Ok(None);
+    }
+    if let Ok(key) = std::env::var(backend.key_name())
+        && !key.trim().is_empty()
+    {
+        return Ok(Some(key));
+    }
+    Ok(search_credentials()?
+        .keys
+        .get(backend.key_name())
+        .cloned()
+        .filter(|k| !k.trim().is_empty()))
+}
+pub fn save_search_key(backend: crate::web::SearchBackend, key: &str) -> Result<()> {
+    anyhow::ensure!(
+        backend.paid(),
+        "selected search provider does not need an API key"
+    );
+    anyhow::ensure!(
+        !key.trim().is_empty() && key.len() <= 4096 && !key.contains(['\n', '\r', '\0']),
+        "invalid search API key"
+    );
+    let mut credentials = search_credentials()?;
+    credentials.version = 1;
+    credentials
+        .keys
+        .insert(backend.key_name().into(), key.trim().into());
+    save_private_json(&search_credentials_path()?, &credentials)
+}
+pub fn delete_search_key(backend: crate::web::SearchBackend) -> Result<()> {
+    let mut credentials = search_credentials()?;
+    credentials.keys.remove(backend.key_name());
+    save_private_json(&search_credentials_path()?, &credentials)
+}
+pub fn search_key_hint(backend: crate::web::SearchBackend) -> String {
+    if !backend.paid() {
+        return "Not required".into();
+    }
+    match get_search_key(backend) {
+        Ok(Some(key)) => format!(
+            "••••{}",
+            key.chars()
+                .rev()
+                .take(4)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect::<String>()
+        ),
+        _ => "Not configured".into(),
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Credentials {
     version: u8,
@@ -91,6 +182,21 @@ fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     restrict_file(path)
+}
+
+pub(crate) fn write_private_result(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    // Explicit output path; never overwrite a symlink or existing user file.
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
 }
 
 #[cfg(unix)]

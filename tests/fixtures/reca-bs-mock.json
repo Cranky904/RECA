@@ -1,0 +1,6 @@
+[
+  {"tool_calls":[{"name":"list_directory","arguments":{"path":".","depth":1}}]},
+  {"tool_calls":[{"name":"read_file","arguments":{"path":"Cargo.toml","line_count":60}}]},
+  {"tool_calls":[{"name":"git_inspect","arguments":{"view":"status"}}]},
+  {"content":"Mock run complete: inspected files, Cargo configuration, and Git status. No model credits were used."}
+]

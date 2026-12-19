@@ -1,0 +1,13 @@
+~/Development/test 󰣏󰨐󰜋󰨐󰣏
+❯ cargo test
+running
+Context: 25/100 input tokens (provider reported) · crossed 25%
+Context: 95/100 input tokens (provider reported) · crossed 50%, 75%, 90%, 95%
+
+~/Development/test 󰣏󰨐󰜋󰨐󰣏
+❯ inspect file src/main.rs
+Context compacted
+Context: 25/100 input tokens (provider reported) · crossed 25%
+
+~/Development/test 󰣏󰨐󰜋󰨐󰣏
+❯ inspect file Cargo.toml

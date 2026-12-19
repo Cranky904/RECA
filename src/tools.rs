@@ -1,7 +1,7 @@
 use crate::{
     app::{
         Attachment, AttachmentKind, ComputerAccess, FilesystemAccess, ImageModelCapabilities,
-        MediaGenerationMetadata, MemoryAccess, SearchBackend, SearchConfig, Usage, WorkFileChange,
+        MediaGenerationMetadata, MemoryAccess, Usage, WorkFileChange,
     },
     memory, recall,
 };
@@ -16,7 +16,6 @@ use std::{
     collections::BTreeMap,
     fs,
     io::{Read, Write},
-    net::IpAddr,
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
@@ -26,8 +25,6 @@ use walkdir::WalkDir;
 
 const MAX_FILE_BYTES: u64 = 256 * 1024;
 const MAX_RESULTS: usize = 100;
-const MAX_WEB_BYTES: u64 = 1024 * 1024;
-const MAX_WEB_CHARS: usize = 30_000;
 const MAX_IMAGE_INPUT_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_IMAGE_INPUT_PIXELS: u64 = 8192 * 8192;
 const MODEL_IMAGE_INPUT_KEY: &str = "_reca_image_input";
@@ -53,8 +50,7 @@ pub struct ToolContext {
     pub preset_id: Option<String>,
     pub max_recall_results: usize,
     pub work_mode: bool,
-    pub web_cache_ttl_secs: u64,
-    pub search_config: SearchConfig,
+    pub research: Option<std::sync::Arc<crate::web::Research>>,
     pub image_api_key: Option<String>,
     pub image_model: String,
     pub image_capabilities: Option<ImageModelCapabilities>,
@@ -325,9 +321,7 @@ pub fn definitions_with_image(
         ]);
     }
     if web_search_enabled {
-        tools.extend([
-        json!({"type":"function","function":{"name":"web_search","description":"Search the public web for current information. Returns titles, URLs, and short snippets; use fetch_url to inspect a result.","parameters":{"type":"object","properties":{"query":{"type":"string"},"max_results":{"type":"integer","minimum":1,"maximum":10}},"required":["query"]}}}),
-        json!({"type":"function","function":{"name":"fetch_url","description":"Fetch a public HTTP or HTTPS page and return readable text. Use this after web_search when the page contents are needed.","parameters":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}}})]);
+        tools.extend(crate::web::definitions());
     }
     if needs_title {
         tools.push(json!({"type":"function","function":{"name":"set_conversation_title","description":"Set a concise descriptive title and 5–15 useful lexical retrieval keywords for this new conversation. Call exactly once during the first response.","parameters":{"type":"object","properties":{"title":{"type":"string","minLength":2,"maxLength":48},"keywords":{"type":"array","items":{"type":"string"},"minItems":5,"maxItems":15}},"required":["title","keywords"]}}}));
@@ -606,8 +600,13 @@ pub fn execute(name: &str, arguments: &str, context: &ToolContext) -> Result<Val
             )
             .map_err(|e| e.to_string())
         }
-        "web_search" => web_search(&args, context),
-        "fetch_url" => fetch_url(&args, context),
+        name if crate::web::is_tool(name) => context
+            .research
+            .as_ref()
+            .ok_or_else(|| {
+                "Web research is disabled or was not initialized for this turn".to_owned()
+            })?
+            .execute(name, &args),
         "set_conversation_title" => {
             let title = args["title"].as_str().ok_or("title is required")?.trim();
             if title.is_empty() {
@@ -2674,11 +2673,7 @@ pub fn display_call(name: &str, arguments: &str) -> String {
         "conversation_overview" => "Read conversation overview".into(),
         "conversation_search_messages" => "Searched original conversation messages".into(),
         "conversation_read_range" => "Read original conversation range".into(),
-        "web_search" => format!(
-            "Searched the web for “{}”",
-            args["query"].as_str().unwrap_or("")
-        ),
-        "fetch_url" => format!("Fetched {}", args["url"].as_str().unwrap_or("URL")),
+        name if crate::web::is_tool(name) => crate::web::activity(name, &args),
         "set_conversation_title" => "Named the conversation".into(),
         "memory_search" => "Searched memory".into(),
         "memory_inspect" => format!("Inspected memory {}", args["id"].as_str().unwrap_or("")),
@@ -3503,396 +3498,6 @@ fn diff_preview(old: &str, new: &str) -> String {
         result
     }
 }
-fn web_client() -> Result<reqwest::blocking::Client, String> {
-    reqwest::blocking::Client::builder()
-        .user_agent("RECA/0.1 (+https://github.com/reca)")
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 5 {
-                attempt.stop()
-            } else if public_url(attempt.url()).is_ok() {
-                attempt.follow()
-            } else {
-                attempt.stop()
-            }
-        }))
-        .build()
-        .map_err(|e| format!("Could not create web client: {e}"))
-}
-fn public_url(url: &reqwest::Url) -> Result<(), String> {
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err("Only HTTP and HTTPS URLs are supported".into());
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err("URLs containing credentials are not supported".into());
-    }
-    let host = url.host_str().ok_or("URL has no host")?;
-    if host.eq_ignore_ascii_case("localhost") || host.ends_with(".localhost") {
-        return Err("Local network URLs are not available to web tools".into());
-    }
-    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
-        let private = match ip {
-            IpAddr::V4(ip) => {
-                ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified()
-            }
-            IpAddr::V6(ip) => {
-                ip.is_loopback()
-                    || ip.is_unique_local()
-                    || ip.is_unicast_link_local()
-                    || ip.is_unspecified()
-            }
-        };
-        if private {
-            return Err("Local network URLs are not available to web tools".into());
-        }
-    }
-    Ok(())
-}
-fn response_text(
-    response: reqwest::blocking::Response,
-) -> Result<(String, String, String), String> {
-    let status = response.status();
-    if !status.is_success() {
-        return Err(format!("Website returned {status}"));
-    }
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_WEB_BYTES)
-    {
-        return Err("Web page exceeds the 1 MiB limit".into());
-    }
-    let final_url = response.url().to_string();
-    let content_type = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if !(content_type.contains("text/")
-        || content_type.contains("html")
-        || content_type.contains("json")
-        || content_type.is_empty())
-    {
-        return Err(format!("Unsupported web content type: {content_type}"));
-    }
-    let mut bytes = Vec::new();
-    response
-        .take(MAX_WEB_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("Could not read page: {e}"))?;
-    if bytes.len() as u64 > MAX_WEB_BYTES {
-        return Err("Web page exceeds the 1 MiB limit".into());
-    }
-    let body = String::from_utf8_lossy(&bytes).into_owned();
-    Ok((body, final_url, content_type))
-}
-fn clean_text(value: impl Iterator<Item = String>) -> String {
-    let text = value
-        .flat_map(|part| {
-            part.split_whitespace()
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    text.chars().take(MAX_WEB_CHARS).collect()
-}
-fn web_search(args: &Value, context: &ToolContext) -> Result<Value, String> {
-    let raw = args["query"].as_str().ok_or("query is required")?.trim();
-    if raw.is_empty() {
-        return Err("query cannot be empty".into());
-    }
-    let query = clean_search_query(raw);
-    let max = args["max_results"]
-        .as_u64()
-        .map_or(context.search_config.max_results, |v| v as usize)
-        .clamp(1, context.search_config.max_results.clamp(1, 10));
-    let mut results = Vec::new();
-    let mut rejected = 0;
-    for attempt in alternate_queries(&query, context.search_config.max_retry_queries) {
-        let candidates = search_backend(context.search_config.backend, &attempt, max * 3)?;
-        let count = candidates.len();
-        let mut ranked = rank_results(
-            &query,
-            candidates,
-            context.search_config.relevance_threshold,
-        );
-        rejected += count.saturating_sub(ranked.len());
-        results.append(&mut ranked);
-        deduplicate_results(&mut results);
-        if results.len() >= max {
-            break;
-        }
-    }
-    results.truncate(max);
-    crate::debug_log::write(format!(
-        "web_search raw_query={raw:?} cleaned_query={query:?} rejected={rejected} accepted={}",
-        results.len()
-    ));
-    let quality = if results.is_empty() {
-        "no_relevant_results"
-    } else {
-        "ok"
-    };
-    Ok(
-        json!({"raw_query":raw,"query":query,"results":results,"provider":context.search_config.backend.label(),"quality":quality,"rejected":rejected}),
-    )
-}
-
-fn search_backend(backend: SearchBackend, query: &str, max: usize) -> Result<Vec<Value>, String> {
-    match backend {
-        SearchBackend::Bing => search_bing(query, max),
-    }
-}
-fn search_bing(query: &str, max: usize) -> Result<Vec<Value>, String> {
-    let response = web_client()?
-        .get("https://www.bing.com/search")
-        .query(&[("q", query), ("count", &max.to_string())])
-        .send()
-        .map_err(|e| format!("Web search failed: {e}"))?;
-    let (body, _, _) = response_text(response)?;
-    let results = parse_bing_results(&body, max)?;
-    Ok(results)
-}
-
-fn search_terms(text: &str) -> Vec<String> {
-    const STOP: &[&str] = &[
-        "a",
-        "an",
-        "and",
-        "are",
-        "can",
-        "could",
-        "do",
-        "find",
-        "for",
-        "happening",
-        "hey",
-        "i",
-        "is",
-        "it",
-        "lately",
-        "me",
-        "of",
-        "on",
-        "please",
-        "search",
-        "show",
-        "tell",
-        "the",
-        "to",
-        "what",
-        "whats",
-        "with",
-        "would",
-        "you",
-    ];
-    text.split(|c: char| !c.is_alphanumeric() && !matches!(c, '.' | '+' | '#' | '-'))
-        .map(str::to_lowercase)
-        .filter(|s| s.len() > 1 && !STOP.contains(&s.as_str()))
-        .collect()
-}
-fn clean_search_query(raw: &str) -> String {
-    let wants_fresh = raw.split(|c: char| !c.is_alphanumeric()).any(|word| {
-        matches!(
-            word.to_lowercase().as_str(),
-            "latest" | "lately" | "recent" | "recently" | "current" | "today"
-        )
-    });
-    let mut quotes = Vec::new();
-    let mut plain = String::new();
-    let mut quoted = String::new();
-    let mut inside = false;
-    for c in raw.chars() {
-        if c == '"' {
-            if inside && !quoted.trim().is_empty() {
-                quotes.push(format!("\"{}\"", quoted.trim()));
-                quoted.clear();
-            }
-            inside = !inside;
-        } else if inside {
-            quoted.push(c);
-        } else {
-            plain.push(c);
-        }
-    }
-    let mut terms = search_terms(&plain);
-    terms.dedup();
-    quotes.extend(terms);
-    if wants_fresh
-        && !quotes
-            .iter()
-            .any(|term| term.eq_ignore_ascii_case("latest"))
-    {
-        quotes.push("latest".into());
-    }
-    quotes.join(" ")
-}
-fn alternate_queries(query: &str, retries: usize) -> Vec<String> {
-    let mut out = vec![query.to_owned()];
-    if retries > 0 && !query.to_lowercase().contains("latest") {
-        out.push(format!("{query} latest"));
-    }
-    if retries > 1 {
-        let short = search_terms(query)
-            .into_iter()
-            .take(5)
-            .collect::<Vec<_>>()
-            .join(" ");
-        if !short.is_empty() && !out.contains(&short) {
-            out.push(short);
-        }
-    }
-    out.truncate(retries.min(2) + 1);
-    out
-}
-fn rank_results(query: &str, candidates: Vec<Value>, threshold: f64) -> Vec<Value> {
-    let terms = search_terms(query);
-    let phrase = query.trim_matches('"').to_lowercase();
-    let mut scored = Vec::new();
-    for mut value in candidates {
-        let title = value["title"].as_str().unwrap_or("").to_lowercase();
-        let snippet = value["snippet"].as_str().unwrap_or("").to_lowercase();
-        let url = value["url"].as_str().unwrap_or("").to_lowercase();
-        let th = terms.iter().filter(|t| title.contains(t.as_str())).count();
-        let sh = terms
-            .iter()
-            .filter(|t| snippet.contains(t.as_str()))
-            .count();
-        if th + sh == 0 {
-            continue;
-        }
-        let mut score = th as f64 * 2.5 + sh as f64;
-        if phrase.split_whitespace().count() > 1 && title.contains(&phrase) {
-            score += 5.0
-        }
-        if [
-            ".gov/",
-            ".edu/",
-            "github.com/",
-            "docs.",
-            "developer.",
-            "openai.com/",
-        ]
-        .iter()
-        .any(|d| url.contains(d))
-        {
-            score += 1.5
-        }
-        if query.to_lowercase().contains("latest")
-            && (snippet.contains("2026") || snippet.contains("2025"))
-        {
-            score += 1.0
-        }
-        if score >= threshold {
-            value["relevance_score"] = json!(score);
-            scored.push((score, value));
-        }
-    }
-    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-    scored.into_iter().map(|(_, v)| v).collect()
-}
-fn deduplicate_results(results: &mut Vec<Value>) {
-    let mut urls = std::collections::HashSet::new();
-    let mut titles = std::collections::HashSet::new();
-    let mut domains = std::collections::HashMap::new();
-    results.retain(|v| {
-        let url = v["url"]
-            .as_str()
-            .unwrap_or("")
-            .trim_end_matches('/')
-            .to_lowercase();
-        let title = v["title"].as_str().unwrap_or("").to_lowercase();
-        let domain = reqwest::Url::parse(&url)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_owned))
-            .unwrap_or_default();
-        let count = domains.entry(domain).or_insert(0usize);
-        let keep = urls.insert(url) && titles.insert(title) && *count < 2;
-        if keep {
-            *count += 1
-        }
-        keep
-    })
-}
-
-fn parse_bing_results(body: &str, max: usize) -> Result<Vec<Value>, String> {
-    let document = scraper::Html::parse_document(body);
-    let result_selector = scraper::Selector::parse("li.b_algo").map_err(|e| e.to_string())?;
-    let title_selector = scraper::Selector::parse("h2 a").map_err(|e| e.to_string())?;
-    let snippet_selector = scraper::Selector::parse(".b_caption p").map_err(|e| e.to_string())?;
-    let mut results = Vec::new();
-    for result in document.select(&result_selector).take(max) {
-        let Some(link) = result.select(&title_selector).next() else {
-            continue;
-        };
-        let title = clean_text(link.text().map(str::to_owned));
-        let url = link.value().attr("href").unwrap_or("").to_owned();
-        if !url.starts_with("http://") && !url.starts_with("https://") {
-            continue;
-        }
-        let snippet = result
-            .select(&snippet_selector)
-            .next()
-            .map(|s| clean_text(s.text().map(str::to_owned)))
-            .unwrap_or_default();
-        results.push(json!({"title":title,"url":url,"snippet":snippet}));
-    }
-    Ok(results)
-}
-fn fetch_url(args: &Value, context: &ToolContext) -> Result<Value, String> {
-    let raw = args["url"].as_str().ok_or("url is required")?;
-    type WebCache = std::collections::HashMap<String, (std::time::Instant, Value)>;
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<WebCache>> = std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    if context.web_cache_ttl_secs > 0
-        && let Some((stored, value)) = cache.lock().map_err(|_| "Web cache unavailable")?.get(raw)
-        && stored.elapsed() < Duration::from_secs(context.web_cache_ttl_secs)
-    {
-        let mut value = value.clone();
-        value["cache_hit"] = Value::Bool(true);
-        return Ok(value);
-    }
-    let url = reqwest::Url::parse(raw).map_err(|e| format!("Invalid URL: {e}"))?;
-    public_url(&url)?;
-    let response = web_client()?
-        .get(url)
-        .send()
-        .map_err(|e| format!("Fetch failed: {e}"))?;
-    let (body, final_url, content_type) = response_text(response)?;
-    let is_html = content_type.contains("html")
-        || body.trim_start().starts_with("<!DOCTYPE html")
-        || body.trim_start().starts_with("<html");
-    let (title, text) = if is_html {
-        let document = scraper::Html::parse_document(&body);
-        let title_selector = scraper::Selector::parse("title").map_err(|e| e.to_string())?;
-        let body_selector = scraper::Selector::parse("body").map_err(|e| e.to_string())?;
-        (
-            document
-                .select(&title_selector)
-                .next()
-                .map(|e| clean_text(e.text().map(str::to_owned)))
-                .unwrap_or_default(),
-            document
-                .select(&body_selector)
-                .next()
-                .map(|e| clean_text(e.text().map(str::to_owned)))
-                .unwrap_or_default(),
-        )
-    } else {
-        (String::new(), clean_text(std::iter::once(body)))
-    };
-    let truncated = text.chars().count() >= MAX_WEB_CHARS;
-    let value = json!({"url":final_url,"title":title,"content":text,"truncated":truncated,"cache_hit":false});
-    if context.web_cache_ttl_secs > 0 {
-        cache
-            .lock()
-            .map_err(|_| "Web cache unavailable")?
-            .insert(raw.to_owned(), (std::time::Instant::now(), value.clone()));
-    }
-    Ok(value)
-}
 fn get_time(args: &Value) -> Result<Value, String> {
     let local = Local::now();
     let utc = Utc::now();
@@ -4001,8 +3606,7 @@ mod tests {
             preset_id: None,
             max_recall_results: 8,
             work_mode: true,
-            web_cache_ttl_secs: 300,
-            search_config: SearchConfig::default(),
+            research: None,
             image_api_key: Some("test-key".into()),
             image_model: "example/image-model".into(),
             image_capabilities: Some(image_capabilities()),
@@ -4399,8 +4003,7 @@ mod tests {
             preset_id: None,
             max_recall_results: 8,
             work_mode: false,
-            web_cache_ttl_secs: 300,
-            search_config: SearchConfig::default(),
+            research: None,
             image_api_key: None,
             image_model: String::new(),
             image_capabilities: None,
@@ -4514,8 +4117,7 @@ mod tests {
             preset_id: None,
             max_recall_results: 8,
             work_mode: false,
-            web_cache_ttl_secs: 300,
-            search_config: SearchConfig::default(),
+            research: None,
             image_api_key: None,
             image_model: String::new(),
             image_capabilities: None,
@@ -4537,8 +4139,7 @@ mod tests {
             preset_id: None,
             max_recall_results: 8,
             work_mode: false,
-            web_cache_ttl_secs: 300,
-            search_config: SearchConfig::default(),
+            research: None,
             image_api_key: None,
             image_model: String::new(),
             image_capabilities: None,
@@ -4623,8 +4224,7 @@ mod tests {
             preset_id: None,
             max_recall_results: 8,
             work_mode: true,
-            web_cache_ttl_secs: 300,
-            search_config: SearchConfig::default(),
+            research: None,
             image_api_key: None,
             image_model: String::new(),
             image_capabilities: None,
@@ -4803,8 +4403,7 @@ mod tests {
             preset_id: None,
             max_recall_results: 8,
             work_mode: true,
-            web_cache_ttl_secs: 300,
-            search_config: SearchConfig::default(),
+            research: None,
             image_api_key: None,
             image_model: String::new(),
             image_capabilities: None,
@@ -4857,8 +4456,7 @@ mod tests {
                 preset_id: None,
                 max_recall_results: 8,
                 work_mode: false,
-                web_cache_ttl_secs: 300,
-                search_config: SearchConfig::default(),
+                research: None,
                 image_api_key: None,
                 image_model: String::new(),
                 image_capabilities: None,
@@ -4879,8 +4477,7 @@ mod tests {
             preset_id: None,
             max_recall_results: 8,
             work_mode: false,
-            web_cache_ttl_secs: 300,
-            search_config: SearchConfig::default(),
+            research: None,
             image_api_key: None,
             image_model: String::new(),
             image_capabilities: None,
@@ -4906,8 +4503,7 @@ mod tests {
             preset_id: None,
             max_recall_results: 8,
             work_mode: false,
-            web_cache_ttl_secs: 300,
-            search_config: SearchConfig::default(),
+            research: None,
             image_api_key: None,
             image_model: String::new(),
             image_capabilities: None,
@@ -4925,9 +4521,9 @@ mod tests {
     }
     #[test]
     fn web_tools_reject_local_addresses() {
-        assert!(public_url(&reqwest::Url::parse("http://127.0.0.1/private").unwrap()).is_err());
-        assert!(public_url(&reqwest::Url::parse("http://[::1]/private").unwrap()).is_err());
-        assert!(public_url(&reqwest::Url::parse("https://example.com/").unwrap()).is_ok());
+        assert!(crate::web::canonical_url("http://127.0.0.1/private").is_err());
+        assert!(crate::web::canonical_url("http://[::1]/private").is_err());
+        assert!(crate::web::canonical_url("https://example.com/").is_ok());
     }
     #[test]
     fn parses_bing_results_and_respects_the_limit() {
@@ -4935,41 +4531,11 @@ mod tests {
           <li class="b_algo"><h2><a href="https://example.com/cats">Cats</a></h2><div class="b_caption"><p>Cat information.</p></div></li>
           <li class="b_algo"><h2><a href="https://example.org/kittens">Kittens</a></h2><div class="b_caption"><p>Kitten information.</p></div></li>
         </ol>"#;
-        let results = parse_bing_results(html, 1).unwrap();
+        let results = crate::web::providers::parse_bing(html, 1);
         assert_eq!(results.len(), 1);
-        assert_eq!(results[0]["title"], "Cats");
-        assert_eq!(results[0]["url"], "https://example.com/cats");
-        assert_eq!(results[0]["snippet"], "Cat information.");
-    }
-    #[test]
-    fn cleans_conversational_search_without_losing_names() {
-        assert_eq!(
-            clean_search_query("hey can you find what's happening with GPT Astra lately?"),
-            "gpt astra latest"
-        );
-        assert_eq!(
-            clean_search_query("please find \"Rust 2024\" cargo 1.85"),
-            "\"Rust 2024\" cargo 1.85"
-        );
-    }
-    #[test]
-    fn relevance_filter_rejects_lexically_unrelated_results() {
-        let input = vec![
-            json!({"title":"Local laundromat","url":"https://laundry.test","snippet":"Clean clothing"}),
-            json!({"title":"GPT Astra release notes","url":"https://openai.com/astra","snippet":"Latest GPT Astra update in 2026"}),
-        ];
-        let ranked = rank_results("gpt astra latest", input, 2.0);
-        assert_eq!(ranked.len(), 1);
-        assert!(ranked[0]["title"].as_str().unwrap().contains("Astra"));
-    }
-    #[test]
-    fn relevance_filter_deduplicates_urls_and_titles() {
-        let mut input = vec![
-            json!({"title":"Rust news","url":"https://example.com/a"}),
-            json!({"title":"Rust news","url":"https://example.org/b"}),
-        ];
-        deduplicate_results(&mut input);
-        assert_eq!(input.len(), 1);
+        assert_eq!(results[0].title, "Cats");
+        assert_eq!(results[0].url, "https://example.com/cats");
+        assert_eq!(results[0].snippet, "Cat information.");
     }
     #[test]
     fn line_changes_ignore_unchanged_prefixes_and_suffixes() {
