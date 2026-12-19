@@ -42,6 +42,7 @@ reca toggle            # start/finish hands-free recording
 reca cancel            # cancel the recording and the current task
 reca ask open my downloads folder   # send text as if spoken
 reca screenshot -o shot.jpg         # capture the way the agent does
+reca triggers                       # what the agent has set itself to react to
 reca quit
 ```
 
@@ -53,6 +54,7 @@ RECA runs one long-lived `claude -p` process in stream-json mode with:
 - **RECA's own MCP tools** (`reca mcp`):
   - `screenshot`: focused monitor, active window, or all monitors. It goes straight from `grim` to a downscaled JPEG in about 50 ms.
   - `key`, `type_text` and `mouse` for **computer use**: chords, holds, any Unicode text, clicks, scrolling and drags through Wayland virtual input devices. Mouse coordinates are pixels of the latest screenshot, and `screenshot_after` checks the result in the same step. While the agent is in control, your cursor's outline turns blue, using a recoloured copy of your XCursor theme.
+  - `set_trigger`, `list_triggers` and `delete_trigger` for **Intuition**: the agent wakes itself up at a time (once, daily, every N minutes) or on an event. Events can be a window opening, closing, gaining focus or changing title; a process starting or exiting; a shell command finishing or failing; a file or folder changing; or a desktop notification. Ask "remind me at 6", "when Steam opens, mute Discord" or "if a cargo build fails, look at why". Each trigger has a cooldown and there's an hourly cap, so a noisy trigger can't eat your limits. `reca triggers` lists them. Command triggers need the shell hook (`reca install-shell-hook` for fish).
   - `get_settings`, `set_hotkey` and `set_model`, so you can just ask it to change the talk key or its model.
 - **Its own home** at `~/.local/share/reca/home`, with a personal memory in `memory/` (indexed by `MEMORY.md`), separate from your other Claude Code projects. It can still reach your whole home directory.
 - **Low usage of your Claude limits.** By default it runs Sonnet at low effort, and its toolset and persona are deliberately small. Replies are one short sentence. After an hour without requests the next one starts a fresh conversation, and memory carries over. Bigger jobs can go to a subagent on another model.
@@ -99,6 +101,7 @@ Logs go to stderr (or `journalctl --user -u reca -f` for the service). Set `RECA
 | `agent.rs` | The Claude Code process, sessions, cancel/resume, idle rotation |
 | `mcp.rs`, `screenshot.rs` | RECA's MCP tools |
 | `computer.rs`, `input.rs`, `cursor.rs` | Computer use: virtual keyboard/pointer, hand-back, blue cursor |
+| `intuition.rs` | Triggers: clock, Hyprland events, /proc, shell hook, file polling, dbus-monitor |
 | `popup.rs`, `popup/` | The frosted-glass overlay (LayerShellQt, QML) |
 | `daemon.rs`, `ipc.rs`, `config.rs` | State machine, `reca toggle/ask/…`, settings |
 

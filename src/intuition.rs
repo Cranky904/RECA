@@ -1,0 +1,1426 @@
+//! Intuition: triggers the agent sets for itself. When one fires, RECA wakes
+//! the agent with the event and the instructions it left itself, without the
+//! user saying anything.
+//!
+//! Triggers can watch the clock, Hyprland windows, processes, shell commands
+//! (through an optional fish/bash hook), files and desktop notifications.
+//! Watchers only run while a trigger needs them, and a per-trigger cooldown
+//! plus an hourly cap keep a noisy trigger from eating the user's limits.
+
+use crate::{config, input::hyprland_request};
+use anyhow::{Context, Result, anyhow, bail};
+use chrono::{DateTime, Datelike, Local, NaiveDateTime, NaiveTime, TimeZone, Weekday};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::{Child, Command},
+    sync::{mpsc, oneshot},
+};
+
+const MIN_COOLDOWN: u64 = 10;
+const DEFAULT_COOLDOWN: u64 = 60;
+const MIN_EVERY_MINUTES: u64 = 5;
+const MAX_TRIGGERS: usize = 50;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowEvent {
+    Open,
+    Close,
+    Focus,
+    Title,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessEvent {
+    Start,
+    Exit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileEvent {
+    Created,
+    Modified,
+    Deleted,
+    Any,
+}
+
+/// What a trigger waits for. Text matches are case-insensitive substrings;
+/// `a|b` matches either.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum When {
+    Time {
+        /// One moment, local time: "2026-12-20T18:30".
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<String>,
+        /// Every day at "HH:MM" (optionally only on `days`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        daily: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        days: Vec<String>,
+        /// Every N minutes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        every_minutes: Option<u64>,
+    },
+    Window {
+        event: WindowEvent,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        class: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    Process {
+        name: String,
+        event: ProcessEvent,
+    },
+    Command {
+        #[serde(default, rename = "match", skip_serializing_if = "Option::is_none")]
+        contains: Option<String>,
+        #[serde(default)]
+        failed_only: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_duration_seconds: Option<u64>,
+    },
+    File {
+        path: String,
+        event: FileEvent,
+    },
+    Notification {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Trigger {
+    pub id: String,
+    pub name: String,
+    pub when: When,
+    /// What the agent asked itself to do when this fires.
+    pub prompt: String,
+    pub once: bool,
+    pub cooldown_seconds: u64,
+    pub created_at: i64,
+    #[serde(default)]
+    pub last_fired: Option<i64>,
+    #[serde(default)]
+    pub fire_count: u64,
+    /// For time triggers: the next moment it fires (Unix seconds).
+    #[serde(default)]
+    pub next_at: Option<i64>,
+}
+
+/// Something that happened on the desktop.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Observed {
+    Window {
+        event: WindowEvent,
+        class: String,
+        title: String,
+    },
+    Process {
+        event: ProcessEvent,
+        name: String,
+        pid: u32,
+    },
+    Command {
+        line: String,
+        status: i32,
+        duration_ms: u64,
+        cwd: String,
+    },
+    File {
+        trigger: String,
+        event: FileEvent,
+        path: String,
+    },
+    Notification {
+        app: String,
+        summary: String,
+        body: String,
+    },
+}
+
+impl Observed {
+    fn describe(&self) -> String {
+        match self {
+            Self::Window {
+                event,
+                class,
+                title,
+            } => format!(
+                "a window {} (class {class}, title {title:?})",
+                match event {
+                    WindowEvent::Open => "opened",
+                    WindowEvent::Close => "closed",
+                    WindowEvent::Focus => "was focused",
+                    WindowEvent::Title => "changed its title",
+                }
+            ),
+            Self::Process { event, name, pid } => format!(
+                "process {name} (pid {pid}) {}",
+                if *event == ProcessEvent::Start {
+                    "started"
+                } else {
+                    "exited"
+                }
+            ),
+            Self::Command {
+                line,
+                status,
+                duration_ms,
+                cwd,
+            } => format!(
+                "the user ran `{}` in {cwd}; it exited with status {status} after {:.1}s",
+                clip(line, 500),
+                *duration_ms as f64 / 1000.0
+            ),
+            Self::File { event, path, .. } => format!(
+                "{path} was {}",
+                match event {
+                    FileEvent::Created => "created",
+                    FileEvent::Modified => "modified",
+                    FileEvent::Deleted => "deleted",
+                    FileEvent::Any => "changed",
+                }
+            ),
+            Self::Notification { app, summary, body } => format!(
+                "notification from {app}: {:?} {:?}",
+                clip(summary, 200),
+                clip(body, 600)
+            ),
+        }
+    }
+}
+
+fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_owned()
+    } else {
+        format!("{}…", text.chars().take(max).collect::<String>())
+    }
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Case-insensitive substring match; `a|b` matches either. No pattern
+/// matches everything.
+fn matches(pattern: &Option<String>, value: &str) -> bool {
+    let Some(pattern) = pattern.as_deref().map(str::trim).filter(|p| !p.is_empty()) else {
+        return true;
+    };
+    let value = value.to_lowercase();
+    pattern
+        .split('|')
+        .map(|part| part.trim().to_lowercase())
+        .filter(|part| !part.is_empty())
+        .any(|part| value.contains(&part))
+}
+
+fn expand_home(path: &str) -> PathBuf {
+    match path.strip_prefix("~/") {
+        Some(rest) => dirs::home_dir()
+            .map(|home| home.join(rest))
+            .unwrap_or_else(|| PathBuf::from(path)),
+        None => PathBuf::from(path),
+    }
+}
+
+impl Trigger {
+    fn accepts(&self, observed: &Observed) -> bool {
+        match (&self.when, observed) {
+            (
+                When::Window {
+                    event,
+                    class,
+                    title,
+                },
+                Observed::Window {
+                    event: seen,
+                    class: seen_class,
+                    title: seen_title,
+                },
+            ) => event == seen && matches(class, seen_class) && matches(title, seen_title),
+            (
+                When::Process { name, event },
+                Observed::Process {
+                    event: seen,
+                    name: seen_name,
+                    ..
+                },
+            ) => event == seen && matches(&Some(name.clone()), seen_name),
+            (
+                When::Command {
+                    contains,
+                    failed_only,
+                    min_duration_seconds,
+                },
+                Observed::Command {
+                    line,
+                    status,
+                    duration_ms,
+                    ..
+                },
+            ) => {
+                matches(contains, line)
+                    && (!failed_only || *status != 0)
+                    && min_duration_seconds.is_none_or(|min| *duration_ms >= min * 1000)
+            }
+            (When::File { .. }, Observed::File { trigger, .. }) => trigger == &self.id,
+            (
+                When::Notification { app, text },
+                Observed::Notification {
+                    app: seen_app,
+                    summary,
+                    body,
+                },
+            ) => matches(app, seen_app) && matches(text, &format!("{summary}\n{body}")),
+            _ => false,
+        }
+    }
+
+    /// A one-line, human-readable description.
+    pub fn describe(&self) -> String {
+        let when = match &self.when {
+            When::Time {
+                at,
+                daily,
+                days,
+                every_minutes,
+            } => {
+                if let Some(at) = at {
+                    format!("at {at}")
+                } else if let Some(daily) = daily {
+                    if days.is_empty() {
+                        format!("daily at {daily}")
+                    } else {
+                        format!("at {daily} on {}", days.join(", "))
+                    }
+                } else {
+                    format!("every {} minutes", every_minutes.unwrap_or(0))
+                }
+            }
+            When::Window {
+                event,
+                class,
+                title,
+            } => format!(
+                "when a window {}{}{}",
+                match event {
+                    WindowEvent::Open => "opens",
+                    WindowEvent::Close => "closes",
+                    WindowEvent::Focus => "is focused",
+                    WindowEvent::Title => "changes title",
+                },
+                class
+                    .as_ref()
+                    .map(|c| format!(" (class ~ {c})"))
+                    .unwrap_or_default(),
+                title
+                    .as_ref()
+                    .map(|t| format!(" (title ~ {t})"))
+                    .unwrap_or_default()
+            ),
+            When::Process { name, event } => format!(
+                "when a {name} process {}",
+                if *event == ProcessEvent::Start {
+                    "starts"
+                } else {
+                    "exits"
+                }
+            ),
+            When::Command {
+                contains,
+                failed_only,
+                min_duration_seconds,
+            } => format!(
+                "when a shell command{}{} {}",
+                contains
+                    .as_ref()
+                    .map(|c| format!(" matching {c:?}"))
+                    .unwrap_or_default(),
+                min_duration_seconds
+                    .map(|s| format!(" running ≥{s}s"))
+                    .unwrap_or_default(),
+                if *failed_only { "fails" } else { "finishes" }
+            ),
+            When::File { path, event } => format!(
+                "when {path}{} {}",
+                if expand_home(path).is_dir() {
+                    " (or something in it)"
+                } else {
+                    ""
+                },
+                match event {
+                    FileEvent::Created => "is created",
+                    FileEvent::Modified => "is modified",
+                    FileEvent::Deleted => "is deleted",
+                    FileEvent::Any => "changes",
+                }
+            ),
+            When::Notification { app, text } => format!(
+                "on notifications{}{}",
+                app.as_ref()
+                    .map(|a| format!(" from {a}"))
+                    .unwrap_or_default(),
+                text.as_ref()
+                    .map(|t| format!(" containing {t:?}"))
+                    .unwrap_or_default()
+            ),
+        };
+        let next = self
+            .next_at
+            .and_then(|at| Local.timestamp_opt(at, 0).single())
+            .map(|at| format!(", next {}", at.format("%a %Y-%m-%d %H:%M")))
+            .unwrap_or_default();
+        format!(
+            "{} [{}]: {when}{}{next}; fired {} times",
+            self.name,
+            self.id,
+            if self.once { ", once" } else { "" },
+            self.fire_count
+        )
+    }
+}
+
+fn parse_weekday(day: &str) -> Result<Weekday> {
+    Ok(
+        match day.trim().to_lowercase().get(..3).unwrap_or_default() {
+            "mon" => Weekday::Mon,
+            "tue" => Weekday::Tue,
+            "wed" => Weekday::Wed,
+            "thu" => Weekday::Thu,
+            "fri" => Weekday::Fri,
+            "sat" => Weekday::Sat,
+            "sun" => Weekday::Sun,
+            _ => bail!("unknown day {day:?}; use mon, tue, wed, thu, fri, sat or sun"),
+        },
+    )
+}
+
+fn parse_local(at: &str) -> Result<DateTime<Local>> {
+    let at = at.trim();
+    if let Ok(parsed) = DateTime::parse_from_rfc3339(at) {
+        return Ok(parsed.with_timezone(&Local));
+    }
+    for format in [
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+    ] {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(at, format) {
+            return Local
+                .from_local_datetime(&naive)
+                .earliest()
+                .context("that local time doesn't exist (clock change)");
+        }
+    }
+    bail!("couldn't read the time {at:?}; use local time like 2026-12-20T18:30")
+}
+
+/// The next time a time trigger fires after `after`.
+fn next_time(when: &When, after: DateTime<Local>, anchor: i64) -> Result<Option<i64>> {
+    let When::Time {
+        at,
+        daily,
+        days,
+        every_minutes,
+    } = when
+    else {
+        return Ok(None);
+    };
+    let set = [at.is_some(), daily.is_some(), every_minutes.is_some()]
+        .iter()
+        .filter(|set| **set)
+        .count();
+    if set != 1 {
+        bail!("a time trigger needs exactly one of at, daily or every_minutes");
+    }
+    if let Some(at) = at {
+        return Ok(Some(parse_local(at)?.timestamp()));
+    }
+    if let Some(minutes) = every_minutes {
+        if *minutes < MIN_EVERY_MINUTES {
+            bail!("every_minutes must be at least {MIN_EVERY_MINUTES}");
+        }
+        let step = (*minutes * 60) as i64;
+        let elapsed = (after.timestamp() - anchor).max(0);
+        return Ok(Some(anchor + (elapsed / step + 1) * step));
+    }
+    let daily = daily.as_deref().unwrap_or_default();
+    let time = NaiveTime::parse_from_str(daily.trim(), "%H:%M")
+        .with_context(|| format!("daily must look like 18:30, not {daily:?}"))?;
+    let days = days
+        .iter()
+        .map(|d| parse_weekday(d))
+        .collect::<Result<Vec<_>>>()?;
+    for offset in 0..8 {
+        let date = after.date_naive() + chrono::Days::new(offset);
+        if !days.is_empty() && !days.contains(&date.weekday()) {
+            continue;
+        }
+        if let Some(candidate) = Local.from_local_datetime(&date.and_time(time)).earliest()
+            && candidate > after
+        {
+            return Ok(Some(candidate.timestamp()));
+        }
+    }
+    Ok(None)
+}
+
+enum Request {
+    Manage(Value, oneshot::Sender<Result<Value>>),
+    Observe(Observed),
+}
+
+#[derive(Clone)]
+pub struct Intuition {
+    requests: mpsc::UnboundedSender<Request>,
+}
+
+impl Intuition {
+    /// `fired` receives the message to send to the agent when a trigger fires.
+    pub fn spawn(
+        settings: config::Intuition,
+        fired: mpsc::UnboundedSender<String>,
+    ) -> Result<Self> {
+        let path = config::data_dir()?.join("triggers.json");
+        let triggers: Vec<Trigger> = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .with_context(|| format!("reading {}", path.display()))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+        };
+        let (requests, receiver) = mpsc::unbounded_channel();
+        if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+            tokio::spawn(watch_windows(requests.clone()));
+        }
+        let engine = Engine {
+            path,
+            triggers,
+            settings,
+            fired,
+            requests: requests.clone(),
+            recent: VecDeque::new(),
+            processes: None,
+            files: HashMap::new(),
+            notifications: None,
+        };
+        tokio::spawn(engine.run(receiver));
+        Ok(Self { requests })
+    }
+
+    pub async fn manage(&self, request: Value) -> Result<Value> {
+        let (reply, result) = oneshot::channel();
+        self.requests
+            .send(Request::Manage(request, reply))
+            .map_err(|_| anyhow!("Intuition stopped"))?;
+        result.await.map_err(|_| anyhow!("Intuition stopped"))?
+    }
+}
+
+struct Engine {
+    path: PathBuf,
+    triggers: Vec<Trigger>,
+    settings: config::Intuition,
+    fired: mpsc::UnboundedSender<String>,
+    requests: mpsc::UnboundedSender<Request>,
+    /// Fire times in the last hour, for the hourly cap.
+    recent: VecDeque<i64>,
+    processes: Option<HashMap<u32, String>>,
+    files: HashMap<String, HashMap<PathBuf, (SystemTime, u64)>>,
+    notifications: Option<Child>,
+}
+
+impl Engine {
+    async fn run(mut self, mut requests: mpsc::UnboundedReceiver<Request>) {
+        self.catch_up();
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut seconds: u64 = 0;
+        loop {
+            tokio::select! {
+                request = requests.recv() => match request {
+                    Some(Request::Manage(request, reply)) => {
+                        let result = self.manage(&request);
+                        let _ = reply.send(result);
+                    }
+                    Some(Request::Observe(observed)) => self.observe(observed),
+                    None => break,
+                },
+                _ = tick.tick() => {
+                    seconds += 1;
+                    self.check_time();
+                    if seconds % 2 == 0 {
+                        self.poll_processes();
+                        self.poll_files();
+                    }
+                    self.update_notification_watcher();
+                }
+            }
+        }
+    }
+
+    fn save(&self) {
+        match serde_json::to_vec_pretty(&self.triggers) {
+            Ok(bytes) => {
+                if let Err(error) = config::write_atomic(&self.path, &bytes) {
+                    eprintln!("reca: could not save triggers: {error:#}");
+                }
+            }
+            Err(error) => eprintln!("reca: could not save triggers: {error}"),
+        }
+    }
+
+    /// Time triggers that came due while RECA wasn't running.
+    fn catch_up(&mut self) {
+        let now_local = Local::now();
+        let mut changed = false;
+        for trigger in &mut self.triggers {
+            let Some(next) = trigger.next_at else {
+                continue;
+            };
+            if next > now_local.timestamp() {
+                continue;
+            }
+            let is_once_moment = matches!(&trigger.when, When::Time { at: Some(_), .. });
+            if !is_once_moment && now_local.timestamp() - next > 10 * 60 {
+                // A missed repeat isn't worth firing late; move on.
+                trigger.next_at = next_time(&trigger.when, now_local, trigger.created_at)
+                    .ok()
+                    .flatten();
+                changed = true;
+            }
+        }
+        if changed {
+            self.save();
+        }
+    }
+
+    fn manage(&mut self, request: &Value) -> Result<Value> {
+        match request["op"].as_str().unwrap_or_default() {
+            "set" => self.set(request),
+            "list" => Ok(json!({
+                "triggers": self.triggers.iter().map(Trigger::describe).collect::<Vec<_>>(),
+                "details": self.triggers,
+            })),
+            "delete" => {
+                let id = request["id"].as_str().context("id is required")?;
+                let before = self.triggers.len();
+                self.triggers
+                    .retain(|trigger| trigger.id != id && trigger.name != id);
+                if self.triggers.len() == before {
+                    bail!("no trigger {id:?}; list them to see their ids");
+                }
+                self.files.remove(id);
+                self.save();
+                Ok(json!({"deleted": id}))
+            }
+            "command" => {
+                self.observe(Observed::Command {
+                    line: request["line"].as_str().unwrap_or_default().to_owned(),
+                    status: request["status"].as_i64().unwrap_or(0) as i32,
+                    duration_ms: request["duration_ms"].as_u64().unwrap_or(0),
+                    cwd: request["cwd"].as_str().unwrap_or_default().to_owned(),
+                });
+                Ok(json!({}))
+            }
+            other => bail!("unknown Intuition operation {other:?}"),
+        }
+    }
+
+    fn set(&mut self, request: &Value) -> Result<Value> {
+        let name = request["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .context("name is required")?;
+        let prompt = request["prompt"]
+            .as_str()
+            .map(str::trim)
+            .filter(|prompt| !prompt.is_empty())
+            .context("prompt is required: what should you do when this fires?")?;
+        let when: When = serde_json::from_value(request["when"].clone())
+            .map_err(|error| anyhow!("when is invalid: {error}"))?;
+        match &when {
+            When::Process { name, .. } if name.trim().is_empty() => {
+                bail!("process triggers need a name")
+            }
+            When::File { path, .. } => {
+                let expanded = expand_home(path);
+                if !expanded.is_absolute() {
+                    bail!("file triggers need an absolute path (or ~/…)");
+                }
+                if !expanded.exists() && !expanded.parent().is_some_and(Path::exists) {
+                    bail!("{path} doesn't exist (neither does its folder)");
+                }
+            }
+            _ => {}
+        }
+        let created_at = now();
+        let next_at = next_time(&when, Local::now(), created_at)?;
+        if matches!(&when, When::Time { .. }) && next_at.is_none() {
+            bail!("that time trigger would never fire");
+        }
+        let is_time = matches!(&when, When::Time { .. });
+        let once = request["once"]
+            .as_bool()
+            .unwrap_or(matches!(&when, When::Time { at: Some(_), .. }));
+        let cooldown_seconds = request["cooldown_seconds"]
+            .as_u64()
+            .unwrap_or(if is_time { 0 } else { DEFAULT_COOLDOWN })
+            .max(if is_time { 0 } else { MIN_COOLDOWN });
+
+        let existing = request["id"]
+            .as_str()
+            .and_then(|id| self.triggers.iter().position(|t| t.id == id));
+        let trigger = Trigger {
+            id: existing
+                .map(|index| self.triggers[index].id.clone())
+                .unwrap_or_else(new_id),
+            name: name.to_owned(),
+            when,
+            prompt: prompt.to_owned(),
+            once,
+            cooldown_seconds,
+            created_at,
+            last_fired: None,
+            fire_count: 0,
+            next_at,
+        };
+        let description = trigger.describe();
+        let id = trigger.id.clone();
+        match existing {
+            Some(index) => self.triggers[index] = trigger,
+            None => {
+                if self.triggers.len() >= MAX_TRIGGERS {
+                    bail!("there are already {MAX_TRIGGERS} triggers; delete some first");
+                }
+                self.triggers.push(trigger);
+            }
+        }
+        self.files.remove(&id);
+        self.save();
+        let mut result = json!({"id": id, "trigger": description});
+        if self
+            .triggers
+            .iter()
+            .any(|t| t.id == id && matches!(t.when, When::Command { .. }))
+            && !shell_hook_installed()
+        {
+            result["note"] = json!(
+                "Command triggers need RECA's shell hook. It isn't installed yet: run `reca install-shell-hook`, then open a new terminal."
+            );
+        }
+        Ok(result)
+    }
+
+    fn observe(&mut self, observed: Observed) {
+        let ids: Vec<String> = self
+            .triggers
+            .iter()
+            .filter(|trigger| trigger.accepts(&observed))
+            .map(|trigger| trigger.id.clone())
+            .collect();
+        for id in ids {
+            self.fire(&id, observed.describe());
+        }
+    }
+
+    fn check_time(&mut self) {
+        let now = now();
+        let due: Vec<(String, i64)> = self
+            .triggers
+            .iter()
+            .filter_map(|t| {
+                t.next_at
+                    .filter(|next| *next <= now)
+                    .map(|next| (t.id.clone(), next))
+            })
+            .collect();
+        for (id, next) in due {
+            let late = now - next;
+            let detail = match Local.timestamp_opt(next, 0).single() {
+                Some(at) if late > 120 => format!(
+                    "it is now {}; it was due at {} (RECA wasn't running then)",
+                    Local::now().format("%H:%M"),
+                    at.format("%a %H:%M")
+                ),
+                _ => format!("it is now {}", Local::now().format("%a %Y-%m-%d %H:%M")),
+            };
+            // Schedule the next occurrence before firing (once-triggers are removed).
+            if let Some(trigger) = self.triggers.iter_mut().find(|t| t.id == id) {
+                trigger.next_at = next_time(&trigger.when, Local::now(), trigger.created_at)
+                    .ok()
+                    .flatten()
+                    .filter(|_| !matches!(&trigger.when, When::Time { at: Some(_), .. }));
+            }
+            self.fire(&id, detail);
+        }
+    }
+
+    fn fire(&mut self, id: &str, detail: String) {
+        let now = now();
+        let Some(index) = self.triggers.iter().position(|t| t.id == id) else {
+            return;
+        };
+        let trigger = &self.triggers[index];
+        if trigger
+            .last_fired
+            .is_some_and(|last| now - last < trigger.cooldown_seconds as i64)
+        {
+            return;
+        }
+        while self.recent.front().is_some_and(|at| now - at > 3600) {
+            self.recent.pop_front();
+        }
+        if self.recent.len() >= self.settings.max_per_hour as usize {
+            eprintln!(
+                "reca: Intuition skipped {:?}: hourly limit reached",
+                trigger.name
+            );
+            return;
+        }
+        self.recent.push_back(now);
+        let message = format!(
+            "[Intuition] Your trigger \"{}\" ({}) fired: {detail}.\nInstructions you left yourself: {}\n(This is an automatic event, not the user speaking. Follow the instructions. Reply only if the user should see something; otherwise reply [silent].)",
+            trigger.name, trigger.id, trigger.prompt
+        );
+        eprintln!("reca: Intuition fired {:?}: {detail}", trigger.name);
+        let _ = self.fired.send(message);
+        let trigger = &mut self.triggers[index];
+        trigger.last_fired = Some(now);
+        trigger.fire_count += 1;
+        if trigger.once {
+            self.triggers.remove(index);
+            self.files.remove(id);
+        }
+        self.save();
+    }
+
+    fn poll_processes(&mut self) {
+        let wanted = self
+            .triggers
+            .iter()
+            .any(|t| matches!(t.when, When::Process { .. }));
+        if !wanted {
+            self.processes = None;
+            return;
+        }
+        let current = scan_processes();
+        let Some(previous) = self.processes.replace(current.clone()) else {
+            return; // First scan: just remember what's already running.
+        };
+        let mut events = Vec::new();
+        for (pid, name) in &current {
+            if !previous.contains_key(pid) {
+                events.push(Observed::Process {
+                    event: ProcessEvent::Start,
+                    name: name.clone(),
+                    pid: *pid,
+                });
+            }
+        }
+        for (pid, name) in &previous {
+            if !current.contains_key(pid) {
+                events.push(Observed::Process {
+                    event: ProcessEvent::Exit,
+                    name: name.clone(),
+                    pid: *pid,
+                });
+            }
+        }
+        for event in events {
+            self.observe(event);
+        }
+    }
+
+    fn poll_files(&mut self) {
+        let watched: Vec<(String, String, FileEvent)> = self
+            .triggers
+            .iter()
+            .filter_map(|t| match &t.when {
+                When::File { path, event } => Some((t.id.clone(), path.clone(), *event)),
+                _ => None,
+            })
+            .collect();
+        let ids: HashSet<&String> = watched.iter().map(|(id, ..)| id).collect();
+        self.files.retain(|id, _| ids.contains(id));
+        for (id, path, wanted) in watched {
+            let current = snapshot(&expand_home(&path));
+            let Some(previous) = self.files.insert(id.clone(), current.clone()) else {
+                continue;
+            };
+            let mut events = Vec::new();
+            for (file, (modified, size)) in &current {
+                match previous.get(file) {
+                    None => events.push((FileEvent::Created, file.clone())),
+                    Some((old_modified, old_size))
+                        if old_modified != modified || old_size != size =>
+                    {
+                        events.push((FileEvent::Modified, file.clone()))
+                    }
+                    _ => {}
+                }
+            }
+            for file in previous.keys() {
+                if !current.contains_key(file) {
+                    events.push((FileEvent::Deleted, file.clone()));
+                }
+            }
+            for (event, file) in events {
+                if wanted == FileEvent::Any || wanted == event {
+                    self.observe(Observed::File {
+                        trigger: id.clone(),
+                        event,
+                        path: file.display().to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    fn update_notification_watcher(&mut self) {
+        let wanted = self
+            .triggers
+            .iter()
+            .any(|t| matches!(t.when, When::Notification { .. }));
+        if let Some(child) = self.notifications.as_mut()
+            && child.try_wait().ok().flatten().is_some()
+        {
+            self.notifications = None; // It exited; restart below if still wanted.
+        }
+        match (wanted, self.notifications.is_some()) {
+            (true, false) => match watch_notifications(self.requests.clone()) {
+                Ok(child) => self.notifications = Some(child),
+                Err(error) => eprintln!("reca: can't watch notifications: {error:#}"),
+            },
+            (false, true) => self.notifications = None, // kill_on_drop
+            _ => {}
+        }
+    }
+}
+
+fn new_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    format!(
+        "t{:x}",
+        (now() as u64).wrapping_mul(31).wrapping_add(nanos as u64) & 0xffffff
+    )
+}
+
+/// pid → name (comm, or argv[0]'s file name when that's more telling).
+fn scan_processes() -> HashMap<u32, String> {
+    let mut processes = HashMap::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return processes;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let comm = std::fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
+        let argv0 = std::fs::read(entry.path().join("cmdline"))
+            .ok()
+            .and_then(|bytes| {
+                bytes
+                    .split(|b| *b == 0)
+                    .next()
+                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
+            })
+            .and_then(|arg| {
+                Path::new(&arg)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+            .unwrap_or_default();
+        let comm = comm.trim();
+        // Nix wraps programs as ".foo-wrapped".
+        let argv0 = argv0.trim_start_matches('.').trim_end_matches("-wrapped");
+        let name = if argv0.len() > comm.len() {
+            argv0
+        } else {
+            comm
+        };
+        if !name.is_empty() {
+            processes.insert(pid, name.to_owned());
+        }
+    }
+    processes
+}
+
+/// A file's (modified, size), or a folder's entries.
+fn snapshot(path: &Path) -> HashMap<PathBuf, (SystemTime, u64)> {
+    let mut entries = HashMap::new();
+    let describe = |path: &Path| {
+        std::fs::metadata(path)
+            .ok()
+            .map(|meta| (meta.modified().unwrap_or(UNIX_EPOCH), meta.len()))
+    };
+    if path.is_dir() {
+        if let Ok(listing) = std::fs::read_dir(path) {
+            for entry in listing.flatten().take(5000) {
+                if let Some(info) = describe(&entry.path()) {
+                    entries.insert(entry.path(), info);
+                }
+            }
+        }
+    } else if let Some(info) = describe(path) {
+        entries.insert(path.to_path_buf(), info);
+    }
+    entries
+}
+
+/// Follows Hyprland's event socket.
+async fn watch_windows(requests: mpsc::UnboundedSender<Request>) {
+    let Ok(signature) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE") else {
+        return;
+    };
+    let Some(runtime) = dirs::runtime_dir() else {
+        return;
+    };
+    let path = runtime.join("hypr").join(signature).join(".socket2.sock");
+    loop {
+        // Remember window classes so close events can be matched by class.
+        let mut windows: HashMap<String, (String, String)> = HashMap::new();
+        if let Ok(reply) = hyprland_request("j/clients")
+            && let Ok(Value::Array(clients)) = serde_json::from_str::<Value>(&reply)
+        {
+            for client in clients {
+                if let Some(address) = client["address"].as_str() {
+                    windows.insert(
+                        address.trim_start_matches("0x").to_owned(),
+                        (
+                            client["class"].as_str().unwrap_or_default().to_owned(),
+                            client["title"].as_str().unwrap_or_default().to_owned(),
+                        ),
+                    );
+                }
+            }
+        }
+        match tokio::net::UnixStream::connect(&path).await {
+            Ok(stream) => {
+                let mut lines = BufReader::new(stream).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Some(observed) = parse_window_event(&line, &mut windows)
+                        && requests.send(Request::Observe(observed)).is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+            Err(error) => eprintln!("reca: can't follow Hyprland events: {error}"),
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+fn parse_window_event(
+    line: &str,
+    windows: &mut HashMap<String, (String, String)>,
+) -> Option<Observed> {
+    let (event, data) = line.split_once(">>")?;
+    match event {
+        "openwindow" => {
+            let mut parts = data.splitn(4, ',');
+            let address = parts.next()?.to_owned();
+            let _workspace = parts.next()?;
+            let class = parts.next()?.to_owned();
+            let title = parts.next().unwrap_or_default().to_owned();
+            windows.insert(address, (class.clone(), title.clone()));
+            Some(Observed::Window {
+                event: WindowEvent::Open,
+                class,
+                title,
+            })
+        }
+        "closewindow" => {
+            let (class, title) = windows.remove(data.trim())?;
+            Some(Observed::Window {
+                event: WindowEvent::Close,
+                class,
+                title,
+            })
+        }
+        "activewindow" => {
+            let (class, title) = data.split_once(',')?;
+            if class.is_empty() {
+                return None;
+            }
+            Some(Observed::Window {
+                event: WindowEvent::Focus,
+                class: class.to_owned(),
+                title: title.to_owned(),
+            })
+        }
+        "windowtitlev2" => {
+            let (address, title) = data.split_once(',')?;
+            let entry = windows.get_mut(address)?;
+            entry.1 = title.to_owned();
+            Some(Observed::Window {
+                event: WindowEvent::Title,
+                class: entry.0.clone(),
+                title: title.to_owned(),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Watches desktop notifications with dbus-monitor.
+fn watch_notifications(requests: mpsc::UnboundedSender<Request>) -> Result<Child> {
+    let mut child = Command::new("dbus-monitor")
+        .args([
+            "--session",
+            "type='method_call',interface='org.freedesktop.Notifications',member='Notify'",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .context("could not run dbus-monitor")?;
+    let stdout = child.stdout.take().context("dbus-monitor has no output")?;
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stdout).lines();
+        let mut parser = NotifyParser::default();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Some(observed) = parser.feed(&line)
+                && requests.send(Request::Observe(observed)).is_err()
+            {
+                return;
+            }
+        }
+    });
+    Ok(child)
+}
+
+/// Collects Notify(app_name, replaces_id, app_icon, summary, body, …) calls
+/// from dbus-monitor's text output.
+#[derive(Default)]
+struct NotifyParser {
+    active: bool,
+    args: Vec<String>,
+    partial: Option<String>,
+}
+
+impl NotifyParser {
+    fn feed(&mut self, line: &str) -> Option<Observed> {
+        if line.starts_with("method call") {
+            self.active = line.contains("member=Notify");
+            self.args.clear();
+            self.partial = None;
+            return None;
+        }
+        if !self.active {
+            return None;
+        }
+        if let Some(partial) = self.partial.as_mut() {
+            partial.push('\n');
+            partial.push_str(line);
+            if line.ends_with('"') {
+                let value = self.partial.take().unwrap_or_default();
+                self.args.push(unquote(&value));
+            }
+        } else if let Some(rest) = line.strip_prefix("   string \"") {
+            if rest.ends_with('"') {
+                self.args.push(unquote(&format!("\"{rest}")));
+            } else {
+                self.partial = Some(format!("\"{rest}"));
+            }
+        } else if line.starts_with("   uint32 ") {
+            self.args
+                .push(line.trim().trim_start_matches("uint32 ").to_owned());
+        }
+        if self.args.len() >= 5 {
+            self.active = false;
+            let args = std::mem::take(&mut self.args);
+            return Some(Observed::Notification {
+                app: args[0].clone(),
+                summary: args[3].clone(),
+                body: args[4].clone(),
+            });
+        }
+        None
+    }
+}
+
+fn unquote(value: &str) -> String {
+    value
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .unwrap_or(value)
+        .replace("\\\"", "\"")
+}
+
+/// The fish/bash hook that reports finished shell commands to RECA.
+pub fn shell_hook(shell: &str) -> Result<String> {
+    let exe = std::env::current_exe().context("locating the reca executable")?;
+    let exe = exe.display();
+    Ok(match shell {
+        "fish" => format!(
+            "# RECA Intuition: report finished commands (only matching triggers see them).\n\
+             if status is-interactive\n\
+             \x20   function __reca_postexec --on-event fish_postexec\n\
+             \x20       set -l reca_status $status\n\
+             \x20       set -l reca_duration $CMD_DURATION\n\
+             \x20       test -S \"$XDG_RUNTIME_DIR/reca.sock\"; or return\n\
+             \x20       command {exe} hook command --status $reca_status --duration-ms $reca_duration --cwd \"$PWD\" -- \"$argv[1]\" >/dev/null 2>&1 &\n\
+             \x20       disown 2>/dev/null\n\
+             \x20   end\n\
+             end\n"
+        ),
+        "bash" => format!(
+            "# RECA Intuition: report finished commands (only matching triggers see them).\n\
+             __reca_prompt() {{\n\
+             \x20 local reca_status=$? reca_line\n\
+             \x20 reca_line=$(HISTTIMEFORMAT= history 1 | sed 's/^ *[0-9]* *//')\n\
+             \x20 if [[ -n $reca_line && $reca_line != \"$__reca_last\" && -S $XDG_RUNTIME_DIR/reca.sock ]]; then\n\
+             \x20   __reca_last=$reca_line\n\
+             \x20   ({exe} hook command --status \"$reca_status\" --cwd \"$PWD\" -- \"$reca_line\" >/dev/null 2>&1 &)\n\
+             \x20 fi\n\
+             \x20 return $reca_status\n\
+             }}\n\
+             PROMPT_COMMAND=\"__reca_prompt${{PROMPT_COMMAND:+; $PROMPT_COMMAND}}\"\n"
+        ),
+        other => bail!("unsupported shell {other:?}; use fish or bash"),
+    })
+}
+
+fn fish_hook_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|dir| dir.join("fish/conf.d/reca.fish"))
+}
+
+fn shell_hook_installed() -> bool {
+    fish_hook_path().is_some_and(|path| path.exists())
+}
+
+/// Installs the fish hook into conf.d (a plain file, so Home Manager's
+/// generated config is left alone).
+pub fn install_shell_hook() -> Result<PathBuf> {
+    let path = fish_hook_path().context("no config directory")?;
+    config::write_atomic(&path, shell_hook("fish")?.as_bytes())?;
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn trigger(when: When) -> Trigger {
+        Trigger {
+            id: "t1".into(),
+            name: "test".into(),
+            when,
+            prompt: "do it".into(),
+            once: false,
+            cooldown_seconds: 60,
+            created_at: 0,
+            last_fired: None,
+            fire_count: 0,
+            next_at: None,
+        }
+    }
+
+    #[test]
+    fn text_matching_is_case_insensitive_with_alternatives() {
+        assert!(matches(&None, "anything"));
+        assert!(matches(&Some("Steam|discord".into()), "vesktop Discord"));
+        assert!(!matches(&Some("firefox".into()), "chromium"));
+    }
+
+    #[test]
+    fn window_and_command_triggers_match_events() {
+        let window = trigger(When::Window {
+            event: WindowEvent::Open,
+            class: Some("steam".into()),
+            title: None,
+        });
+        assert!(window.accepts(&Observed::Window {
+            event: WindowEvent::Open,
+            class: "steam".into(),
+            title: "Steam".into()
+        }));
+        assert!(!window.accepts(&Observed::Window {
+            event: WindowEvent::Close,
+            class: "steam".into(),
+            title: String::new()
+        }));
+        let failing = trigger(When::Command {
+            contains: Some("cargo".into()),
+            failed_only: true,
+            min_duration_seconds: None,
+        });
+        let run = |status| Observed::Command {
+            line: "cargo build".into(),
+            status,
+            duration_ms: 1000,
+            cwd: "/tmp".into(),
+        };
+        assert!(failing.accepts(&run(101)));
+        assert!(!failing.accepts(&run(0)));
+    }
+
+    #[test]
+    fn hyprland_events_are_parsed() {
+        let mut windows = HashMap::new();
+        let open = parse_window_event(
+            "openwindow>>abc123,2,firefox,Mozilla Firefox, again",
+            &mut windows,
+        );
+        assert_eq!(
+            open,
+            Some(Observed::Window {
+                event: WindowEvent::Open,
+                class: "firefox".into(),
+                title: "Mozilla Firefox, again".into()
+            })
+        );
+        let title = parse_window_event("windowtitlev2>>abc123,New tab", &mut windows);
+        assert!(matches!(
+            title,
+            Some(Observed::Window {
+                event: WindowEvent::Title,
+                ..
+            })
+        ));
+        let close = parse_window_event("closewindow>>abc123", &mut windows);
+        assert_eq!(
+            close,
+            Some(Observed::Window {
+                event: WindowEvent::Close,
+                class: "firefox".into(),
+                title: "New tab".into()
+            })
+        );
+        assert_eq!(parse_window_event("workspace>>2", &mut windows), None);
+    }
+
+    #[test]
+    fn notifications_are_parsed_from_dbus_monitor() {
+        let mut parser = NotifyParser::default();
+        let lines = [
+            "method call time=1.0 sender=:1.9 -> destination=:1.2 serial=7 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify",
+            "   string \"vesktop\"",
+            "   uint32 0",
+            "   string \"\"",
+            "   string \"phrolova\"",
+            "   string \"two",
+            "lines\"",
+            "   array [",
+        ];
+        let mut found = None;
+        for line in lines {
+            if let Some(observed) = parser.feed(line) {
+                found = Some(observed);
+            }
+        }
+        assert_eq!(
+            found,
+            Some(Observed::Notification {
+                app: "vesktop".into(),
+                summary: "phrolova".into(),
+                body: "two\nlines".into()
+            })
+        );
+    }
+
+    #[test]
+    fn time_triggers_compute_their_next_moment() {
+        let after = Local.with_ymd_and_hms(2026, 12, 20, 12, 0, 0).unwrap();
+        let daily = When::Time {
+            at: None,
+            daily: Some("18:30".into()),
+            days: vec![],
+            every_minutes: None,
+        };
+        let next = next_time(&daily, after, 0).unwrap().unwrap();
+        assert_eq!(
+            next,
+            Local
+                .with_ymd_and_hms(2026, 12, 20, 18, 30, 0)
+                .unwrap()
+                .timestamp()
+        );
+        // 2026-12-20 is a Sunday; the next Monday at 09:00.
+        let weekly = When::Time {
+            at: None,
+            daily: Some("09:00".into()),
+            days: vec!["monday".into()],
+            every_minutes: None,
+        };
+        let next = next_time(&weekly, after, 0).unwrap().unwrap();
+        assert_eq!(
+            next,
+            Local
+                .with_ymd_and_hms(2026, 12, 21, 9, 0, 0)
+                .unwrap()
+                .timestamp()
+        );
+        let every = When::Time {
+            at: None,
+            daily: None,
+            days: vec![],
+            every_minutes: Some(30),
+        };
+        let anchor = after.timestamp() - 45 * 60;
+        assert_eq!(
+            next_time(&every, after, anchor).unwrap(),
+            Some(anchor + 60 * 60)
+        );
+        let too_often = When::Time {
+            at: None,
+            daily: None,
+            days: vec![],
+            every_minutes: Some(1),
+        };
+        assert!(next_time(&too_often, after, 0).is_err());
+        let both = When::Time {
+            at: Some("2026-12-24T18:00".into()),
+            daily: Some("10:00".into()),
+            days: vec![],
+            every_minutes: None,
+        };
+        assert!(next_time(&both, after, 0).is_err());
+        let at = When::Time {
+            at: Some("2026-12-24T18:00".into()),
+            daily: None,
+            days: vec![],
+            every_minutes: None,
+        };
+        assert_eq!(
+            next_time(&at, after, 0).unwrap(),
+            Some(
+                Local
+                    .with_ymd_and_hms(2026, 12, 24, 18, 0, 0)
+                    .unwrap()
+                    .timestamp()
+            )
+        );
+    }
+}

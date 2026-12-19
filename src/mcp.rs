@@ -126,6 +126,37 @@ fn tools() -> Value {
             }
         },
         {
+            "name": "set_trigger",
+            "description": "Intuition: set a trigger that wakes you up by yourself later, with instructions for your future self. Use it for reminders, scheduled jobs and reacting to events. The prompt must be self-contained (your conversation may have been restarted by then). Pass id to replace an existing trigger.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Short name, e.g. \"stretch reminder\"."},
+                    "prompt": {"type": "string", "description": "What to do when it fires, e.g. \"Remind the user to stretch.\""},
+                    "when": {
+                        "type": "object",
+                        "description": "One of: {type:\"time\", at:\"2026-12-20T18:30\" (local; fires once)} | {type:\"time\", daily:\"08:00\", days?:[\"mon\",\"fri\"]} | {type:\"time\", every_minutes:N (min 5)} | {type:\"window\", event:\"open\"|\"close\"|\"focus\"|\"title\", class?, title?} | {type:\"process\", name, event:\"start\"|\"exit\"} | {type:\"command\", match?, failed_only?, min_duration_seconds?} (shell commands the user runs) | {type:\"file\", path, event:\"created\"|\"modified\"|\"deleted\"|\"any\"} (a file or a folder's entries) | {type:\"notification\", app?, text?}. Text fields are case-insensitive substrings; \"a|b\" matches either.",
+                        "properties": {"type": {"type": "string", "enum": ["time", "window", "process", "command", "file", "notification"]}},
+                        "required": ["type"]
+                    },
+                    "once": {"type": "boolean", "description": "Delete after firing once. Default: true for time.at, false otherwise."},
+                    "cooldown_seconds": {"type": "integer", "minimum": 10, "description": "Minimum time between firings for event triggers (default 60)."},
+                    "id": {"type": "string", "description": "Replace this existing trigger."}
+                },
+                "required": ["name", "prompt", "when"]
+            }
+        },
+        {
+            "name": "list_triggers",
+            "description": "List your Intuition triggers with their ids, conditions, next firing time and instructions.",
+            "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
+            "name": "delete_trigger",
+            "description": "Delete one of your Intuition triggers by id (or exact name).",
+            "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}
+        },
+        {
             "name": "get_settings",
             "description": "Show RECA's current settings (hotkey, speech, audio and agent model).",
             "inputSchema": {"type": "object", "properties": {}}
@@ -169,6 +200,9 @@ async fn call(params: &Value) -> Value {
         }
         "type_text" => computer_tool(arguments, json!({"op": "type"}), &["text", "delay_ms"]).await,
         "mouse" => mouse_tool(arguments).await,
+        "set_trigger" => trigger_tool("set", arguments).await,
+        "list_triggers" => trigger_tool("list", arguments).await,
+        "delete_trigger" => trigger_tool("delete", arguments).await,
         "get_settings" => get_settings().map(text),
         "set_hotkey" => set_hotkey(arguments).map(text),
         "set_model" => set_model(arguments).map(text),
@@ -249,6 +283,50 @@ async fn computer_tool(arguments: &Value, mut request: Value, fields: &[&str]) -
         }
     }
     Ok(Value::Array(content))
+}
+
+async fn trigger_tool(op: &str, arguments: &Value) -> Result<Value> {
+    let mut request = arguments.clone();
+    if !request.is_object() {
+        request = json!({});
+    }
+    request["op"] = json!(op);
+    let result = ipc::intuition(&request).await?;
+    let summary = match op {
+        "list" => {
+            let triggers = result["details"].as_array().cloned().unwrap_or_default();
+            if triggers.is_empty() {
+                "No triggers.".to_owned()
+            } else {
+                result["triggers"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .zip(&triggers)
+                    .map(|(line, details)| {
+                        format!(
+                            "- {}\n  instructions: {}",
+                            line.as_str().unwrap_or_default(),
+                            details["prompt"].as_str().unwrap_or_default()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        }
+        "set" => {
+            let mut text = format!("Set {}", result["trigger"].as_str().unwrap_or_default());
+            if let Some(note) = result["note"].as_str() {
+                text.push_str(&format!("\n{note}"));
+            }
+            text
+        }
+        _ => format!(
+            "Deleted {}.",
+            result["deleted"].as_str().unwrap_or_default()
+        ),
+    };
+    Ok(text(summary))
 }
 
 async fn mouse_tool(arguments: &Value) -> Result<Value> {
@@ -355,6 +433,9 @@ mod tests {
                 "key",
                 "type_text",
                 "mouse",
+                "set_trigger",
+                "list_triggers",
+                "delete_trigger",
                 "get_settings",
                 "set_hotkey",
                 "set_model"

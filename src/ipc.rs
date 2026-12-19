@@ -1,7 +1,7 @@
 //! A Unix socket for `reca toggle`, `reca cancel`, `reca ask` and `reca quit`,
 //! which also keeps a second daemon from starting.
 
-use crate::{computer::Computer, config};
+use crate::{computer::Computer, config, intuition::Intuition};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc};
@@ -62,20 +62,34 @@ pub async fn bind() -> Result<UnixListener> {
     UnixListener::bind(&path).with_context(|| format!("listening on {}", path.display()))
 }
 
+/// The daemon services that answer JSON requests on the socket.
+#[derive(Clone, Default)]
+pub struct Services {
+    pub computer: Option<Arc<Computer>>,
+    pub intuition: Option<Intuition>,
+}
+
 pub async fn serve(
     listener: UnixListener,
     commands: mpsc::UnboundedSender<Command>,
-    computer: Option<Arc<Computer>>,
+    services: Services,
 ) {
     while let Ok((stream, _)) = listener.accept().await {
         let commands = commands.clone();
-        let computer = computer.clone();
+        let services = services.clone();
         tokio::spawn(async move {
             let (read, mut write) = stream.into_split();
             let mut lines = BufReader::new(read).lines();
             if let Ok(Some(line)) = lines.next_line().await {
-                if let Some(request) = line.strip_prefix("computer ") {
-                    let reply = computer_reply(computer.as_deref(), request).await;
+                let json_request = line
+                    .strip_prefix("computer ")
+                    .map(|request| ("computer", request))
+                    .or_else(|| {
+                        line.strip_prefix("intuition ")
+                            .map(|request| ("intuition", request))
+                    });
+                if let Some((service, request)) = json_request {
+                    let reply = json_reply(&services, service, request).await;
                     let _ = write.write_all(format!("{reply}\n").as_bytes()).await;
                     return;
                 }
@@ -92,13 +106,24 @@ pub async fn serve(
     }
 }
 
-async fn computer_reply(computer: Option<&Computer>, request: &str) -> Value {
-    let Some(computer) = computer else {
-        return json!({"ok": false, "error": "computer use is disabled in RECA's settings ([computer] enabled)"});
+async fn json_reply(services: &Services, service: &str, request: &str) -> Value {
+    let request = match serde_json::from_str::<Value>(request) {
+        Ok(request) => request,
+        Err(error) => return json!({"ok": false, "error": format!("malformed request: {error}")}),
     };
-    let result = match serde_json::from_str::<Value>(request) {
-        Ok(request) => computer.handle(&request).await,
-        Err(error) => Err(anyhow::anyhow!("malformed request: {error}")),
+    let result = match service {
+        "computer" => match &services.computer {
+            Some(computer) => computer.handle(&request).await,
+            None => Err(anyhow::anyhow!(
+                "computer use is disabled in RECA's settings ([computer] enabled)"
+            )),
+        },
+        _ => match &services.intuition {
+            Some(intuition) => intuition.manage(request).await,
+            None => Err(anyhow::anyhow!(
+                "Intuition is disabled in RECA's settings ([intuition] enabled)"
+            )),
+        },
     };
     match result {
         Ok(result) => json!({"ok": true, "result": result}),
@@ -106,13 +131,12 @@ async fn computer_reply(computer: Option<&Computer>, request: &str) -> Value {
     }
 }
 
-/// Sends a computer-use request to the running daemon (used by `reca mcp`).
-pub async fn computer(request: &Value) -> Result<Value> {
+async fn json_request(service: &str, request: &Value) -> Result<Value> {
     let mut stream = UnixStream::connect(socket_path())
         .await
         .context("RECA is not running")?;
     stream
-        .write_all(format!("computer {request}\n").as_bytes())
+        .write_all(format!("{service} {request}\n").as_bytes())
         .await?;
     let mut reply = String::new();
     BufReader::new(stream).read_line(&mut reply).await?;
@@ -122,9 +146,19 @@ pub async fn computer(request: &Value) -> Result<Value> {
     } else {
         bail!(
             "{}",
-            reply["error"].as_str().unwrap_or("computer use failed")
+            reply["error"].as_str().unwrap_or("the request failed")
         )
     }
+}
+
+/// Sends a computer-use request to the running daemon (used by `reca mcp`).
+pub async fn computer(request: &Value) -> Result<Value> {
+    json_request("computer", request).await
+}
+
+/// Manages triggers or reports an event to Intuition.
+pub async fn intuition(request: &Value) -> Result<Value> {
+    json_request("intuition", request).await
 }
 
 pub async fn send(command: Command) -> Result<()> {

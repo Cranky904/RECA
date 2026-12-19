@@ -1,6 +1,6 @@
 [package]
 name = "reca"
-version = "2.1.1"
+version = "2.2.0"
 description = "A voice-summoned personal computer assistant"
 license = "MIT"
 edition = "2024"
@@ -8,6 +8,7 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.105"
 base64 = "0.23.1"
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "std", "serde"] }
 clap = { version = "4.6.10", features = ["derive"] }
 cpal = "0.18.2"
 dirs = "7.0.0"

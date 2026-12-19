@@ -7,6 +7,7 @@ use crate::{
     computer::Computer,
     config::{self, Config},
     hotkey::{self, Action},
+    intuition::Intuition,
     ipc,
     popup::{Mode, Popup, View},
     transcribe::Transcriber,
@@ -94,7 +95,23 @@ pub async fn run() -> Result<()> {
     let (levels_tx, mut levels) = mpsc::unbounded_channel();
     let (transcripts_tx, mut transcripts) = mpsc::unbounded_channel();
     let (ipc_tx, mut ipc_commands) = mpsc::unbounded_channel();
-    tokio::spawn(ipc::serve(_socket, ipc_tx, computer.clone()));
+    let (fired_tx, mut fired) = mpsc::unbounded_channel::<String>();
+    let intuition = if config.intuition.enabled {
+        match Intuition::spawn(config.intuition.clone(), fired_tx) {
+            Ok(intuition) => Some(intuition),
+            Err(error) => {
+                eprintln!("reca: Intuition is off: {error:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let services = ipc::Services {
+        computer: computer.clone(),
+        intuition,
+    };
+    tokio::spawn(ipc::serve(_socket, ipc_tx, services));
 
     let mut daemon = Daemon {
         config,
@@ -132,6 +149,7 @@ pub async fn run() -> Result<()> {
             Some(level) = levels.recv() => daemon.popup.level(level),
             Some(result) = transcripts.recv() => daemon.transcribed(result),
             Some(event) = agent_events.recv() => daemon.agent_event(event),
+            Some(message) = fired.recv() => daemon.intuition(message),
             Some(()) = dismissed.recv() => {
                 daemon.message = None;
                 daemon.render();
@@ -275,6 +293,14 @@ impl Daemon {
             }
             Err(error) => self.show_error(format!("{error:#}")),
         }
+        self.render();
+    }
+
+    /// A trigger fired: wake the agent without disturbing what's on screen
+    /// (a reply stays until clicked; the spark shows while it works).
+    fn intuition(&mut self, message: String) {
+        self.agent_busy = true;
+        self.agent.send(message);
         self.render();
     }
 

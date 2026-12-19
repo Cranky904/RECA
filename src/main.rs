@@ -8,6 +8,7 @@ mod cursor;
 mod daemon;
 mod hotkey;
 mod input;
+mod intuition;
 mod ipc;
 mod mcp;
 mod popup;
@@ -47,6 +48,23 @@ enum Command {
     },
     /// Install and start a systemd user service so RECA runs with your desktop.
     InstallService,
+    /// List the triggers the agent has set (Intuition).
+    Triggers,
+    /// Delete one of the agent's triggers by id or name.
+    DeleteTrigger { id: String },
+    /// Install the fish hook that lets command triggers see finished shell commands.
+    InstallShellHook,
+    /// Print the shell hook for fish or bash (to source it yourself).
+    ShellHook {
+        #[arg(default_value = "fish")]
+        shell: String,
+    },
+    /// Report a finished shell command to Intuition (used by the shell hook).
+    #[command(hide = true)]
+    Hook {
+        #[command(subcommand)]
+        event: HookEvent,
+    },
     /// Take a screenshot the way the agent does, to check speed and quality.
     Screenshot {
         /// monitor, window or all
@@ -63,6 +81,20 @@ enum Command {
     Mcp,
 }
 
+#[derive(Subcommand)]
+enum HookEvent {
+    Command {
+        #[arg(long, default_value_t = 0)]
+        status: i32,
+        #[arg(long, default_value_t = 0)]
+        duration_ms: u64,
+        #[arg(long, default_value = "")]
+        cwd: String,
+        #[arg(last = true)]
+        line: Vec<String>,
+    },
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
@@ -74,6 +106,36 @@ async fn main() {
         Command::Ask { words } => ipc::send(ipc::Command::Ask(words.join(" "))).await,
         Command::DownloadModels { model } => daemon::download_models(&model),
         Command::InstallService => install_service(),
+        Command::Triggers => list_triggers().await,
+        Command::DeleteTrigger { id } => {
+            ipc::intuition(&serde_json::json!({"op": "delete", "id": id}))
+                .await
+                .map(|_| println!("deleted {id}"))
+        }
+        Command::InstallShellHook => intuition::install_shell_hook().map(|path| {
+            println!(
+                "wrote {}; open a new terminal to start reporting commands",
+                path.display()
+            )
+        }),
+        Command::ShellHook { shell } => intuition::shell_hook(&shell).map(|hook| print!("{hook}")),
+        Command::Hook {
+            event:
+                HookEvent::Command {
+                    status,
+                    duration_ms,
+                    cwd,
+                    line,
+                },
+        } => ipc::intuition(&serde_json::json!({
+            "op": "command",
+            "line": line.join(" "),
+            "status": status,
+            "duration_ms": duration_ms,
+            "cwd": cwd,
+        }))
+        .await
+        .map(|_| ()),
         Command::Screenshot { target, output } => take_screenshot(&target, &output).await,
         Command::Transcribe { file } => transcribe_file(&file).await,
         Command::Mcp => mcp::serve().await,
@@ -82,6 +144,22 @@ async fn main() {
         eprintln!("reca: {error:#}");
         std::process::exit(1);
     }
+}
+
+async fn list_triggers() -> Result<()> {
+    let result = ipc::intuition(&serde_json::json!({"op": "list"})).await?;
+    let triggers = result["triggers"].as_array().cloned().unwrap_or_default();
+    if triggers.is_empty() {
+        println!("No triggers. Ask RECA to remind you of something or to react to an event.");
+    }
+    for (trigger, details) in triggers
+        .iter()
+        .zip(result["details"].as_array().into_iter().flatten())
+    {
+        println!("• {}", trigger.as_str().unwrap_or_default());
+        println!("    → {}", details["prompt"].as_str().unwrap_or_default());
+    }
+    Ok(())
 }
 
 async fn take_screenshot(target: &str, output: &PathBuf) -> Result<()> {

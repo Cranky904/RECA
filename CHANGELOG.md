@@ -2,6 +2,27 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.2 — 2026-12-20
+
+### Added
+
+- Intuition: the agent can set triggers that wake it up by itself, with self-contained instructions for its future self. Trigger types:
+  - times: once, daily (optionally on certain weekdays), or every N minutes
+  - Hyprland windows opening, closing, gaining focus or changing title
+  - processes starting or exiting
+  - shell commands finishing or failing
+  - files or folders changing
+  - desktop notifications
+- Agent tools `set_trigger`, `list_triggers` and `delete_trigger`. CLI commands `reca triggers` and `reca delete-trigger`.
+- `reca install-shell-hook` adds a fish hook in `conf.d` (Home Manager's config is left alone) so command triggers can see finished commands. `reca shell-hook bash` prints a bash version.
+- Safeguards:
+  - watchers run only while a trigger needs them
+  - event triggers have a cooldown (default 60 s, minimum 10 s)
+  - repeating timers run at most every 5 minutes
+  - at most 30 firings per hour (`[intuition] max_per_hour`)
+  - one-time reminders missed while RECA was off still fire, marked as late
+- Triggered runs show the working spark and reply only when there is something to show.
+
 ## 2.1.1 — 2026-12-19
 
 ### Changed

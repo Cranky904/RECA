@@ -18,6 +18,7 @@ pub struct Config {
     pub audio: Audio,
     pub agent: Agent,
     pub computer: Computer,
+    pub intuition: Intuition,
 }
 
 impl Default for Config {
@@ -28,6 +29,7 @@ impl Default for Config {
             audio: Audio::default(),
             agent: Agent::default(),
             computer: Computer::default(),
+            intuition: Intuition::default(),
         }
     }
 }
@@ -163,6 +165,24 @@ impl Default for Computer {
                 .and_then(|size| size.parse().ok())
                 .unwrap_or(24),
             cursor_color: "#3B82F6".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Intuition {
+    /// Let the agent set triggers that wake it up by itself.
+    pub enabled: bool,
+    /// At most this many triggers fire per hour, so a noisy one can't eat your limits.
+    pub max_per_hour: u32,
+}
+
+impl Default for Intuition {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_per_hour: 30,
         }
     }
 }
@@ -353,6 +373,13 @@ blue_cursor = true
 cursor_theme = "Bibata-Modern-Classic"
 cursor_size = 24
 cursor_color = "#3B82F6"
+
+[intuition]
+# Let the agent set triggers (times, windows, processes, commands, files,
+# notifications) that wake it up by itself.
+enabled = true
+# At most this many triggers fire per hour.
+max_per_hour = 30
 "##;
 
 #[cfg(test)]
