@@ -1,8 +1,0 @@
-{"method":"item/started","params":{"threadId":"session-123","item":{"id":"cmd-1","type":"commandExecution","command":"cargo test"}}}
-{"method":"item/commandExecution/outputDelta","params":{"threadId":"session-123","itemId":"cmd-1","delta":"ok\n"}}
-{"method":"item/completed","params":{"threadId":"session-123","item":{"id":"cmd-1","type":"commandExecution","aggregatedOutput":"ok\n","exitCode":0,"status":"completed"}}}
-{"method":"future/event","params":{}}
-{"method":"item/agentMessage/delta","params":{"threadId":"session-123","itemId":"answer","delta":"Done"}}
-{"method":"item/completed","params":{"threadId":"session-123","item":{"id":"answer","type":"agentMessage","phase":"final_answer","text":"Done"}}}
-{"method":"thread/tokenUsage/updated","params":{"threadId":"session-123","tokenUsage":{"last":{"inputTokens":12,"outputTokens":2}}}}
-{"method":"turn/completed","params":{"threadId":"session-123","turn":{"id":"turn-123","status":"completed"}}}

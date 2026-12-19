@@ -3,11 +3,8 @@
 Notes on what's worth carrying from RECA 1.0 (TUI and `reca-bs`) into the personal computer
 assistant rewrite. Line counts and paths are as of 2026-12-19, before anything was deleted.
 
-> **Before deleting anything:** `src/web/`, `src/bs/`, `src/lib.rs`, `tests/`, `docs/`,
-> `examples/` and `shell/` are **untracked**, and 14 tracked files have uncommitted changes
-> (about 1.8k lines). If they're deleted now, git history won't have them. Commit everything
-> first, then tag it (e.g. `git tag reca-1-tui-final`) so every path below stays reachable
-> with `git show reca-1-tui-final:<path>`.
+> The old code was committed and tagged before deletion. Every path below is reachable with
+> `git show reca-1-tui-final:<path>` (commit `675bd10`, pushed to GitHub).
 
 Legend: **Port** means lift the code mostly as-is. **Pattern** means keep the design and
 rewrite the code. **Data** means user state to migrate or keep reading.

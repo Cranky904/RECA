@@ -1,0 +1,343 @@
+//! `~/.config/reca/config.toml`. Every setting is optional; missing files and
+//! missing keys use the defaults below. The daemon watches the file, so edits
+//! (by hand or by the agent's settings tools) apply without a restart.
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::{
+    path::{Path, PathBuf},
+    str::FromStr,
+    time::SystemTime,
+};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub hotkey: Hotkey,
+    pub speech: Speech,
+    pub audio: Audio,
+    pub agent: Agent,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            hotkey: Hotkey::default(),
+            speech: Speech::default(),
+            audio: Audio::default(),
+            agent: Agent::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Hotkey {
+    /// evdev key names. All must be held; the last one is the trigger.
+    pub keys: Vec<String>,
+    /// A quick tap starts hands-free recording; the next press ends it.
+    pub tap_to_latch: bool,
+    pub tap_ms: u64,
+    /// Two taps this close together while the agent works cancel it.
+    pub double_tap_ms: u64,
+}
+
+impl Default for Hotkey {
+    fn default() -> Self {
+        Self {
+            keys: vec!["KEY_RIGHTCTRL".into()],
+            tap_to_latch: true,
+            tap_ms: 250,
+            double_tap_ms: 450,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Speech {
+    /// A model name (`ggml-<name>.bin` in the model directories) or a path.
+    pub model: String,
+    /// Silero VAD model name or path, used to trim silence. Empty disables it.
+    pub vad: String,
+    /// Languages auto-detection may choose from. Empty: any language.
+    pub languages: Vec<String>,
+    /// Vocabulary/style hint for Whisper, written as a natural sentence.
+    pub prompt: String,
+    pub gpu_device: i32,
+    pub threads: i32,
+    pub flash_attention: bool,
+}
+
+impl Default for Speech {
+    fn default() -> Self {
+        Self {
+            model: "large-v3-turbo-q8_0".into(),
+            vad: "silero-v5.1.2".into(),
+            languages: vec!["hu".into(), "en".into()],
+            prompt: String::new(),
+            gpu_device: 0,
+            threads: 4,
+            flash_attention: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Audio {
+    /// Part of the input device's name. Empty: the default microphone.
+    pub device: String,
+    /// Keep recording this long after the key is released.
+    pub tail_ms: u64,
+    /// Shorter recordings are discarded.
+    pub min_duration_ms: u64,
+    pub max_duration_s: u64,
+}
+
+impl Default for Audio {
+    fn default() -> Self {
+        Self {
+            device: String::new(),
+            tail_ms: 150,
+            min_duration_ms: 250,
+            max_duration_s: 300,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Agent {
+    /// Claude Code model alias (`sonnet`, `opus`, `haiku`) or full model ID.
+    pub model: String,
+    /// Claude Code effort level (`low`, `medium`, `high`, `xhigh`, `max`). Empty: CLI default.
+    pub effort: String,
+    /// Claude Code permission mode, e.g. `bypassPermissions`, `acceptEdits`, `default`.
+    pub permission_mode: String,
+    /// The `claude` executable.
+    pub claude_path: String,
+    /// Start a fresh conversation after this long without requests, so old
+    /// context isn't re-sent forever. Memory carries over. 0 disables it.
+    pub new_session_after_idle_minutes: u64,
+}
+
+impl Default for Agent {
+    fn default() -> Self {
+        Self {
+            model: "sonnet".into(),
+            effort: "low".into(),
+            permission_mode: "bypassPermissions".into(),
+            claude_path: "claude".into(),
+            new_session_after_idle_minutes: 60,
+        }
+    }
+}
+
+pub fn config_dir() -> Result<PathBuf> {
+    Ok(dirs::config_dir()
+        .context("no user config directory")?
+        .join("reca"))
+}
+
+pub fn data_dir() -> Result<PathBuf> {
+    Ok(dirs::data_dir()
+        .context("no user data directory")?
+        .join("reca"))
+}
+
+pub fn config_path() -> Result<PathBuf> {
+    Ok(config_dir()?.join("config.toml"))
+}
+
+pub fn runtime_dir() -> PathBuf {
+    dirs::runtime_dir().unwrap_or_else(std::env::temp_dir)
+}
+
+impl Config {
+    pub fn load() -> Result<Self> {
+        Self::load_from(&config_path()?)
+    }
+
+    pub fn load_from(path: &Path) -> Result<Self> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
+            Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+        };
+        let config: Self =
+            toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        parse_keys(&self.hotkey.keys)?;
+        if self.agent.model.trim().is_empty() {
+            bail!("agent.model must not be empty");
+        }
+        Ok(())
+    }
+
+    /// Model directories, in search order. NoKeyboard's directory is included
+    /// so its downloaded models are reused instead of fetched twice.
+    pub fn model_dirs() -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        if let Ok(data) = data_dir() {
+            dirs.push(data.join("models"));
+        }
+        if let Some(data) = dirs::data_dir() {
+            dirs.push(data.join("nokeyboard").join("models"));
+        }
+        dirs
+    }
+
+    pub fn resolve_model(name: &str) -> Option<PathBuf> {
+        let direct = PathBuf::from(name);
+        if name.contains('/') || name.ends_with(".bin") {
+            return direct.exists().then_some(direct);
+        }
+        Self::model_dirs()
+            .into_iter()
+            .map(|dir| dir.join(format!("ggml-{name}.bin")))
+            .find(|path| path.exists())
+    }
+}
+
+/// Parses evdev key names such as `KEY_RIGHTCTRL`. Names are case-insensitive
+/// and the `KEY_` prefix is optional.
+pub fn parse_keys(keys: &[String]) -> Result<Vec<evdev::KeyCode>> {
+    if keys.is_empty() {
+        bail!("hotkey.keys must contain at least one key");
+    }
+    keys.iter().map(|key| parse_key(key)).collect()
+}
+
+pub fn parse_key(key: &str) -> Result<evdev::KeyCode> {
+    let upper = key.trim().to_uppercase();
+    let name = if upper.starts_with("KEY_") || upper.starts_with("BTN_") {
+        upper
+    } else {
+        format!("KEY_{upper}")
+    };
+    evdev::KeyCode::from_str(&name).map_err(|_| anyhow::anyhow!("unknown key name {key:?}"))
+}
+
+/// Updates one value in the config file, keeping the rest of the file
+/// (including comments) intact, and validates the result before writing.
+pub fn set_value(section: &str, key: &str, value: toml_edit::Item) -> Result<()> {
+    let path = config_path()?;
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    };
+    let mut document: toml_edit::DocumentMut = text
+        .parse()
+        .with_context(|| format!("parsing {}", path.display()))?;
+    if !document.contains_table(section) {
+        document[section] = toml_edit::table();
+    }
+    document[section][key] = value;
+    let updated = document.to_string();
+    let config: Config = toml::from_str(&updated).context("the new value is invalid")?;
+    config.validate()?;
+    write_atomic(&path, updated.as_bytes())
+}
+
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().context("path has no parent directory")?;
+    std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    let temporary = parent.join(format!(
+        ".{}.tmp",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("reca")
+    ));
+    std::fs::write(&temporary, bytes)
+        .with_context(|| format!("writing {}", temporary.display()))?;
+    std::fs::rename(&temporary, path).with_context(|| format!("replacing {}", path.display()))
+}
+
+pub fn modified(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+}
+
+/// The commented default configuration, written on first start so the file
+/// is easy to discover and edit.
+pub const DEFAULT_FILE: &str = r#"# RECA configuration. Every setting is optional; these are the defaults.
+# RECA reloads this file automatically when it changes.
+
+[hotkey]
+# evdev key names, e.g. KEY_RIGHTCTRL, KEY_RIGHTALT, KEY_F13. All must be held; the last one triggers.
+keys = ["KEY_RIGHTCTRL"]
+# A quick tap starts hands-free recording; the next press ends it.
+tap_to_latch = true
+tap_ms = 250
+# Double-tap the trigger while RECA is working to cancel the task.
+double_tap_ms = 450
+
+[speech]
+# ggml-<model>.bin in ~/.local/share/reca/models (or NoKeyboard's model folder), or a path.
+model = "large-v3-turbo-q8_0"
+# Silero voice activity detection model. Empty disables it.
+vad = "silero-v5.1.2"
+# Languages auto-detection chooses between. Empty: any language.
+languages = ["hu", "en"]
+# Words and names Whisper should spell your way, as a natural sentence.
+prompt = ""
+gpu_device = 0
+threads = 4
+flash_attention = true
+
+[audio]
+# Part of the microphone's name. Empty: the default input.
+device = ""
+tail_ms = 150
+min_duration_ms = 250
+max_duration_s = 300
+
+[agent]
+# Claude Code model: sonnet, opus, haiku, or a full model ID.
+model = "sonnet"
+# low, medium, high, xhigh or max. Lower uses less of your Claude limits.
+effort = "low"
+# bypassPermissions lets the agent act without asking. Safer: acceptEdits or default.
+permission_mode = "bypassPermissions"
+claude_path = "claude"
+# Start a fresh conversation after this many idle minutes (memory carries over). 0: never.
+new_session_after_idle_minutes = 60
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_file_matches_defaults() {
+        let parsed: Config = toml::from_str(DEFAULT_FILE).unwrap();
+        assert_eq!(parsed, Config::default());
+    }
+
+    #[test]
+    fn key_names_are_forgiving() {
+        assert_eq!(
+            parse_key("rightctrl").unwrap(),
+            evdev::KeyCode::KEY_RIGHTCTRL
+        );
+        assert_eq!(parse_key("KEY_F13").unwrap(), evdev::KeyCode::KEY_F13);
+        assert!(parse_key("KEY_NOPE").is_err());
+        assert!(parse_keys(&[]).is_err());
+    }
+
+    #[test]
+    fn partial_files_use_defaults() {
+        let parsed: Config = toml::from_str("[agent]\nmodel = \"opus\"\n").unwrap();
+        assert_eq!(parsed.agent.model, "opus");
+        assert_eq!(parsed.hotkey, Hotkey::default());
+    }
+}

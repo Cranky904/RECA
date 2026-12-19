@@ -1,0 +1,511 @@
+//! The agent is Claude Code itself, driven headlessly through its stream-json
+//! protocol and authenticated with the user's own Claude login. One
+//! long-lived `claude` process holds the conversation; RECA restarts it with
+//! `--resume` when settings change or a task is cancelled, and starts a fresh
+//! conversation after long idle periods so old context isn't re-sent forever.
+
+use crate::config::{self, Agent as AgentConfig};
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    path::PathBuf,
+    process::Stdio,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdin, Command},
+    sync::mpsc,
+};
+
+const PERSONA: &str = include_str!("persona.md");
+const TOOLS: &str = "Bash,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,Agent";
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    /// Whether any request is being worked on.
+    Busy(bool),
+    /// The agent's final words for the latest request; `None` when it chose
+    /// to stay silent.
+    Reply(Option<String>),
+    Error(String),
+}
+
+enum Request {
+    Send(String),
+    Cancel,
+    Reload(AgentConfig),
+}
+
+#[derive(Clone)]
+pub struct Agent {
+    commands: mpsc::UnboundedSender<Request>,
+}
+
+impl Agent {
+    pub fn spawn(config: AgentConfig, events: mpsc::UnboundedSender<Event>) -> Result<Self> {
+        let home = prepare_home()?;
+        let (commands, receiver) = mpsc::unbounded_channel();
+        let manager = Manager {
+            config,
+            home,
+            events,
+            state: State::load(),
+            child: None,
+            generation: 0,
+            pending: 0,
+            reply: None,
+            restart_after_turn: false,
+            last_spawn_failure: None,
+        };
+        tokio::spawn(manager.run(receiver));
+        Ok(Self { commands })
+    }
+
+    pub fn send(&self, text: String) {
+        let _ = self.commands.send(Request::Send(text));
+    }
+
+    pub fn cancel(&self) {
+        let _ = self.commands.send(Request::Cancel);
+    }
+
+    pub fn reload(&self, config: AgentConfig) {
+        let _ = self.commands.send(Request::Reload(config));
+    }
+}
+
+/// The agent's working directory: its personal memory lives here, apart from
+/// any other Claude Code project.
+fn prepare_home() -> Result<PathBuf> {
+    let home = config::data_dir()?.join("home");
+    let memory = home.join("memory");
+    std::fs::create_dir_all(&memory).with_context(|| format!("creating {}", memory.display()))?;
+    let claude_md = home.join("CLAUDE.md");
+    if !claude_md.exists() {
+        config::write_atomic(
+            &claude_md,
+            b"# RECA\n\nThis is RECA's home. Personal memory index:\n\n@memory/MEMORY.md\n",
+        )?;
+    }
+    let index = memory.join("MEMORY.md");
+    if !index.exists() {
+        config::write_atomic(
+            &index,
+            b"# Memory\n\nOne line per note: - [Title](file.md): what it is about.\n",
+        )?;
+    }
+    Ok(home)
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct State {
+    session_id: Option<String>,
+    last_activity: u64,
+}
+
+impl State {
+    fn path() -> Option<PathBuf> {
+        config::data_dir().ok().map(|dir| dir.join("state.json"))
+    }
+
+    fn load() -> Self {
+        Self::path()
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self) {
+        let Some(path) = Self::path() else { return };
+        match serde_json::to_vec_pretty(self) {
+            Ok(bytes) => {
+                if let Err(error) = config::write_atomic(&path, &bytes) {
+                    eprintln!("reca: could not save agent state: {error:#}");
+                }
+            }
+            Err(error) => eprintln!("reca: could not save agent state: {error}"),
+        }
+    }
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+struct Running {
+    child: Child,
+    stdin: ChildStdin,
+}
+
+enum Output {
+    Line(u64, Value),
+    Exited(u64, String),
+}
+
+struct Manager {
+    config: AgentConfig,
+    home: PathBuf,
+    events: mpsc::UnboundedSender<Event>,
+    state: State,
+    child: Option<Running>,
+    generation: u64,
+    pending: usize,
+    reply: Option<String>,
+    restart_after_turn: bool,
+    last_spawn_failure: Option<std::time::Instant>,
+}
+
+impl Manager {
+    async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Request>) {
+        let (output_tx, mut output) = mpsc::unbounded_channel::<Output>();
+        // Start Claude Code ahead of time so the first request doesn't wait for it.
+        if let Err(error) = self.ensure_running(&output_tx) {
+            eprintln!("reca: {error:#}");
+        }
+        loop {
+            tokio::select! {
+                command = commands.recv() => {
+                    let Some(command) = command else { break };
+                    match command {
+                        Request::Send(text) => self.send(text, &output_tx).await,
+                        Request::Cancel => self.cancel(&output_tx).await,
+                        Request::Reload(config) => self.reload(config, &output_tx).await,
+                    }
+                }
+                Some(line) = output.recv() => self.output(line, &output_tx).await,
+            }
+        }
+        self.stop().await;
+    }
+
+    fn idle_expired(&self) -> bool {
+        let limit = self.config.new_session_after_idle_minutes;
+        limit > 0
+            && self.state.session_id.is_some()
+            && now().saturating_sub(self.state.last_activity) > limit * 60
+    }
+
+    async fn send(&mut self, text: String, output: &mpsc::UnboundedSender<Output>) {
+        if self.pending == 0 && self.idle_expired() {
+            // Starting over keeps old context from being re-sent on every turn.
+            self.stop().await;
+            self.state.session_id = None;
+        }
+        if let Err(error) = self.ensure_running(output) {
+            let _ = self.events.send(Event::Error(format!("{error:#}")));
+            return;
+        }
+        let message = json!({
+            "type": "user",
+            "message": {"role": "user", "content": [{"type": "text", "text": text}]},
+        });
+        let written = match self.child.as_mut() {
+            Some(running) => write_line(&mut running.stdin, &message).await,
+            None => Err(anyhow::anyhow!("Claude Code is not running")),
+        };
+        if let Err(error) = written {
+            let _ = self.events.send(Event::Error(format!(
+                "Could not reach Claude Code: {error:#}"
+            )));
+            self.stop().await;
+            return;
+        }
+        if self.pending == 0 {
+            self.reply = None;
+            let _ = self.events.send(Event::Busy(true));
+        }
+        self.pending += 1;
+        self.state.last_activity = now();
+        self.state.save();
+    }
+
+    async fn cancel(&mut self, output: &mpsc::UnboundedSender<Output>) {
+        if self.pending == 0 {
+            return;
+        }
+        // Killing and resuming is deterministic, unlike interrupting a turn
+        // that may have more queued messages behind it.
+        self.stop().await;
+        self.pending = 0;
+        self.reply = None;
+        let _ = self.events.send(Event::Busy(false));
+        if let Err(error) = self.ensure_running(output) {
+            eprintln!("reca: {error:#}");
+        }
+    }
+
+    async fn reload(&mut self, config: AgentConfig, output: &mpsc::UnboundedSender<Output>) {
+        if config == self.config {
+            return;
+        }
+        let restart = config.model != self.config.model
+            || config.effort != self.config.effort
+            || config.permission_mode != self.config.permission_mode
+            || config.claude_path != self.config.claude_path;
+        self.config = config;
+        if !restart {
+            return;
+        }
+        eprintln!("reca: agent model is now {}", self.config.model);
+        if self.pending > 0 {
+            self.restart_after_turn = true;
+        } else {
+            self.stop().await;
+            if let Err(error) = self.ensure_running(output) {
+                eprintln!("reca: {error:#}");
+            }
+        }
+    }
+
+    async fn output(&mut self, output: Output, sender: &mpsc::UnboundedSender<Output>) {
+        match output {
+            Output::Line(generation, value) if generation == self.generation => {
+                self.handle(value, sender).await
+            }
+            Output::Exited(generation, detail) if generation == self.generation => {
+                self.child = None;
+                if self.pending > 0 {
+                    self.pending = 0;
+                    let _ = self.events.send(Event::Error(if detail.is_empty() {
+                        "Claude Code stopped unexpectedly".into()
+                    } else {
+                        format!("Claude Code stopped: {detail}")
+                    }));
+                    let _ = self.events.send(Event::Busy(false));
+                }
+            }
+            _ => {} // From a process we already replaced.
+        }
+    }
+
+    async fn handle(&mut self, value: Value, output: &mpsc::UnboundedSender<Output>) {
+        match value["type"].as_str() {
+            Some("system") if value["subtype"] == "init" => {
+                if let Some(id) = value["session_id"].as_str()
+                    && self.state.session_id.as_deref() != Some(id)
+                {
+                    self.state.session_id = Some(id.to_owned());
+                    self.state.save();
+                }
+            }
+            Some("result") => {
+                self.pending = self.pending.saturating_sub(1);
+                let text = value["result"].as_str().unwrap_or_default();
+                if value["is_error"].as_bool() == Some(true) {
+                    let message = if text.trim().is_empty() {
+                        value["subtype"]
+                            .as_str()
+                            .unwrap_or("error")
+                            .replace('_', " ")
+                    } else {
+                        text.trim().to_owned()
+                    };
+                    let _ = self.events.send(Event::Error(message));
+                } else if let Some(reply) = clean_reply(text) {
+                    self.reply = Some(reply);
+                }
+                if std::env::var_os("RECA_DEBUG").is_some() {
+                    eprintln!(
+                        "reca: turn finished ({} turns, ${:.4})",
+                        value["num_turns"],
+                        value["total_cost_usd"].as_f64().unwrap_or(0.0)
+                    );
+                }
+                if self.pending == 0 {
+                    let _ = self.events.send(Event::Reply(self.reply.take()));
+                    let _ = self.events.send(Event::Busy(false));
+                    self.state.last_activity = now();
+                    self.state.save();
+                    if std::mem::take(&mut self.restart_after_turn) {
+                        self.stop().await;
+                        if let Err(error) = self.ensure_running(output) {
+                            eprintln!("reca: {error:#}");
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn ensure_running(&mut self, output: &mpsc::UnboundedSender<Output>) -> Result<()> {
+        if self.child.is_some() {
+            return Ok(());
+        }
+        if let Some(failed) = self.last_spawn_failure
+            && failed.elapsed() < Duration::from_secs(2)
+        {
+            anyhow::bail!("Claude Code failed to start a moment ago");
+        }
+        let exe = std::env::current_exe().context("locating the reca executable")?;
+        let mcp = json!({
+            "mcpServers": {"reca": {"command": exe, "args": ["mcp"]}}
+        });
+        let user_home = dirs::home_dir().context("no home directory")?;
+        let resume = if self.idle_expired() {
+            None
+        } else {
+            self.state.session_id.clone()
+        };
+
+        let mut command = Command::new(&self.config.claude_path);
+        command
+            .args([
+                "-p",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+            ])
+            .arg("--verbose")
+            .args(["--model", &self.config.model])
+            .args(["--permission-mode", &self.config.permission_mode])
+            .args(["--setting-sources", "project"])
+            .arg("--strict-mcp-config")
+            .arg("--mcp-config")
+            .arg(mcp.to_string())
+            .args(["--tools", TOOLS])
+            .arg("--add-dir")
+            .arg(&user_home)
+            .args(["--append-system-prompt", PERSONA]);
+        if !self.config.effort.trim().is_empty() {
+            command.args(["--effort", self.config.effort.trim()]);
+        }
+        if let Some(session) = &resume {
+            command.args(["--resume", session]);
+        }
+        command
+            .current_dir(&self.home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .process_group(0);
+
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                self.last_spawn_failure = Some(std::time::Instant::now());
+                return Err(error).with_context(|| {
+                    format!("could not start Claude Code ({})", self.config.claude_path)
+                });
+            }
+        };
+        self.generation += 1;
+        let generation = self.generation;
+        let stdin = child.stdin.take().context("Claude Code has no stdin")?;
+        let stdout = child.stdout.take().context("Claude Code has no stdout")?;
+        let stderr = child.stderr.take().context("Claude Code has no stderr")?;
+
+        let (last_error_tx, mut last_error) = mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let line = line.trim().to_owned();
+                if !line.is_empty() {
+                    eprintln!("claude: {line}");
+                    let _ = last_error_tx.send(line);
+                }
+            }
+        });
+        let output = output.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                match serde_json::from_str::<Value>(&line) {
+                    Ok(value) => {
+                        let _ = output.send(Output::Line(generation, value));
+                    }
+                    Err(_) if !line.trim().is_empty() => eprintln!("claude: {line}"),
+                    Err(_) => {}
+                }
+            }
+            // Give the stderr reader a moment to collect the reason.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut detail = String::new();
+            while let Ok(line) = last_error.try_recv() {
+                detail = line;
+            }
+            let _ = output.send(Output::Exited(generation, detail));
+        });
+
+        if std::env::var_os("RECA_DEBUG").is_some() {
+            eprintln!(
+                "reca: started Claude Code ({}, {})",
+                self.config.model,
+                resume
+                    .as_deref()
+                    .map_or("new conversation".into(), |id| format!("resuming {id}"))
+            );
+        }
+        self.child = Some(Running { child, stdin });
+        Ok(())
+    }
+
+    async fn stop(&mut self) {
+        let Some(mut running) = self.child.take() else {
+            return;
+        };
+        self.generation += 1;
+        if let Some(pid) = running.child.id() {
+            // The whole group: subagents, shells and MCP servers included.
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGTERM);
+            }
+        }
+        if tokio::time::timeout(Duration::from_secs(2), running.child.wait())
+            .await
+            .is_err()
+        {
+            if let Some(pid) = running.child.id() {
+                unsafe {
+                    libc::kill(-(pid as i32), libc::SIGKILL);
+                }
+            }
+            let _ = running.child.kill().await;
+        }
+    }
+}
+
+async fn write_line(stdin: &mut ChildStdin, value: &Value) -> Result<()> {
+    let mut line = serde_json::to_vec(value)?;
+    line.push(b'\n');
+    stdin.write_all(&line).await?;
+    stdin.flush().await?;
+    Ok(())
+}
+
+/// The bubble shows plain text. `[silent]` (or nothing) means no reply.
+fn clean_reply(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() || text.eq_ignore_ascii_case("[silent]") {
+        return None;
+    }
+    let text = text
+        .strip_suffix("[silent]")
+        .unwrap_or(text)
+        .replace("**", "")
+        .replace('`', "");
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silent_and_markdown_replies() {
+        assert_eq!(clean_reply(" [silent] "), None);
+        assert_eq!(clean_reply(""), None);
+        assert_eq!(
+            clean_reply("**Done.** Opened `firefox`."),
+            Some("Done. Opened firefox.".into())
+        );
+    }
+}

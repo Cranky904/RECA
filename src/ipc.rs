@@ -1,0 +1,120 @@
+//! A Unix socket for `reca toggle`, `reca cancel`, `reca ask` and `reca quit`,
+//! which also keeps a second daemon from starting.
+
+use crate::config;
+use anyhow::{Context, Result, bail};
+use std::path::PathBuf;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream},
+    sync::mpsc,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    Toggle,
+    Cancel,
+    Quit,
+    /// Send text to the agent as if it had been spoken.
+    Ask(String),
+}
+
+impl Command {
+    fn parse(text: &str) -> Option<Self> {
+        let text = text.trim();
+        match text {
+            "toggle" => Some(Self::Toggle),
+            "cancel" => Some(Self::Cancel),
+            "quit" => Some(Self::Quit),
+            _ => text
+                .strip_prefix("ask ")
+                .map(str::trim)
+                .filter(|request| !request.is_empty())
+                .map(|request| Self::Ask(request.to_owned())),
+        }
+    }
+
+    fn encode(&self) -> String {
+        match self {
+            Self::Toggle => "toggle".into(),
+            Self::Cancel => "cancel".into(),
+            Self::Quit => "quit".into(),
+            // One line per command.
+            Self::Ask(text) => format!(
+                "ask {}",
+                text.split_whitespace().collect::<Vec<_>>().join(" ")
+            ),
+        }
+    }
+}
+
+fn socket_path() -> PathBuf {
+    config::runtime_dir().join("reca.sock")
+}
+
+pub async fn bind() -> Result<UnixListener> {
+    let path = socket_path();
+    if UnixStream::connect(&path).await.is_ok() {
+        bail!("RECA is already running");
+    }
+    let _ = std::fs::remove_file(&path); // A stale socket from a crash.
+    UnixListener::bind(&path).with_context(|| format!("listening on {}", path.display()))
+}
+
+pub async fn serve(listener: UnixListener, commands: mpsc::UnboundedSender<Command>) {
+    while let Ok((stream, _)) = listener.accept().await {
+        let commands = commands.clone();
+        tokio::spawn(async move {
+            let (read, mut write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            if let Ok(Some(line)) = lines.next_line().await {
+                let reply = match Command::parse(&line) {
+                    Some(command) => {
+                        let _ = commands.send(command);
+                        "ok\n".to_owned()
+                    }
+                    None => format!("unknown command {:?}\n", line.trim()),
+                };
+                let _ = write.write_all(reply.as_bytes()).await;
+            }
+        });
+    }
+}
+
+pub async fn send(command: Command) -> Result<()> {
+    let mut stream = UnixStream::connect(socket_path())
+        .await
+        .context("RECA is not running")?;
+    stream
+        .write_all(format!("{}\n", command.encode()).as_bytes())
+        .await?;
+    let mut reply = String::new();
+    BufReader::new(stream).read_line(&mut reply).await?;
+    if reply.trim() != "ok" {
+        bail!("{}", reply.trim());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commands_round_trip_as_single_lines() {
+        for command in [
+            Command::Toggle,
+            Command::Cancel,
+            Command::Quit,
+            Command::Ask("open the browser".into()),
+        ] {
+            assert_eq!(Command::parse(&command.encode()), Some(command));
+        }
+        assert_eq!(
+            Command::parse(&Command::Ask("two\nlines".into()).encode()),
+            Some(Command::Ask("two lines".into()))
+        );
+        assert_eq!(Command::parse("ask   "), None);
+        assert_eq!(Command::parse("dance"), None);
+    }
+}

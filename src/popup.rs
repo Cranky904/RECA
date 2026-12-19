@@ -1,0 +1,226 @@
+//! Runs the Qt Quick popup (`reca-popup`) as a child process and drives it
+//! over stdin with one JSON object per line. The popup is a pure view; it
+//! only reports clicks back.
+
+use anyhow::{Context, Result};
+use serde_json::json;
+use std::{path::PathBuf, process::Stdio, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdin, Command},
+    sync::mpsc,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Hidden,
+    Listening,
+    Working,
+    Reply,
+    Error,
+}
+
+impl Mode {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Hidden => "hidden",
+            Self::Listening => "listening",
+            Self::Working => "working",
+            Self::Reply => "reply",
+            Self::Error => "error",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct View {
+    pub mode: Mode,
+    pub text: String,
+    pub hands_free: bool,
+}
+
+impl View {
+    pub fn hidden() -> Self {
+        Self {
+            mode: Mode::Hidden,
+            text: String::new(),
+            hands_free: false,
+        }
+    }
+}
+
+enum Message {
+    View(View),
+    Level(f32),
+}
+
+#[derive(Clone)]
+pub struct Popup {
+    messages: mpsc::UnboundedSender<Message>,
+}
+
+impl Popup {
+    /// `dismissed` receives a message whenever the user clicks the bubble.
+    pub fn spawn(dismissed: mpsc::UnboundedSender<()>) -> Result<Self> {
+        let binary = locate()?;
+        apply_blur_rule();
+        let (messages, receiver) = mpsc::unbounded_channel();
+        tokio::spawn(run(binary, receiver, dismissed));
+        Ok(Self { messages })
+    }
+
+    pub fn show(&self, view: View) {
+        let _ = self.messages.send(Message::View(view));
+    }
+
+    pub fn level(&self, level: f32) {
+        let _ = self.messages.send(Message::Level(level));
+    }
+}
+
+/// `reca-popup` is installed next to the `reca` executable.
+fn locate() -> Result<PathBuf> {
+    if let Some(path) = std::env::var_os("RECA_POPUP") {
+        return Ok(PathBuf::from(path));
+    }
+    let exe = std::env::current_exe().context("locating the reca executable")?;
+    let path = exe.with_file_name("reca-popup");
+    if path.exists() {
+        Ok(path)
+    } else {
+        anyhow::bail!(
+            "{} is missing; build it with ./run.sh build",
+            path.display()
+        )
+    }
+}
+
+/// Frosted glass: ask Hyprland to blur what's behind the popup. Applied at
+/// runtime, so the user's configuration doesn't need a rebuild.
+fn apply_blur_rule() {
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
+        return;
+    }
+    let rule = r#"hl.layer_rule({ name = "reca-glass", blur = true, ignore_alpha = 0.25, no_anim = true, match = { namespace = "^(reca)$" } })"#;
+    match std::process::Command::new("hyprctl")
+        .args(["eval", rule])
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => eprintln!(
+            "reca: Hyprland refused the blur rule: {}",
+            String::from_utf8_lossy(&output.stdout).trim()
+        ),
+        Err(error) => eprintln!("reca: could not run hyprctl for the blur rule: {error}"),
+    }
+}
+
+fn command(binary: &PathBuf) -> Command {
+    let mut command = Command::new(binary);
+    // Use exactly the Qt plugins and QML modules the popup was built against.
+    // The desktop session may point these variables at other Qt builds, and
+    // mixing builds makes Qt refuse to load (or crash).
+    if let Some(path) = option_env!("RECA_QT_PLUGIN_PATH") {
+        command.env("QT_PLUGIN_PATH", path);
+    }
+    if let Some(path) = option_env!("RECA_QML_IMPORT_PATH") {
+        command.env("QML_IMPORT_PATH", path);
+        command.env("QML2_IMPORT_PATH", path);
+    }
+    // Qt otherwise sends its warnings to the journal only when stderr isn't a TTY.
+    command.env("QT_FORCE_STDERR_LOGGING", "1");
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true);
+    command
+}
+
+async fn run(
+    binary: PathBuf,
+    mut messages: mpsc::UnboundedReceiver<Message>,
+    dismissed: mpsc::UnboundedSender<()>,
+) {
+    let mut current = View::hidden();
+    let mut failures = 0u32;
+    loop {
+        let mut child: Child = match command(&binary).spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                eprintln!("reca: could not start the popup: {error}");
+                return;
+            }
+        };
+        let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            return;
+        };
+        let dismissed_tx = dismissed.clone();
+        let mut clicks = tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if line.contains("\"dismiss\"") {
+                    let _ = dismissed_tx.send(());
+                }
+            }
+        });
+        // Restore what was on screen before a restart.
+        let _ = send_view(&mut stdin, &current).await;
+        let started = tokio::time::Instant::now();
+
+        loop {
+            tokio::select! {
+                message = messages.recv() => {
+                    let Some(message) = message else {
+                        let _ = child.kill().await;
+                        return;
+                    };
+                    let written = match message {
+                        Message::View(view) => {
+                            current = view;
+                            send_view(&mut stdin, &current).await
+                        }
+                        Message::Level(level) if current.mode == Mode::Listening => {
+                            send_line(&mut stdin, &json!({"level": level})).await
+                        }
+                        Message::Level(_) => Ok(()),
+                    };
+                    if written.is_err() {
+                        break;
+                    }
+                }
+                _ = &mut clicks => break,
+            }
+        }
+
+        let _ = child.kill().await;
+        if started.elapsed() > Duration::from_secs(30) {
+            failures = 0;
+        }
+        failures += 1;
+        if failures > 5 {
+            eprintln!("reca: the popup keeps crashing; running without it");
+            // Drain messages so senders never block or error.
+            while messages.recv().await.is_some() {}
+            return;
+        }
+        eprintln!("reca: the popup stopped; restarting it");
+        tokio::time::sleep(Duration::from_millis(500 * failures as u64)).await;
+    }
+}
+
+async fn send_view(stdin: &mut ChildStdin, view: &View) -> std::io::Result<()> {
+    send_line(
+        stdin,
+        &json!({"state": view.mode.name(), "text": view.text, "handsFree": view.hands_free}),
+    )
+    .await
+}
+
+async fn send_line(stdin: &mut ChildStdin, value: &serde_json::Value) -> std::io::Result<()> {
+    let mut line = value.to_string().into_bytes();
+    line.push(b'\n');
+    stdin.write_all(&line).await?;
+    stdin.flush().await
+}

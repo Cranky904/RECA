@@ -1,0 +1,256 @@
+//! Fast screenshots for the agent: `grim` captures straight to a downscaled
+//! JPEG on stdout (no temporary files, no re-encoding), sized for vision
+//! models. Hyprland supplies monitor and window geometry.
+
+use anyhow::{Context, Result, bail};
+use serde_json::Value;
+use std::{
+    process::Stdio,
+    time::{Duration, Instant},
+};
+use tokio::process::Command;
+
+pub const DEFAULT_MAX_SIZE: u32 = 1568;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Monitor,
+    Window,
+    All,
+}
+
+pub struct Shot {
+    pub jpeg: Vec<u8>,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Region {
+    label: String,
+    x: i64,
+    y: i64,
+    width: f64,
+    height: f64,
+}
+
+pub async fn capture(target: Target, monitor: Option<&str>, max_size: u32) -> Result<Shot> {
+    let started = Instant::now();
+    let max_size = max_size.clamp(256, 4096);
+    let monitors = hyprctl(&["monitors"]).await?;
+    let mut args: Vec<String> = Vec::new();
+    let region = match target {
+        Target::Monitor => {
+            let region = pick_monitor(&monitors, monitor)?;
+            args.extend(["-o".into(), region.label.clone()]);
+            region
+        }
+        Target::Window => {
+            let window = hyprctl(&["activewindow"]).await?;
+            let region = window_region(&window)?;
+            args.extend([
+                "-g".into(),
+                format!(
+                    "{},{} {}x{}",
+                    region.x, region.y, region.width as i64, region.height as i64
+                ),
+            ]);
+            region
+        }
+        Target::All => desktop_region(&monitors)?,
+    };
+    let scale = (max_size as f64 / region.width.max(region.height)).min(1.0);
+    args.extend([
+        "-s".into(),
+        format!("{scale:.4}"),
+        "-t".into(),
+        "jpeg".into(),
+        "-q".into(),
+        "75".into(),
+        "-".into(),
+    ]);
+
+    let output = tokio::time::timeout(
+        Duration::from_secs(5),
+        Command::new("grim")
+            .args(&args)
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .context("grim timed out")?
+    .context("could not run grim (is it installed?)")?;
+    if !output.status.success() {
+        bail!(
+            "grim failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    if output.stdout.is_empty() {
+        bail!("grim returned an empty image");
+    }
+    let image_width = (region.width * scale).round();
+    let image_height = (region.height * scale).round();
+    let description = format!(
+        "Captured {} at desktop position {},{} ({}x{} logical pixels) in {} ms. The image is about {}x{}; multiply image coordinates by {:.3} and add the position to get desktop coordinates.",
+        region.label,
+        region.x,
+        region.y,
+        region.width,
+        region.height,
+        started.elapsed().as_millis(),
+        image_width,
+        image_height,
+        1.0 / scale,
+    );
+    Ok(Shot {
+        jpeg: output.stdout,
+        description,
+    })
+}
+
+async fn hyprctl(args: &[&str]) -> Result<Value> {
+    let output = Command::new("hyprctl")
+        .arg("-j")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .context("could not run hyprctl (is Hyprland running?)")?;
+    if !output.status.success() {
+        bail!(
+            "hyprctl failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    serde_json::from_slice(&output.stdout).context("unexpected hyprctl output")
+}
+
+/// Logical size, accounting for scale and rotation.
+fn monitor_region(monitor: &Value) -> Option<Region> {
+    let scale = monitor["scale"]
+        .as_f64()
+        .filter(|s| *s > 0.0)
+        .unwrap_or(1.0);
+    let mut width = monitor["width"].as_f64()? / scale;
+    let mut height = monitor["height"].as_f64()? / scale;
+    if monitor["transform"].as_i64().unwrap_or(0) % 2 == 1 {
+        std::mem::swap(&mut width, &mut height);
+    }
+    Some(Region {
+        label: monitor["name"].as_str()?.to_owned(),
+        x: monitor["x"].as_i64()?,
+        y: monitor["y"].as_i64()?,
+        width,
+        height,
+    })
+}
+
+fn pick_monitor(monitors: &Value, name: Option<&str>) -> Result<Region> {
+    let list = monitors
+        .as_array()
+        .context("unexpected hyprctl monitors output")?;
+    let chosen = match name.filter(|name| !name.trim().is_empty()) {
+        Some(name) => list
+            .iter()
+            .find(|monitor| monitor["name"].as_str() == Some(name))
+            .with_context(|| {
+                format!(
+                    "no monitor named {name:?}; available: {}",
+                    list.iter()
+                        .filter_map(|monitor| monitor["name"].as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })?,
+        None => list
+            .iter()
+            .find(|monitor| monitor["focused"].as_bool() == Some(true))
+            .or_else(|| list.first())
+            .context("no monitors")?,
+    };
+    monitor_region(chosen).context("unexpected monitor description")
+}
+
+fn window_region(window: &Value) -> Result<Region> {
+    let at = window["at"].as_array().filter(|at| at.len() == 2);
+    let size = window["size"].as_array().filter(|size| size.len() == 2);
+    let (Some(at), Some(size)) = (at, size) else {
+        bail!("no window is focused");
+    };
+    let title = window["title"].as_str().unwrap_or_default();
+    let class = window["class"].as_str().unwrap_or("window");
+    Ok(Region {
+        label: if title.is_empty() {
+            format!("the active window ({class})")
+        } else {
+            format!("the active window ({class}: {title})")
+        },
+        x: at[0].as_i64().unwrap_or(0),
+        y: at[1].as_i64().unwrap_or(0),
+        width: size[0].as_f64().unwrap_or(0.0).max(1.0),
+        height: size[1].as_f64().unwrap_or(0.0).max(1.0),
+    })
+}
+
+fn desktop_region(monitors: &Value) -> Result<Region> {
+    let regions: Vec<Region> = monitors
+        .as_array()
+        .context("unexpected hyprctl monitors output")?
+        .iter()
+        .filter_map(monitor_region)
+        .collect();
+    if regions.is_empty() {
+        bail!("no monitors");
+    }
+    let left = regions.iter().map(|r| r.x).min().unwrap_or(0);
+    let top = regions.iter().map(|r| r.y).min().unwrap_or(0);
+    let right = regions
+        .iter()
+        .map(|r| r.x as f64 + r.width)
+        .fold(f64::MIN, f64::max);
+    let bottom = regions
+        .iter()
+        .map(|r| r.y as f64 + r.height)
+        .fold(f64::MIN, f64::max);
+    Ok(Region {
+        label: format!("all {} monitors", regions.len()),
+        x: left,
+        y: top,
+        width: right - left as f64,
+        height: bottom - top as f64,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn monitors() -> Value {
+        json!([
+            {"name": "HDMI-A-4", "width": 1920, "height": 1080, "scale": 1.0, "x": 0, "y": 0, "focused": false, "transform": 0},
+            {"name": "DP-4", "width": 2560, "height": 1440, "scale": 1.25, "x": 1920, "y": -200, "focused": true, "transform": 1}
+        ])
+    }
+
+    #[test]
+    fn focused_monitor_uses_logical_rotated_size() {
+        let region = pick_monitor(&monitors(), None).unwrap();
+        assert_eq!(region.label, "DP-4");
+        assert_eq!((region.width, region.height), (1152.0, 2048.0));
+        assert!(pick_monitor(&monitors(), Some("nope")).is_err());
+    }
+
+    #[test]
+    fn desktop_spans_negative_offsets() {
+        let region = desktop_region(&monitors()).unwrap();
+        assert_eq!((region.x, region.y), (0, -200));
+        assert_eq!((region.width, region.height), (3072.0, 2048.0));
+    }
+
+    #[test]
+    fn missing_window_is_an_error() {
+        assert!(window_region(&json!({})).is_err());
+    }
+}

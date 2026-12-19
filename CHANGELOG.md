@@ -2,7 +2,29 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
-## Unreleased
+## 2.0 — 2026-12-19
+
+RECA is now a voice-summoned personal computer assistant instead of a terminal chat app. RECA 1.x is preserved at the `reca-1-tui-final` tag.
+
+### Added
+
+- Hold Right Ctrl to talk. Speech is transcribed locally by Whisper (large-v3-turbo on Vulkan), and the model stays loaded while RECA runs.
+- Tap to record hands-free. Using the key as a modifier discards the recording. Hold the key while RECA works to add a follow-up, and double-tap to cancel.
+- A frosted-glass popup (Qt Quick, layer-shell, Hyprland blur applied at runtime): a squircle with a live waveform while listening, a circle with RECA's twinkling blue spark while working, and the same glass as a reply bubble that stays until clicked.
+- Claude Code is the agent, using the user's own Claude login. It has built-in tools for files, shell, web, images and subagents, and its own home and personal memory.
+- RECA's own MCP tools: a screenshot of the focused monitor, the active window or all monitors in about 50 ms, plus settings tools for changing the hotkey and the model.
+- `~/.config/reca/config.toml` with live reload. Auto-detection is limited to the configured languages (Hungarian and English by default).
+- `reca toggle`, `reca cancel`, `reca ask`, `reca screenshot`, `reca download-models` and `reca install-service` (a systemd user service).
+
+### Changed
+
+- The default model is Sonnet at low effort, and conversations restart after an hour of inactivity to save usage limits. Memory carries over.
+
+### Removed
+
+- The terminal chat interface, OpenRouter and Codex providers, Recall, Study Mode, and `reca-bs`.
+
+## Unreleased (1.x, never released)
 
 ### Added
 
