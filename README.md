@@ -52,6 +52,7 @@ RECA runs one long-lived `claude -p` process in stream-json mode with:
 - **Built-in tools:** Bash, Read (including images), Write, Edit, Glob, Grep, WebSearch, WebFetch, and Agent for subagents.
 - **RECA's own MCP tools** (`reca mcp`):
   - `screenshot`: focused monitor, active window, or all monitors. It goes straight from `grim` to a downscaled JPEG in about 50 ms.
+  - `key`, `type_text` and `mouse` for **computer use**: chords, holds, any Unicode text, clicks, scrolling and drags through Wayland virtual input devices. Mouse coordinates are pixels of the latest screenshot, and `screenshot_after` checks the result in the same step. While the agent is in control, your cursor's outline turns blue, using a recoloured copy of your XCursor theme.
   - `get_settings`, `set_hotkey` and `set_model`, so you can just ask it to change the talk key or its model.
 - **Its own home** at `~/.local/share/reca/home`, with a personal memory in `memory/` (indexed by `MEMORY.md`), separate from your other Claude Code projects. It can still reach your whole home directory.
 - **Low usage of your Claude limits.** By default it runs Sonnet at low effort, and its toolset and persona are deliberately small. Replies are one short sentence. After an hour without requests the next one starts a fresh conversation, and memory carries over. Bigger jobs can go to a subagent on another model.
@@ -76,6 +77,12 @@ model = "sonnet"
 effort = "low"
 permission_mode = "bypassPermissions"
 new_session_after_idle_minutes = 60
+
+[computer]
+enabled = true
+blue_cursor = true
+cursor_theme = "Bibata-Modern-Classic"   # your XCursor theme; a blue-outlined copy is generated
+cursor_color = "#3B82F6"
 ```
 
 Logs go to stderr (or `journalctl --user -u reca -f` for the service). Set `RECA_DEBUG=1` for timings, Whisper/Vulkan details and per-turn cost.
@@ -91,6 +98,7 @@ Logs go to stderr (or `journalctl --user -u reca -f` for the service). Set `RECA
 | `transcribe.rs` | whisper.cpp (Vulkan), restricted language auto-detection, VAD |
 | `agent.rs` | The Claude Code process, sessions, cancel/resume, idle rotation |
 | `mcp.rs`, `screenshot.rs` | RECA's MCP tools |
+| `computer.rs`, `input.rs`, `cursor.rs` | Computer use: virtual keyboard/pointer, hand-back, blue cursor |
 | `popup.rs`, `popup/` | The frosted-glass overlay (LayerShellQt, QML) |
 | `daemon.rs`, `ipc.rs`, `config.rs` | State machine, `reca toggle/ask/…`, settings |
 

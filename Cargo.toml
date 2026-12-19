@@ -1,6 +1,6 @@
 [package]
 name = "reca"
-version = "2.0.0"
+version = "2.1.0"
 description = "A voice-summoned personal computer assistant"
 license = "MIT"
 edition = "2024"
@@ -18,6 +18,9 @@ serde_json = "1.0.157"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "process", "io-util", "sync", "time", "signal", "net", "fs", "io-std"] }
 toml = "1.2.3"
 toml_edit = "0.25.22"
+wayland-client = "0.31.15"
+wayland-protocols-misc = { version = "0.3.12", features = ["client"] }
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 whisper-rs = { version = "0.16.0", features = ["vulkan"] }
 
 [profile.release]

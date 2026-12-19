@@ -55,8 +55,10 @@ Window {
         height: targetHeight
         x: Math.round((root.width - width) / 2)
         y: root.height - height - 8
-        radius: root.working ? 32 : root.speaking ? 22 : 26
-        exponent: root.working ? 2 : 4.5
+        // Squircle: full-height superellipse ends, like a pill but flatter;
+        // replies keep the same corners once they grow taller.
+        radius: root.speaking ? Math.min(targetHeight / 2, 28) : targetHeight / 2
+        exponent: root.working ? 2 : 3.2
         edge: root.listening && root.bridge.handsFree ? Qt.rgba(0.36, 0.58, 0.97, 0.9)
             : hover.hovered && root.speaking ? Qt.rgba(1, 1, 1, 0.32)
             : Qt.rgba(1, 1, 1, 0.14)

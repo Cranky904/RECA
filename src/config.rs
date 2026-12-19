@@ -17,6 +17,7 @@ pub struct Config {
     pub speech: Speech,
     pub audio: Audio,
     pub agent: Agent,
+    pub computer: Computer,
 }
 
 impl Default for Config {
@@ -26,6 +27,7 @@ impl Default for Config {
             speech: Speech::default(),
             audio: Audio::default(),
             agent: Agent::default(),
+            computer: Computer::default(),
         }
     }
 }
@@ -130,6 +132,37 @@ impl Default for Agent {
             permission_mode: "bypassPermissions".into(),
             claude_path: "claude".into(),
             new_session_after_idle_minutes: 60,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Computer {
+    /// Let the agent press keys, type, and use the mouse.
+    pub enabled: bool,
+    /// Tint the cursor's outline while the agent is in control.
+    pub blue_cursor: bool,
+    /// Your XCursor theme and size (as in XCURSOR_THEME / XCURSOR_SIZE).
+    pub cursor_theme: String,
+    pub cursor_size: u32,
+    pub cursor_color: String,
+}
+
+impl Default for Computer {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            blue_cursor: true,
+            cursor_theme: std::env::var("XCURSOR_THEME")
+                .ok()
+                .filter(|theme| !theme.is_empty())
+                .unwrap_or_else(|| "Bibata-Modern-Classic".into()),
+            cursor_size: std::env::var("XCURSOR_SIZE")
+                .ok()
+                .and_then(|size| size.parse().ok())
+                .unwrap_or(24),
+            cursor_color: "#3B82F6".into(),
         }
     }
 }
@@ -269,7 +302,7 @@ pub fn modified(path: &Path) -> Option<SystemTime> {
 
 /// The commented default configuration, written on first start so the file
 /// is easy to discover and edit.
-pub const DEFAULT_FILE: &str = r#"# RECA configuration. Every setting is optional; these are the defaults.
+pub const DEFAULT_FILE: &str = r##"# RECA configuration. Every setting is optional; these are the defaults.
 # RECA reloads this file automatically when it changes.
 
 [hotkey]
@@ -311,7 +344,16 @@ permission_mode = "bypassPermissions"
 claude_path = "claude"
 # Start a fresh conversation after this many idle minutes (memory carries over). 0: never.
 new_session_after_idle_minutes = 60
-"#;
+
+[computer]
+# Let the agent press keys, type and use the mouse.
+enabled = true
+# While the agent is in control, the cursor's outline turns this colour.
+blue_cursor = true
+cursor_theme = "Bibata-Modern-Classic"
+cursor_size = 24
+cursor_color = "#3B82F6"
+"##;
 
 #[cfg(test)]
 mod tests {
@@ -320,7 +362,11 @@ mod tests {
     #[test]
     fn default_file_matches_defaults() {
         let parsed: Config = toml::from_str(DEFAULT_FILE).unwrap();
-        assert_eq!(parsed, Config::default());
+        let mut expected = Config::default();
+        // The cursor defaults follow XCURSOR_THEME/XCURSOR_SIZE when set.
+        expected.computer.cursor_theme = "Bibata-Modern-Classic".into();
+        expected.computer.cursor_size = 24;
+        assert_eq!(parsed, expected);
     }
 
     #[test]

@@ -480,19 +480,89 @@ async fn write_line(stdin: &mut ChildStdin, value: &Value) -> Result<()> {
     Ok(())
 }
 
-/// The bubble shows plain text. `[silent]` (or nothing) means no reply.
+/// The bubble shows plain text: no Markdown, links or source lists.
+/// `[silent]` (or nothing) means no reply.
 fn clean_reply(text: &str) -> Option<String> {
     let text = text.trim();
     if text.is_empty() || text.eq_ignore_ascii_case("[silent]") {
         return None;
     }
-    let text = text
-        .strip_suffix("[silent]")
-        .unwrap_or(text)
+    let text = text.strip_suffix("[silent]").unwrap_or(text);
+    // Source lists trail the answer: drop everything from their heading on.
+    let kept: Vec<String> = text
+        .lines()
+        .take_while(|line| !is_source_line(line))
+        .map(|line| strip_urls(&strip_links(line)))
+        .collect();
+    let text = kept
+        .join("\n")
         .replace("**", "")
-        .replace('`', "");
+        .replace('`', "")
+        .replace("()", "")
+        .replace("[]", "");
+    let text = text
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
     let text = text.trim();
     (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// "Sources:", "[source]: …", "Forrás: …" and similar trailers.
+fn is_source_line(line: &str) -> bool {
+    let lower = line
+        .trim_start_matches(|c: char| c == '-' || c == '*' || c.is_whitespace())
+        .to_lowercase();
+    let lower = lower.trim_start_matches('[');
+    [
+        "sources",
+        "source",
+        "források",
+        "forrás",
+        "references",
+        "reference",
+        "citations",
+        "citation",
+    ]
+    .iter()
+    .any(|word| {
+        lower
+            .strip_prefix(word)
+            .is_some_and(|rest| rest.starts_with([':', ']']) || rest.trim().is_empty())
+    })
+}
+
+/// `[text](url)` → `text`.
+fn strip_links(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(open) = rest.find('[') {
+        let Some(close) = rest[open..].find("](").map(|i| open + i) else {
+            break;
+        };
+        let Some(end) = rest[close..].find(')').map(|i| close + i) else {
+            break;
+        };
+        out.push_str(&rest[..open]);
+        out.push_str(&rest[open + 1..close]);
+        rest = &rest[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn strip_urls(line: &str) -> String {
+    line.split_whitespace()
+        .filter(|word| {
+            let word = word.trim_start_matches(['(', '[', '<']);
+            !(word.starts_with("http://")
+                || word.starts_with("https://")
+                || word.starts_with("www."))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]
@@ -507,5 +577,22 @@ mod tests {
             clean_reply("**Done.** Opened `firefox`."),
             Some("Done. Opened firefox.".into())
         );
+    }
+
+    #[test]
+    fn sources_and_links_are_removed() {
+        assert_eq!(
+            clean_reply("It's 4°C in Budapest.\n\n[source]: https://weather.example/bp"),
+            Some("It's 4°C in Budapest.".into())
+        );
+        assert_eq!(
+            clean_reply("Rust 1.99 is out.\nSources:\n- [Blog](https://blog.rust-lang.org)"),
+            Some("Rust 1.99 is out.".into())
+        );
+        assert_eq!(
+            clean_reply("See the [release notes](https://x.y/z) (https://x.y/z) now."),
+            Some("See the release notes now.".into())
+        );
+        assert_eq!(clean_reply("Forrás: https://hvg.hu"), None);
     }
 }

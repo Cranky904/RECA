@@ -22,6 +22,25 @@ pub enum Target {
 pub struct Shot {
     pub jpeg: Vec<u8>,
     pub description: String,
+    pub mapping: Mapping,
+}
+
+/// How image pixels map back to desktop (global logical) coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Mapping {
+    pub origin_x: i64,
+    pub origin_y: i64,
+    /// Image pixels per desktop pixel.
+    pub scale: f64,
+}
+
+impl Mapping {
+    pub fn to_desktop(&self, x: f64, y: f64) -> (f64, f64) {
+        (
+            self.origin_x as f64 + x / self.scale,
+            self.origin_y as f64 + y / self.scale,
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -92,7 +111,7 @@ pub async fn capture(target: Target, monitor: Option<&str>, max_size: u32) -> Re
     let image_width = (region.width * scale).round();
     let image_height = (region.height * scale).round();
     let description = format!(
-        "Captured {} at desktop position {},{} ({}x{} logical pixels) in {} ms. The image is about {}x{}; multiply image coordinates by {:.3} and add the position to get desktop coordinates.",
+        "Captured {} at desktop position {},{} ({}x{} logical pixels) in {} ms. The image is about {}x{} pixels (1 image pixel = {:.3} desktop pixels); the mouse tool takes coordinates in this image directly.",
         region.label,
         region.x,
         region.y,
@@ -106,6 +125,11 @@ pub async fn capture(target: Target, monitor: Option<&str>, max_size: u32) -> Re
     Ok(Shot {
         jpeg: output.stdout,
         description,
+        mapping: Mapping {
+            origin_x: region.x,
+            origin_y: region.y,
+            scale,
+        },
     })
 }
 

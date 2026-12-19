@@ -1,11 +1,18 @@
 //! `reca mcp`: a small MCP server (JSON-RPC over stdio) that Claude Code
-//! starts for RECA's own tools: screenshots and RECA's settings. Tool errors
-//! are returned to the model as errors, never as success.
+//! starts for RECA's own tools: screenshots, computer use (forwarded to the
+//! daemon, which owns the input devices) and RECA's settings. Tool errors are
+//! returned to the model as errors, never as success.
 
 use crate::{
     config::{self, Config},
-    screenshot::{self, Target},
+    ipc,
+    screenshot::{self, Mapping, Target},
 };
+use std::sync::Mutex;
+
+/// The most recent screenshot's mapping: mouse coordinates are given in
+/// that image's pixels.
+static LAST_SHOT: Mutex<Option<(Mapping, Target)>> = Mutex::new(None);
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use serde_json::{Value, json};
@@ -59,7 +66,7 @@ fn tools() -> Value {
     json!([
         {
             "name": "screenshot",
-            "description": "Capture the screen quickly and return it as an image. By default the focused monitor; use target \"window\" for just the active window, or \"all\" for every monitor. The result explains how image pixels map to desktop coordinates.",
+            "description": "Capture the screen quickly and return it as an image. By default the focused monitor; use target \"window\" for just the active window, or \"all\" for every monitor. The mouse tool then takes x/y in this image's pixels.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -67,6 +74,55 @@ fn tools() -> Value {
                     "monitor": {"type": "string", "description": "Monitor name (from hyprctl monitors) when target is monitor. Default: the focused one."},
                     "max_size": {"type": "integer", "minimum": 256, "maximum": 4096, "default": screenshot::DEFAULT_MAX_SIZE, "description": "Longest image side in pixels. Smaller is faster and cheaper; raise it only to read small text."}
                 }
+            }
+        },
+        {
+            "name": "key",
+            "description": "Press keys on the real keyboard of the focused window. A chord is modifiers plus one key joined by +, e.g. \"ctrl+shift+t\", \"alt+tab\", \"enter\", \"super\", \"f5\", \"ctrl+plus\". Several chords are pressed in order. action \"down\"/\"up\" holds or releases keys across calls (release everything you hold when done). To enter symbols or text use type_text, not shift+digit.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "keys": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "maxItems": 50}], "description": "One chord or a list of chords to press in order."},
+                    "action": {"type": "string", "enum": ["press", "down", "up"], "default": "press"},
+                    "repeat": {"type": "integer", "minimum": 1, "maximum": 100, "default": 1},
+                    "hold_ms": {"type": "integer", "minimum": 0, "maximum": 10000, "description": "How long each press is held (press only)."},
+                    "screenshot_after": {"type": "boolean", "default": false, "description": "Return a fresh screenshot after the action."}
+                },
+                "required": ["keys"]
+            }
+        },
+        {
+            "name": "type_text",
+            "description": "Type text into the focused window as keystrokes. Any characters work (accents, emoji), regardless of keyboard layout. Newlines press Enter.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "maxLength": 5000},
+                    "delay_ms": {"type": "integer", "minimum": 0, "maximum": 200, "default": 6, "description": "Pause between characters."},
+                    "screenshot_after": {"type": "boolean", "default": false}
+                },
+                "required": ["text"]
+            }
+        },
+        {
+            "name": "mouse",
+            "description": "Use the real mouse. x/y are pixels in the most recent screenshot image (take one first), or desktop coordinates with coordinates=\"desktop\". Actions: move, click, double_click, down/up (hold or release a button), scroll (scroll_x/scroll_y in wheel clicks, positive is right/down; x/y optional), drag (from x/y to to_x/to_y). modifiers are held during the action, e.g. [\"ctrl\"] for ctrl-click.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["move", "click", "double_click", "down", "up", "scroll", "drag"]},
+                    "x": {"type": "number"},
+                    "y": {"type": "number"},
+                    "to_x": {"type": "number"},
+                    "to_y": {"type": "number"},
+                    "button": {"type": "string", "enum": ["left", "right", "middle", "back", "forward"], "default": "left"},
+                    "scroll_x": {"type": "integer", "minimum": -100, "maximum": 100},
+                    "scroll_y": {"type": "integer", "minimum": -100, "maximum": 100},
+                    "modifiers": {"type": "array", "items": {"type": "string", "enum": ["ctrl", "shift", "alt", "super", "altgr"]}},
+                    "coordinates": {"type": "string", "enum": ["screenshot", "desktop"], "default": "screenshot"},
+                    "screenshot_after": {"type": "boolean", "default": false}
+                },
+                "required": ["action"]
             }
         },
         {
@@ -103,6 +159,16 @@ async fn call(params: &Value) -> Value {
     let arguments = &params["arguments"];
     let result = match name {
         "screenshot" => screenshot_tool(arguments).await,
+        "key" => {
+            computer_tool(
+                arguments,
+                json!({"op": "keys"}),
+                &["keys", "action", "repeat", "hold_ms"],
+            )
+            .await
+        }
+        "type_text" => computer_tool(arguments, json!({"op": "type"}), &["text", "delay_ms"]).await,
+        "mouse" => mouse_tool(arguments).await,
         "get_settings" => get_settings().map(text),
         "set_hotkey" => set_hotkey(arguments).map(text),
         "set_model" => set_model(arguments).map(text),
@@ -130,14 +196,92 @@ async fn screenshot_tool(arguments: &Value) -> Result<Value> {
         .map(|size| size as u32)
         .unwrap_or(screenshot::DEFAULT_MAX_SIZE);
     let shot = screenshot::capture(target, arguments["monitor"].as_str(), max_size).await?;
-    Ok(json!([
+    Ok(shot_content(shot, target))
+}
+
+fn shot_content(shot: screenshot::Shot, target: Target) -> Value {
+    if let Ok(mut last) = LAST_SHOT.lock() {
+        *last = Some((shot.mapping, target));
+    }
+    json!([
         {
             "type": "image",
             "data": base64::engine::general_purpose::STANDARD.encode(&shot.jpeg),
             "mimeType": "image/jpeg"
         },
         {"type": "text", "text": shot.description}
-    ]))
+    ])
+}
+
+/// Forwards a computer-use request to the daemon, then optionally looks
+/// again with a screenshot of the same kind as the last one.
+async fn computer_tool(arguments: &Value, mut request: Value, fields: &[&str]) -> Result<Value> {
+    for field in fields {
+        if !arguments[*field].is_null() {
+            request[*field] = arguments[*field].clone();
+        }
+    }
+    let result = ipc::computer(&request).await?;
+    let mut summary = String::from("Done.");
+    if let Some([x, y]) = result["cursor"].as_array().map(Vec::as_slice) {
+        summary.push_str(&format!(" Cursor at desktop {x},{y}."));
+    }
+    let held: Vec<String> = ["held_keys", "held_buttons"]
+        .iter()
+        .flat_map(|key| result[*key].as_array().cloned().unwrap_or_default())
+        .filter_map(|item| item.as_str().map(str::to_owned))
+        .collect();
+    if !held.is_empty() {
+        summary.push_str(&format!(" Still held down: {}.", held.join(", ")));
+    }
+    let mut content = vec![json!({"type": "text", "text": summary})];
+    if arguments["screenshot_after"].as_bool() == Some(true) {
+        // Give the application a moment to react.
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let target = LAST_SHOT
+            .lock()
+            .ok()
+            .and_then(|last| last.map(|(_, target)| target))
+            .unwrap_or(Target::Monitor);
+        let shot = screenshot::capture(target, None, screenshot::DEFAULT_MAX_SIZE).await?;
+        if let Value::Array(items) = shot_content(shot, target) {
+            content.extend(items);
+        }
+    }
+    Ok(Value::Array(content))
+}
+
+async fn mouse_tool(arguments: &Value) -> Result<Value> {
+    let mut request = json!({"op": "mouse"});
+    for field in ["action", "button", "scroll_x", "scroll_y", "modifiers"] {
+        if !arguments[field].is_null() {
+            request[field] = arguments[field].clone();
+        }
+    }
+    let desktop = arguments["coordinates"].as_str() == Some("desktop");
+    let mapping = LAST_SHOT
+        .lock()
+        .ok()
+        .and_then(|last| last.map(|(mapping, _)| mapping));
+    for (x, y) in [("x", "y"), ("to_x", "to_y")] {
+        let (Some(px), Some(py)) = (arguments[x].as_f64(), arguments[y].as_f64()) else {
+            if arguments[x].is_null() != arguments[y].is_null() {
+                bail!("{x} and {y} must be given together");
+            }
+            continue;
+        };
+        let (dx, dy) = if desktop {
+            (px, py)
+        } else {
+            let mapping = mapping.context(
+                "take a screenshot first (x/y are pixels in it), or pass coordinates=\"desktop\"",
+            )?;
+            mapping.to_desktop(px, py)
+        };
+        request[x] = json!(dx.round());
+        request[y] = json!(dy.round());
+    }
+    computer_tool(arguments, request, &[]).await
 }
 
 fn get_settings() -> Result<String> {
@@ -206,7 +350,15 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            ["screenshot", "get_settings", "set_hotkey", "set_model"]
+            [
+                "screenshot",
+                "key",
+                "type_text",
+                "mouse",
+                "get_settings",
+                "set_hotkey",
+                "set_model"
+            ]
         );
         assert!(
             handle(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
@@ -224,5 +376,15 @@ mod tests {
         assert_eq!(result["isError"], true);
         let result = call(&json!({"name": "nope", "arguments": {}})).await;
         assert_eq!(result["isError"], true);
+        // Screenshot-relative coordinates need a screenshot to refer to.
+        let result =
+            call(&json!({"name": "mouse", "arguments": {"action": "click", "x": 5, "y": 5}})).await;
+        assert_eq!(result["isError"], true);
+        assert!(
+            result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("screenshot first")
+        );
     }
 }

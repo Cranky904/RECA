@@ -2,6 +2,20 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.1 — 2026-12-19
+
+### Added
+
+- Computer use: the agent can press keys and chords (`ctrl+shift+t`, `super`), hold and release keys and mouse buttons across steps, type any text (accents and emoji too, whatever the keyboard layout), move, click, double-click, scroll, drag, and modifier-click. Input goes through Wayland virtual keyboard and pointer devices owned by the daemon.
+- Mouse coordinates are pixels of the agent's latest screenshot, and every action can return a fresh screenshot to check the result in the same step.
+- While the agent is in control, the cursor's outline turns RECA blue: a recoloured copy of your XCursor theme (Bibata-Modern-Classic) is switched in with `hyprctl setcursor`. Control is handed back shortly after the task ends, when cancelled, or after 20 idle seconds, and anything still held is released.
+- `[computer]` settings: `enabled`, `blue_cursor`, `cursor_theme`, `cursor_size`, `cursor_color`.
+
+### Changed
+
+- The popup is a true squircle: full-height superellipse ends while listening, with the same corners on reply bubbles.
+- Replies never show sources or links: the agent is told not to add them, and any that slip through are removed.
+
 ## 2.0 — 2026-12-19
 
 RECA is now a voice-summoned personal computer assistant instead of a terminal chat app. RECA 1.x is preserved at the `reca-1-tui-final` tag.

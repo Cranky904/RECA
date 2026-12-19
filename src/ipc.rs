@@ -1,9 +1,10 @@
 //! A Unix socket for `reca toggle`, `reca cancel`, `reca ask` and `reca quit`,
 //! which also keeps a second daemon from starting.
 
-use crate::config;
+use crate::{computer::Computer, config};
 use anyhow::{Context, Result, bail};
-use std::path::PathBuf;
+use serde_json::{Value, json};
+use std::{path::PathBuf, sync::Arc};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
@@ -61,13 +62,23 @@ pub async fn bind() -> Result<UnixListener> {
     UnixListener::bind(&path).with_context(|| format!("listening on {}", path.display()))
 }
 
-pub async fn serve(listener: UnixListener, commands: mpsc::UnboundedSender<Command>) {
+pub async fn serve(
+    listener: UnixListener,
+    commands: mpsc::UnboundedSender<Command>,
+    computer: Option<Arc<Computer>>,
+) {
     while let Ok((stream, _)) = listener.accept().await {
         let commands = commands.clone();
+        let computer = computer.clone();
         tokio::spawn(async move {
             let (read, mut write) = stream.into_split();
             let mut lines = BufReader::new(read).lines();
             if let Ok(Some(line)) = lines.next_line().await {
+                if let Some(request) = line.strip_prefix("computer ") {
+                    let reply = computer_reply(computer.as_deref(), request).await;
+                    let _ = write.write_all(format!("{reply}\n").as_bytes()).await;
+                    return;
+                }
                 let reply = match Command::parse(&line) {
                     Some(command) => {
                         let _ = commands.send(command);
@@ -78,6 +89,41 @@ pub async fn serve(listener: UnixListener, commands: mpsc::UnboundedSender<Comma
                 let _ = write.write_all(reply.as_bytes()).await;
             }
         });
+    }
+}
+
+async fn computer_reply(computer: Option<&Computer>, request: &str) -> Value {
+    let Some(computer) = computer else {
+        return json!({"ok": false, "error": "computer use is disabled in RECA's settings ([computer] enabled)"});
+    };
+    let result = match serde_json::from_str::<Value>(request) {
+        Ok(request) => computer.handle(&request).await,
+        Err(error) => Err(anyhow::anyhow!("malformed request: {error}")),
+    };
+    match result {
+        Ok(result) => json!({"ok": true, "result": result}),
+        Err(error) => json!({"ok": false, "error": format!("{error:#}")}),
+    }
+}
+
+/// Sends a computer-use request to the running daemon (used by `reca mcp`).
+pub async fn computer(request: &Value) -> Result<Value> {
+    let mut stream = UnixStream::connect(socket_path())
+        .await
+        .context("RECA is not running")?;
+    stream
+        .write_all(format!("computer {request}\n").as_bytes())
+        .await?;
+    let mut reply = String::new();
+    BufReader::new(stream).read_line(&mut reply).await?;
+    let reply: Value = serde_json::from_str(&reply).context("unexpected reply from RECA")?;
+    if reply["ok"].as_bool() == Some(true) {
+        Ok(reply["result"].clone())
+    } else {
+        bail!(
+            "{}",
+            reply["error"].as_str().unwrap_or("computer use failed")
+        )
     }
 }
 

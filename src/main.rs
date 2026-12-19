@@ -2,9 +2,12 @@
 
 mod agent;
 mod audio;
+mod computer;
 mod config;
+mod cursor;
 mod daemon;
 mod hotkey;
+mod input;
 mod ipc;
 mod mcp;
 mod popup;

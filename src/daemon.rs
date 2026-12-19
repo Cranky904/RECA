@@ -4,6 +4,7 @@
 use crate::{
     agent::{self, Agent},
     audio::{Recorder, SAMPLE_RATE},
+    computer::Computer,
     config::{self, Config},
     hotkey::{self, Action},
     ipc,
@@ -39,6 +40,7 @@ struct Daemon {
     recorder: Recorder,
     transcriber: Option<Transcriber>,
     agent: Agent,
+    computer: Option<Arc<Computer>>,
     hotkey: watch::Sender<config::Hotkey>,
     recording_flag: Arc<AtomicBool>,
     recording: Option<Recording>,
@@ -74,6 +76,11 @@ pub async fn run() -> Result<()> {
     };
     let (agent_tx, mut agent_events) = mpsc::unbounded_channel();
     let agent = Agent::spawn(config.agent.clone(), agent_tx)?;
+    let computer = if config.computer.enabled {
+        Some(Arc::new(Computer::new(&config.computer)?))
+    } else {
+        None
+    };
 
     let recording_flag = Arc::new(AtomicBool::new(false));
     let (hotkey_tx, hotkey_rx) = watch::channel(config.hotkey.clone());
@@ -87,7 +94,7 @@ pub async fn run() -> Result<()> {
     let (levels_tx, mut levels) = mpsc::unbounded_channel();
     let (transcripts_tx, mut transcripts) = mpsc::unbounded_channel();
     let (ipc_tx, mut ipc_commands) = mpsc::unbounded_channel();
-    tokio::spawn(ipc::serve(_socket, ipc_tx));
+    tokio::spawn(ipc::serve(_socket, ipc_tx, computer.clone()));
 
     let mut daemon = Daemon {
         config,
@@ -95,6 +102,7 @@ pub async fn run() -> Result<()> {
         recorder,
         transcriber,
         agent,
+        computer,
         hotkey: hotkey_tx,
         recording_flag,
         recording: None,
@@ -135,6 +143,7 @@ pub async fn run() -> Result<()> {
             }
             _ = tick.tick() => {
                 daemon.expire();
+                daemon.watch_computer().await;
                 let modified = config::modified(&config_path);
                 if modified != config_modified {
                     config_modified = modified;
@@ -157,6 +166,7 @@ pub async fn run() -> Result<()> {
         }
     }
     daemon.recorder.cancel();
+    daemon.release_computer().await;
     daemon.popup.show(View::hidden());
     tokio::time::sleep(Duration::from_millis(100)).await;
     Ok(())
@@ -179,6 +189,7 @@ impl Daemon {
                     self.cancel_recording();
                     if self.agent_busy {
                         self.agent.cancel();
+                        self.release_computer().await;
                     }
                 } else {
                     self.finish_recording();
@@ -294,6 +305,24 @@ impl Daemon {
         self.render();
     }
 
+    /// Gives control back once the agent is done with the computer: shortly
+    /// after its turn ends, or after a long pause mid-turn.
+    async fn watch_computer(&mut self) {
+        let Some(idle) = self.computer.as_ref().and_then(|computer| computer.idle()) else {
+            return;
+        };
+        let finished = !self.agent_busy && idle > Duration::from_millis(1500);
+        if finished || idle > Duration::from_secs(20) {
+            self.release_computer().await;
+        }
+    }
+
+    async fn release_computer(&mut self) {
+        if let Some(computer) = &self.computer {
+            computer.finish().await;
+        }
+    }
+
     fn show_error(&mut self, text: String) {
         self.message = Some(Message {
             error: true,
@@ -359,6 +388,7 @@ impl Daemon {
             }
             ipc::Command::Cancel => {
                 self.cancel_recording();
+                self.release_computer().await;
                 if self.agent_busy {
                     self.agent.cancel();
                 }
