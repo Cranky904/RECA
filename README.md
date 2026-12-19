@@ -70,7 +70,7 @@ tap_to_latch = true
 
 [speech]
 model = "large-v3-turbo-q8_0"  # looked up in ~/.local/share/reca/models and NoKeyboard's folder
-languages = ["hu", "en"]       # auto-detection picks among these; [] means any language
+languages = ["en"]             # add more to auto-detect among them; [] means any language
 
 [agent]
 model = "sonnet"

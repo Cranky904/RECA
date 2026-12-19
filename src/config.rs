@@ -76,7 +76,7 @@ impl Default for Speech {
         Self {
             model: "large-v3-turbo-q8_0".into(),
             vad: "silero-v5.1.2".into(),
-            languages: vec!["hu".into(), "en".into()],
+            languages: vec!["en".into()],
             prompt: String::new(),
             gpu_device: 0,
             threads: 4,
@@ -319,8 +319,8 @@ double_tap_ms = 450
 model = "large-v3-turbo-q8_0"
 # Silero voice activity detection model. Empty disables it.
 vad = "silero-v5.1.2"
-# Languages auto-detection chooses between. Empty: any language.
-languages = ["hu", "en"]
+# Languages Whisper may recognise (auto-detected among them). Empty: any language.
+languages = ["en"]
 # Words and names Whisper should spell your way, as a natural sentence.
 prompt = ""
 gpu_device = 0

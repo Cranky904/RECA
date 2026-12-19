@@ -2,6 +2,13 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.1.1 — 2026-12-19
+
+### Changed
+
+- Speech is recognised as English only by default (`speech.languages = ["en"]`), because Whisper often misheard Hungarian.
+- RECA always replies in English.
+
 ## 2.1 — 2026-12-19
 
 ### Added
