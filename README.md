@@ -22,6 +22,12 @@ Release notes are in [`CHANGELOG.md`](CHANGELOG.md). RECA 1.x (the terminal chat
 ./run.sh install-service   # builds, then installs and starts a systemd user service
 ```
 
+To use `reca toggle`, `reca triggers` and so on from any terminal, link the build into your PATH once (a symlink keeps following rebuilds):
+
+```sh
+ln -sf "$PWD/target/release/reca" ~/.cargo/bin/reca
+```
+
 The first transcription after a build is slow while Vulkan compiles its shaders; after that, 10 seconds of speech take about half a second on an RTX 3060.
 
 ## Using it
