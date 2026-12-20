@@ -1,9 +1,10 @@
 import QtQuick
+import QtQuick.Effects
 
 // RECA's popup. Listening: a frosted squircle with a live waveform.
 // Working (transcribing or thinking): it folds into a circle with RECA's
-// twinkling spark. Reply/error: the same glass widens to hold a short
-// message until it is clicked away.
+// twinkling spark. Reply/error: the same glass widens to hold the message
+// until it is clicked away; long ones stop growing and scroll with the wheel.
 Window {
     id: root
 
@@ -19,6 +20,15 @@ Window {
     readonly property color ink: "#F1F5F9"
     readonly property color warning: "#FCA5A5"
     readonly property real maxTextWidth: 440
+    // One wrapped line, and the tallest text box before the reply scrolls:
+    // whole lines that fit the window above the bottom margin, the glass
+    // padding and some room for the pop-in overshoot.
+    readonly property real lineStep: measureWrapped.lineCount > 0
+                                     ? measureWrapped.height / measureWrapped.lineCount : 19
+    readonly property int maxLines: Math.max(3, Math.floor((height - 8 - 28 - 20) / lineStep))
+    readonly property real maxTextHeight: Math.round(lineStep * maxLines)
+    readonly property bool overflowing: measureWrapped.height > maxTextHeight + 0.5
+    readonly property real textBoxHeight: Math.min(measureWrapped.height, maxTextHeight)
 
     width: 560
     height: 320
@@ -27,7 +37,8 @@ Window {
     // Unmapped while hidden, so the next show lands on the active monitor.
     visible: shown || glass.opacity > 0.01
 
-    // Reply sizing: one line when it fits, wrapped otherwise.
+    // Reply sizing: one line when it fits, wrapped otherwise, scrolling past
+    // maxLines.
     Text {
         id: measureLine
         visible: false
@@ -41,7 +52,7 @@ Window {
         font: replyText.font
         width: Math.min(measureLine.implicitWidth + 1, root.maxTextWidth)
         wrapMode: Text.Wrap
-        maximumLineCount: 8
+        lineHeight: replyText.lineHeight
     }
 
     Glass {
@@ -49,7 +60,7 @@ Window {
 
         property real targetWidth: root.speaking ? measureWrapped.width + 40
                                  : root.working ? 64 : 176
-        property real targetHeight: root.speaking ? Math.max(48, measureWrapped.height + 28) : 64
+        property real targetHeight: root.speaking ? Math.max(48, root.textBoxHeight + 28) : 64
 
         width: targetWidth
         height: targetHeight
@@ -128,25 +139,109 @@ Window {
             Behavior on scale { NumberAnimation { duration: 320; easing.type: Easing.OutBack } }
         }
 
-        // Reply or error.
-        Text {
-            id: replyText
+        // Reply or error. Past maxLines it scrolls, and the edges with more
+        // text beyond them fade out.
+        Item {
+            id: replyView
+
+            property real scrollTarget: 0
+            property real scroll: scrollTarget
+            readonly property real maxScroll: Math.max(0, replyText.height - height)
 
             anchors.centerIn: parent
             width: measureWrapped.width
-            text: root.bridge.text
-            color: root.mode === "error" ? root.warning : root.ink
-            font.pixelSize: 14
-            font.weight: Font.Medium
-            wrapMode: Text.Wrap
-            maximumLineCount: 8
-            elide: Text.ElideRight
-            horizontalAlignment: measureLine.implicitWidth > root.maxTextWidth ? Text.AlignLeft : Text.AlignHCenter
-            lineHeight: 1.15
+            height: root.textBoxHeight
+            clip: true
             opacity: root.speaking ? 1 : 0
             visible: opacity > 0
 
             Behavior on opacity { NumberAnimation { duration: root.speaking ? 240 : 90 } }
+            Behavior on scroll { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+
+            function scrollBy(pixels) {
+                scrollTarget = Math.max(0, Math.min(maxScroll, scrollTarget + pixels));
+            }
+
+            Text {
+                id: replyText
+
+                width: parent.width
+                y: -replyView.scroll
+                text: root.bridge.text
+                color: root.mode === "error" ? root.warning : root.ink
+                font.pixelSize: 14
+                font.weight: Font.Medium
+                wrapMode: Text.Wrap
+                horizontalAlignment: measureLine.implicitWidth > root.maxTextWidth ? Text.AlignLeft : Text.AlignHCenter
+                lineHeight: 1.15
+
+                // A new reply starts at its beginning.
+                onTextChanged: {
+                    replyView.scrollTarget = 0;
+                    replyView.scroll = 0;
+                }
+            }
+
+            layer.enabled: root.overflowing
+            layer.effect: MultiEffect {
+                maskEnabled: true
+                maskSource: fadeMask
+                maskThresholdMin: 0.5
+                maskSpreadAtMin: 1.0
+            }
+        }
+
+        // Alpha mask for the fading edges: opaque in the middle, clear at an
+        // edge only while there is more text past it.
+        Rectangle {
+            id: fadeMask
+
+            readonly property real fade: Math.min(0.25, 18 / Math.max(1, height))
+            property real topAlpha: replyView.scroll > 1 ? 0 : 1
+            property real bottomAlpha: replyView.scroll < replyView.maxScroll - 1 ? 0 : 1
+
+            width: replyView.width
+            height: replyView.height
+            visible: false
+            layer.enabled: true
+            gradient: Gradient {
+                GradientStop { position: 0.0; color: Qt.rgba(1, 1, 1, fadeMask.topAlpha) }
+                GradientStop { position: fadeMask.fade; color: "white" }
+                GradientStop { position: 1 - fadeMask.fade; color: "white" }
+                GradientStop { position: 1.0; color: Qt.rgba(1, 1, 1, fadeMask.bottomAlpha) }
+            }
+
+            Behavior on topAlpha { NumberAnimation { duration: 160 } }
+            Behavior on bottomAlpha { NumberAnimation { duration: 160 } }
+        }
+
+        // A slim thumb shows where in a long reply you are.
+        Rectangle {
+            readonly property real track: replyView.height - 4
+
+            x: parent.width - 11
+            y: replyView.y + 2 + (replyView.maxScroll > 0
+                                  ? (track - height) * replyView.scroll / replyView.maxScroll : 0)
+            width: 3
+            height: Math.max(18, track * replyView.height / Math.max(1, replyText.height))
+            radius: 1.5
+            color: Qt.rgba(1, 1, 1, hover.hovered ? 0.42 : 0.22)
+            opacity: root.speaking && root.overflowing ? 1 : 0
+            visible: opacity > 0
+
+            Behavior on opacity { NumberAnimation { duration: 200 } }
+            Behavior on color { ColorAnimation { duration: 160 } }
+        }
+
+        WheelHandler {
+            target: null
+            enabled: root.speaking && root.overflowing
+            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+            onWheel: (event) => {
+                const pixels = event.pixelDelta.y !== 0 ? event.pixelDelta.y
+                             : event.angleDelta.y / 120 * root.lineStep * 3;
+                replyView.scrollBy(-pixels);
+            }
         }
 
         HoverHandler {

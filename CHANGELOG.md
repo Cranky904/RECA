@@ -2,6 +2,17 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.3.1 — 2026-12-20
+
+### Fixed
+
+- Long replies are no longer cut off after 8 lines. The bubble grows as tall as the popup allows, then scrolls with the mouse wheel or touchpad. Edges with more text past them fade out, and a slim thumb shows where you are. A click still dismisses it.
+- The bubble's height now accounts for the reply's line spacing, so multi-line replies get even padding.
+
+### Changed
+
+- The agent puts answers longer than a couple of sentences (summaries, lists, text to read) in a panel and replies with a short pointer.
+
 ## 2.3 — 2026-12-20
 
 ### Added

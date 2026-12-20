@@ -41,6 +41,7 @@ The first transcription after a build is slow while Vulkan compiles its shaders;
 | Hold the hotkey while RECA works | Add a follow-up |
 | Double-tap the hotkey while RECA works | Cancel the task |
 | Click the bubble | Dismiss the reply |
+| Scroll over the bubble | Read the rest of a long reply |
 
 From a terminal or a Hyprland bind:
 
