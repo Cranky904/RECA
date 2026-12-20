@@ -17,6 +17,18 @@ pub enum Target {
     Monitor,
     Window,
     All,
+    /// A rectangle in desktop (global logical) coordinates.
+    Region {
+        x: i64,
+        y: i64,
+        width: u32,
+        height: u32,
+    },
+    /// A rectangle of this size centred on the mouse cursor.
+    Cursor {
+        width: u32,
+        height: u32,
+    },
 }
 
 pub struct Shot {
@@ -44,12 +56,24 @@ impl Mapping {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-struct Region {
-    label: String,
-    x: i64,
-    y: i64,
-    width: f64,
-    height: f64,
+pub struct Region {
+    pub label: String,
+    pub x: i64,
+    pub y: i64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl Region {
+    fn grim_geometry(&self) -> String {
+        format!(
+            "{},{} {}x{}",
+            self.x,
+            self.y,
+            self.width.round() as i64,
+            self.height.round() as i64
+        )
+    }
 }
 
 pub async fn capture(target: Target, monitor: Option<&str>, max_size: u32) -> Result<Shot> {
@@ -66,16 +90,48 @@ pub async fn capture(target: Target, monitor: Option<&str>, max_size: u32) -> Re
         Target::Window => {
             let window = hyprctl(&["activewindow"]).await?;
             let region = window_region(&window)?;
-            args.extend([
-                "-g".into(),
-                format!(
-                    "{},{} {}x{}",
-                    region.x, region.y, region.width as i64, region.height as i64
-                ),
-            ]);
+            args.extend(["-g".into(), region.grim_geometry()]);
             region
         }
         Target::All => desktop_region(&monitors)?,
+        Target::Region {
+            x,
+            y,
+            width,
+            height,
+        } => {
+            let region = clamp_to_desktop(
+                &monitors,
+                Region {
+                    label: format!("the region {x},{y} {width}x{height}"),
+                    x,
+                    y,
+                    width: width as f64,
+                    height: height as f64,
+                },
+            )?;
+            args.extend(["-g".into(), region.grim_geometry()]);
+            region
+        }
+        Target::Cursor { width, height } => {
+            let cursor = hyprctl(&["cursorpos"]).await?;
+            let (cx, cy) = (
+                cursor["x"].as_i64().unwrap_or(0),
+                cursor["y"].as_i64().unwrap_or(0),
+            );
+            let region = clamp_to_desktop(
+                &monitors,
+                Region {
+                    label: format!("the area around the cursor ({cx},{cy})"),
+                    x: cx - width as i64 / 2,
+                    y: cy - height as i64 / 2,
+                    width: width as f64,
+                    height: height as f64,
+                },
+            )?;
+            args.extend(["-g".into(), region.grim_geometry()]);
+            region
+        }
     };
     let scale = (max_size as f64 / region.width.max(region.height)).min(1.0);
     args.extend([
@@ -150,8 +206,40 @@ async fn hyprctl(args: &[&str]) -> Result<Value> {
     serde_json::from_slice(&output.stdout).context("unexpected hyprctl output")
 }
 
+/// Keeps a requested rectangle on the monitor it mostly covers, so grim
+/// doesn't fail on areas outside every output.
+fn clamp_to_desktop(monitors: &Value, region: Region) -> Result<Region> {
+    let (cx, cy) = (
+        region.x as f64 + region.width / 2.0,
+        region.y as f64 + region.height / 2.0,
+    );
+    let monitor = monitors
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(monitor_region)
+        .find(|m| {
+            cx >= m.x as f64
+                && cx < m.x as f64 + m.width
+                && cy >= m.y as f64
+                && cy < m.y as f64 + m.height
+        })
+        .context("that region isn't on any monitor")?;
+    let width = region.width.clamp(16.0, monitor.width);
+    let height = region.height.clamp(16.0, monitor.height);
+    let x = (region.x as f64).clamp(monitor.x as f64, monitor.x as f64 + monitor.width - width);
+    let y = (region.y as f64).clamp(monitor.y as f64, monitor.y as f64 + monitor.height - height);
+    Ok(Region {
+        label: region.label,
+        x: x.round() as i64,
+        y: y.round() as i64,
+        width,
+        height,
+    })
+}
+
 /// Logical size, accounting for scale and rotation.
-fn monitor_region(monitor: &Value) -> Option<Region> {
+pub fn monitor_region(monitor: &Value) -> Option<Region> {
     let scale = monitor["scale"]
         .as_f64()
         .filter(|s| *s > 0.0)
@@ -170,7 +258,7 @@ fn monitor_region(monitor: &Value) -> Option<Region> {
     })
 }
 
-fn pick_monitor(monitors: &Value, name: Option<&str>) -> Result<Region> {
+pub fn pick_monitor(monitors: &Value, name: Option<&str>) -> Result<Region> {
     let list = monitors
         .as_array()
         .context("unexpected hyprctl monitors output")?;
@@ -271,6 +359,22 @@ mod tests {
         let region = desktop_region(&monitors()).unwrap();
         assert_eq!((region.x, region.y), (0, -200));
         assert_eq!((region.width, region.height), (3072.0, 2048.0));
+    }
+
+    #[test]
+    fn regions_stay_on_one_monitor() {
+        let region = |x, y, width, height| Region {
+            label: String::new(),
+            x,
+            y,
+            width,
+            height,
+        };
+        let clamped = clamp_to_desktop(&monitors(), region(-100, -50, 400.0, 300.0)).unwrap();
+        assert_eq!((clamped.x, clamped.y), (0, 0));
+        let clamped = clamp_to_desktop(&monitors(), region(1700, 900, 400.0, 300.0)).unwrap();
+        assert_eq!((clamped.x, clamped.y, clamped.width), (1520, 780, 400.0));
+        assert!(clamp_to_desktop(&monitors(), region(9000, 9000, 10.0, 10.0)).is_err());
     }
 
     #[test]

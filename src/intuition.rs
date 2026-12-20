@@ -3,11 +3,16 @@
 //! user saying anything.
 //!
 //! Triggers can watch the clock, Hyprland windows, processes, shell commands
-//! (through an optional fish/bash hook), files and desktop notifications.
+//! (through an optional fish/bash hook), files, desktop notifications and
+//! areas of the screen (changing, or settling down after a change).
 //! Watchers only run while a trigger needs them, and a per-trigger cooldown
 //! plus an hourly cap keep a noisy trigger from eating the user's limits.
 
-use crate::{config, input::hyprland_request};
+use crate::{
+    config::{self, expand_home},
+    input::hyprland_request,
+    screenshot, windows,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Datelike, Local, NaiveDateTime, NaiveTime, TimeZone, Weekday};
 use serde::{Deserialize, Serialize};
@@ -16,7 +21,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     process::Stdio,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -52,6 +57,24 @@ pub enum FileEvent {
     Modified,
     Deleted,
     Any,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenEvent {
+    /// The area changed noticeably.
+    Change,
+    /// The area changed and then stayed still for a while.
+    Still,
+}
+
+const DEFAULT_SCREEN_THRESHOLD: f64 = 2.0;
+const DEFAULT_STILL_SECONDS: u64 = 5;
+/// Screen frames are this small: plenty to notice change, cheap to grab.
+const SCREEN_FRAME_SIZE: f64 = 96.0;
+
+fn default_screen_region() -> String {
+    "monitor".into()
 }
 
 /// What a trigger waits for. Text matches are case-insensitive substrings;
@@ -100,6 +123,19 @@ pub enum When {
         app: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
+    },
+    Screen {
+        /// "monitor" (focused), "monitor:<name>", "window:<class or title>"
+        /// or "x,y,width,height" in desktop pixels.
+        #[serde(default = "default_screen_region")]
+        region: String,
+        event: ScreenEvent,
+        /// How much of the area must differ to count as a change (percent).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        threshold_percent: Option<f64>,
+        /// For `still`: how long it must stay unchanged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        still_seconds: Option<u64>,
     },
 }
 
@@ -151,6 +187,13 @@ pub enum Observed {
         summary: String,
         body: String,
     },
+    Screen {
+        trigger: String,
+        event: ScreenEvent,
+        region: String,
+        percent: f64,
+        still_seconds: u64,
+    },
 }
 
 impl Observed {
@@ -201,6 +244,22 @@ impl Observed {
                 clip(summary, 200),
                 clip(body, 600)
             ),
+            Self::Screen {
+                event: ScreenEvent::Change,
+                region,
+                percent,
+                ..
+            } => {
+                format!("the watched screen area ({region}) changed ({percent:.0}% of it differs)")
+            }
+            Self::Screen {
+                event: ScreenEvent::Still,
+                region,
+                still_seconds,
+                ..
+            } => format!(
+                "the watched screen area ({region}) changed and has now been still for {still_seconds}s"
+            ),
         }
     }
 }
@@ -232,15 +291,6 @@ fn matches(pattern: &Option<String>, value: &str) -> bool {
         .map(|part| part.trim().to_lowercase())
         .filter(|part| !part.is_empty())
         .any(|part| value.contains(&part))
-}
-
-fn expand_home(path: &str) -> PathBuf {
-    match path.strip_prefix("~/") {
-        Some(rest) => dirs::home_dir()
-            .map(|home| home.join(rest))
-            .unwrap_or_else(|| PathBuf::from(path)),
-        None => PathBuf::from(path),
-    }
 }
 
 impl Trigger {
@@ -283,7 +333,8 @@ impl Trigger {
                     && (!failed_only || *status != 0)
                     && min_duration_seconds.is_none_or(|min| *duration_ms >= min * 1000)
             }
-            (When::File { .. }, Observed::File { trigger, .. }) => trigger == &self.id,
+            (When::File { .. }, Observed::File { trigger, .. })
+            | (When::Screen { .. }, Observed::Screen { trigger, .. }) => trigger == &self.id,
             (
                 When::Notification { app, text },
                 Observed::Notification {
@@ -383,6 +434,24 @@ impl Trigger {
                 text.as_ref()
                     .map(|t| format!(" containing {t:?}"))
                     .unwrap_or_default()
+            ),
+            When::Screen {
+                region,
+                event: ScreenEvent::Change,
+                threshold_percent,
+                ..
+            } => format!(
+                "when the screen ({region}) changes by ≥{}%",
+                threshold_percent.unwrap_or(DEFAULT_SCREEN_THRESHOLD)
+            ),
+            When::Screen {
+                region,
+                event: ScreenEvent::Still,
+                still_seconds,
+                ..
+            } => format!(
+                "when the screen ({region}) settles for {}s after changing",
+                still_seconds.unwrap_or(DEFAULT_STILL_SECONDS)
             ),
         };
         let next = self
@@ -489,6 +558,25 @@ fn next_time(when: &When, after: DateTime<Local>, anchor: i64) -> Result<Option<
 enum Request {
     Manage(Value, oneshot::Sender<Result<Value>>),
     Observe(Observed),
+    Frame(String, Result<Frame>),
+}
+
+/// A tiny grayscale picture of a watched screen area.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Frame {
+    width: usize,
+    height: usize,
+    gray: Vec<u8>,
+    label: String,
+}
+
+#[derive(Default)]
+struct ScreenWatch {
+    frame: Option<Frame>,
+    /// When the area last changed, while waiting for it to settle.
+    changed: Option<Instant>,
+    capturing: bool,
+    last_error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -523,6 +611,7 @@ impl Intuition {
             processes: None,
             files: HashMap::new(),
             notifications: None,
+            screens: HashMap::new(),
         };
         tokio::spawn(engine.run(receiver));
         Ok(Self { requests })
@@ -548,6 +637,7 @@ struct Engine {
     processes: Option<HashMap<u32, String>>,
     files: HashMap<String, HashMap<PathBuf, (SystemTime, u64)>>,
     notifications: Option<Child>,
+    screens: HashMap<String, ScreenWatch>,
 }
 
 impl Engine {
@@ -564,6 +654,7 @@ impl Engine {
                         let _ = reply.send(result);
                     }
                     Some(Request::Observe(observed)) => self.observe(observed),
+                    Some(Request::Frame(id, frame)) => self.screen_frame(id, frame),
                     None => break,
                 },
                 _ = tick.tick() => {
@@ -572,6 +663,7 @@ impl Engine {
                     if seconds % 2 == 0 {
                         self.poll_processes();
                         self.poll_files();
+                        self.poll_screens();
                     }
                     self.update_notification_watcher();
                 }
@@ -631,6 +723,7 @@ impl Engine {
                     bail!("no trigger {id:?}; list them to see their ids");
                 }
                 self.files.remove(id);
+                self.screens.remove(id);
                 self.save();
                 Ok(json!({"deleted": id}))
             }
@@ -663,6 +756,20 @@ impl Engine {
         match &when {
             When::Process { name, .. } if name.trim().is_empty() => {
                 bail!("process triggers need a name")
+            }
+            When::Screen {
+                region,
+                threshold_percent,
+                still_seconds,
+                ..
+            } => {
+                parse_screen_region(region)?;
+                if threshold_percent.is_some_and(|t| !(0.1..=100.0).contains(&t)) {
+                    bail!("threshold_percent must be between 0.1 and 100");
+                }
+                if still_seconds.is_some_and(|s| !(2..=3600).contains(&s)) {
+                    bail!("still_seconds must be between 2 and 3600");
+                }
             }
             When::File { path, .. } => {
                 let expanded = expand_home(path);
@@ -718,6 +825,7 @@ impl Engine {
             }
         }
         self.files.remove(&id);
+        self.screens.remove(&id);
         self.save();
         let mut result = json!({"id": id, "trigger": description});
         if self
@@ -812,6 +920,7 @@ impl Engine {
         if trigger.once {
             self.triggers.remove(index);
             self.files.remove(id);
+            self.screens.remove(id);
         }
         self.save();
     }
@@ -898,6 +1007,110 @@ impl Engine {
         }
     }
 
+    /// Grabs a fresh tiny frame for each screen trigger (one at a time each).
+    fn poll_screens(&mut self) {
+        let watched: Vec<(String, String)> = self
+            .triggers
+            .iter()
+            .filter_map(|t| match &t.when {
+                When::Screen { region, .. } => Some((t.id.clone(), region.clone())),
+                _ => None,
+            })
+            .collect();
+        let ids: HashSet<&String> = watched.iter().map(|(id, _)| id).collect();
+        self.screens.retain(|id, _| ids.contains(id));
+        for (id, region) in watched {
+            let watch = self.screens.entry(id.clone()).or_default();
+            if watch.capturing {
+                continue;
+            }
+            watch.capturing = true;
+            let requests = self.requests.clone();
+            tokio::spawn(async move {
+                let frame = capture_frame(&region).await;
+                let _ = requests.send(Request::Frame(id, frame));
+            });
+        }
+    }
+
+    fn screen_frame(&mut self, id: String, frame: Result<Frame>) {
+        let Some((event, threshold, still)) =
+            self.triggers
+                .iter()
+                .find(|t| t.id == id)
+                .and_then(|t| match &t.when {
+                    When::Screen {
+                        event,
+                        threshold_percent,
+                        still_seconds,
+                        ..
+                    } => Some((
+                        *event,
+                        threshold_percent.unwrap_or(DEFAULT_SCREEN_THRESHOLD),
+                        still_seconds.unwrap_or(DEFAULT_STILL_SECONDS),
+                    )),
+                    _ => None,
+                })
+        else {
+            self.screens.remove(&id);
+            return;
+        };
+        let watch = self.screens.entry(id.clone()).or_default();
+        watch.capturing = false;
+        let frame = match frame {
+            Ok(frame) => {
+                watch.last_error = None;
+                frame
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                if watch.last_error.as_deref() != Some(message.as_str()) {
+                    eprintln!("reca: screen trigger {id}: {message}");
+                    watch.last_error = Some(message);
+                }
+                return;
+            }
+        };
+        let label = frame.label.clone();
+        let percent = watch
+            .frame
+            .as_ref()
+            .and_then(|previous| difference(previous, &frame));
+        watch.frame = Some(frame);
+        let Some(percent) = percent else {
+            return; // First frame, or the area changed size.
+        };
+        let mut observed = None;
+        if percent >= threshold {
+            watch.changed = Some(Instant::now());
+            if event == ScreenEvent::Change {
+                observed = Some(Observed::Screen {
+                    trigger: id.clone(),
+                    event,
+                    region: label,
+                    percent,
+                    still_seconds: 0,
+                });
+            }
+        } else if event == ScreenEvent::Still
+            && watch
+                .changed
+                .is_some_and(|changed| changed.elapsed() >= Duration::from_secs(still))
+        {
+            watch.changed = None;
+            observed = Some(Observed::Screen {
+                trigger: id.clone(),
+                event,
+                region: label,
+                percent,
+                still_seconds: still,
+            });
+        }
+        if let Some(observed) = observed {
+            self.observe(observed);
+        }
+    }
+
     fn update_notification_watcher(&mut self) {
         let wanted = self
             .triggers
@@ -917,6 +1130,162 @@ impl Engine {
             _ => {}
         }
     }
+}
+
+/// Where a screen trigger looks: (x, y, width, height) in desktop pixels
+/// and a label, resolved fresh each time because windows move.
+#[derive(Debug, Clone, PartialEq)]
+enum ScreenRegion {
+    Monitor(Option<String>),
+    Window(String),
+    Rect(i64, i64, u32, u32),
+}
+
+fn parse_screen_region(region: &str) -> Result<ScreenRegion> {
+    let region = region.trim();
+    if region.is_empty() || region == "monitor" {
+        return Ok(ScreenRegion::Monitor(None));
+    }
+    if let Some(name) = region.strip_prefix("monitor:") {
+        return Ok(ScreenRegion::Monitor(Some(name.trim().to_owned())));
+    }
+    if let Some(window) = region.strip_prefix("window:") {
+        if window.trim().is_empty() {
+            bail!("window: needs a class or title");
+        }
+        return Ok(ScreenRegion::Window(window.trim().to_owned()));
+    }
+    let numbers: Vec<i64> = region
+        .split(',')
+        .map(|part| part.trim().parse::<i64>())
+        .collect::<std::result::Result<_, _>>()
+        .map_err(|_| anyhow!("region must be monitor, monitor:<name>, window:<class or title> or x,y,width,height"))?;
+    match numbers.as_slice() {
+        [x, y, w, h] if *w >= 8 && *h >= 8 => Ok(ScreenRegion::Rect(*x, *y, *w as u32, *h as u32)),
+        _ => bail!(
+            "region must be monitor, monitor:<name>, window:<class or title> or x,y,width,height (at least 8x8)"
+        ),
+    }
+}
+
+async fn capture_frame(region: &str) -> Result<Frame> {
+    let (x, y, width, height, label) = match parse_screen_region(region)? {
+        ScreenRegion::Monitor(name) => {
+            let monitors: Value = serde_json::from_str(&hyprland_request("j/monitors")?)
+                .context("unexpected hyprctl monitors output")?;
+            let monitor = screenshot::pick_monitor(&monitors, name.as_deref())?;
+            (
+                monitor.x,
+                monitor.y,
+                monitor.width,
+                monitor.height,
+                format!("monitor {}", monitor.label),
+            )
+        }
+        ScreenRegion::Window(selector) => {
+            let client = windows::find(&selector)?;
+            let at = |i: usize| client["at"][i].as_i64().unwrap_or(0);
+            let size = |i: usize| client["size"][i].as_f64().unwrap_or(0.0).max(1.0);
+            (
+                at(0),
+                at(1),
+                size(0),
+                size(1),
+                format!("window {}", client["class"].as_str().unwrap_or(&selector)),
+            )
+        }
+        ScreenRegion::Rect(x, y, w, h) => (x, y, w as f64, h as f64, format!("{x},{y} {w}x{h}")),
+    };
+    let scale = (SCREEN_FRAME_SIZE / width.max(height)).min(1.0);
+    let output = tokio::time::timeout(
+        Duration::from_secs(4),
+        Command::new("grim")
+            .args([
+                "-g",
+                &format!("{x},{y} {}x{}", width.round() as i64, height.round() as i64),
+                "-s",
+                &format!("{scale:.5}"),
+                "-t",
+                "ppm",
+                "-",
+            ])
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .context("grim timed out")?
+    .context("could not run grim")?;
+    if !output.status.success() {
+        bail!(
+            "grim failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let (width, height, gray) = parse_ppm(&output.stdout)?;
+    Ok(Frame {
+        width,
+        height,
+        gray,
+        label,
+    })
+}
+
+/// A binary PPM (P6) as grayscale.
+fn parse_ppm(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>)> {
+    let mut fields = Vec::new();
+    let mut position = 0;
+    while fields.len() < 4 && position < bytes.len() {
+        match bytes[position] {
+            b'#' => {
+                while position < bytes.len() && bytes[position] != b'\n' {
+                    position += 1;
+                }
+            }
+            c if c.is_ascii_whitespace() => position += 1,
+            _ => {
+                let start = position;
+                while position < bytes.len() && !bytes[position].is_ascii_whitespace() {
+                    position += 1;
+                }
+                fields.push(String::from_utf8_lossy(&bytes[start..position]).into_owned());
+            }
+        }
+    }
+    position += 1; // The single whitespace after maxval.
+    if fields.len() < 4 || fields[0] != "P6" {
+        bail!("grim returned an unexpected image");
+    }
+    let width: usize = fields[1].parse().context("bad PPM width")?;
+    let height: usize = fields[2].parse().context("bad PPM height")?;
+    let max: u32 = fields[3].parse().context("bad PPM maxval")?;
+    if max == 0 || max > 255 {
+        bail!("unsupported PPM depth");
+    }
+    let pixels = bytes
+        .get(position..position + width * height * 3)
+        .context("the PPM image is truncated")?;
+    let gray = pixels
+        .chunks_exact(3)
+        .map(|p| ((p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114) / 1000) as u8)
+        .collect();
+    Ok((width, height, gray))
+}
+
+/// The share of pixels (percent) that clearly differ between two frames of
+/// the same size.
+fn difference(a: &Frame, b: &Frame) -> Option<f64> {
+    if a.width != b.width || a.height != b.height || a.gray.is_empty() {
+        return None;
+    }
+    let changed = a
+        .gray
+        .iter()
+        .zip(&b.gray)
+        .filter(|(x, y)| x.abs_diff(**y) > 24)
+        .count();
+    Some(changed as f64 * 100.0 / a.gray.len() as f64)
 }
 
 fn new_id() -> String {
@@ -1422,5 +1791,71 @@ mod tests {
                     .timestamp()
             )
         );
+    }
+
+    #[test]
+    fn screen_regions_parse() {
+        assert_eq!(
+            parse_screen_region("monitor").unwrap(),
+            ScreenRegion::Monitor(None)
+        );
+        assert_eq!(
+            parse_screen_region("monitor:DP-4").unwrap(),
+            ScreenRegion::Monitor(Some("DP-4".into()))
+        );
+        assert_eq!(
+            parse_screen_region("window:firefox").unwrap(),
+            ScreenRegion::Window("firefox".into())
+        );
+        assert_eq!(
+            parse_screen_region("10, 20, 300, 200").unwrap(),
+            ScreenRegion::Rect(10, 20, 300, 200)
+        );
+        assert!(parse_screen_region("10,20,3,3").is_err());
+        assert!(parse_screen_region("somewhere").is_err());
+    }
+
+    #[test]
+    fn frames_parse_and_compare() {
+        let mut ppm = b"P6\n# grim\n2 2\n255\n".to_vec();
+        ppm.extend_from_slice(&[255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 0, 255]);
+        let (width, height, gray) = parse_ppm(&ppm).unwrap();
+        assert_eq!((width, height), (2, 2));
+        assert_eq!(gray, [255, 0, 76, 29]);
+        let frame = |gray: Vec<u8>| Frame {
+            width: 2,
+            height: 2,
+            gray,
+            label: String::new(),
+        };
+        assert_eq!(
+            difference(&frame(vec![0; 4]), &frame(vec![0, 0, 0, 200])),
+            Some(25.0)
+        );
+        assert_eq!(
+            difference(&frame(vec![0; 4]), &frame(vec![10; 4])),
+            Some(0.0)
+        );
+        assert!(parse_ppm(b"P3\n1 1\n255\n").is_err());
+    }
+
+    #[test]
+    fn screen_triggers_match_their_own_frames() {
+        let watch = trigger(When::Screen {
+            region: "monitor".into(),
+            event: ScreenEvent::Still,
+            threshold_percent: None,
+            still_seconds: Some(5),
+        });
+        let observed = |trigger: &str| Observed::Screen {
+            trigger: trigger.into(),
+            event: ScreenEvent::Still,
+            region: "monitor DP-4".into(),
+            percent: 0.0,
+            still_seconds: 5,
+        };
+        assert!(watch.accepts(&observed("t1")));
+        assert!(!watch.accepts(&observed("t2")));
+        assert!(watch.describe().contains("settles for 5s"));
     }
 }

@@ -62,7 +62,7 @@ pub struct Popup {
 impl Popup {
     /// `dismissed` receives a message whenever the user clicks the bubble.
     pub fn spawn(dismissed: mpsc::UnboundedSender<()>) -> Result<Self> {
-        let binary = locate()?;
+        let binary = locate("reca-popup", "RECA_POPUP")?;
         apply_blur_rule();
         let (messages, receiver) = mpsc::unbounded_channel();
         tokio::spawn(run(binary, receiver, dismissed));
@@ -78,13 +78,14 @@ impl Popup {
     }
 }
 
-/// `reca-popup` is installed next to the `reca` executable.
-fn locate() -> Result<PathBuf> {
-    if let Some(path) = std::env::var_os("RECA_POPUP") {
+/// RECA's Qt helpers (`reca-popup`, `reca-panel`) are installed next to the
+/// `reca` executable; `env` overrides the location.
+pub fn locate(name: &str, env: &str) -> Result<PathBuf> {
+    if let Some(path) = std::env::var_os(env) {
         return Ok(PathBuf::from(path));
     }
     let exe = std::env::current_exe().context("locating the reca executable")?;
-    let path = exe.with_file_name("reca-popup");
+    let path = exe.with_file_name(name);
     if path.exists() {
         Ok(path)
     } else {
@@ -116,7 +117,8 @@ fn apply_blur_rule() {
     }
 }
 
-fn command(binary: &PathBuf) -> Command {
+/// A command for one of RECA's Qt helpers, driven over stdin/stdout.
+pub fn qt_command(binary: &PathBuf) -> Command {
     let mut command = Command::new(binary);
     // Use exactly the Qt plugins and QML modules the popup was built against.
     // The desktop session may point these variables at other Qt builds, and
@@ -146,7 +148,7 @@ async fn run(
     let mut current = View::hidden();
     let mut failures = 0u32;
     loop {
-        let mut child: Child = match command(&binary).spawn() {
+        let mut child: Child = match qt_command(&binary).spawn() {
             Ok(child) => child,
             Err(error) => {
                 eprintln!("reca: could not start the popup: {error}");

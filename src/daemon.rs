@@ -6,6 +6,7 @@ use crate::{
     audio::{Recorder, SAMPLE_RATE},
     computer::Computer,
     config::{self, Config},
+    desktop::Desktop,
     hotkey::{self, Action},
     intuition::Intuition,
     ipc,
@@ -48,6 +49,10 @@ struct Daemon {
     transcribing: usize,
     agent_busy: bool,
     message: Option<Message>,
+    /// The user is waiting on a request they made (spoken or `reca ask`),
+    /// so its end gets the chime even when the reply is silent.
+    user_waiting: bool,
+    desktop: Desktop,
     levels: mpsc::UnboundedSender<f32>,
     transcripts: mpsc::UnboundedSender<Result<String>>,
     shown: View,
@@ -107,9 +112,11 @@ pub async fn run() -> Result<()> {
     } else {
         None
     };
+    let desktop = Desktop::new(config.sound.clone(), ipc_tx.clone());
     let services = ipc::Services {
         computer: computer.clone(),
         intuition,
+        desktop: Some(desktop.clone()),
     };
     tokio::spawn(ipc::serve(_socket, ipc_tx, services));
 
@@ -126,6 +133,8 @@ pub async fn run() -> Result<()> {
         transcribing: 0,
         agent_busy: false,
         message: None,
+        user_waiting: false,
+        desktop,
         levels: levels_tx,
         transcripts: transcripts_tx,
         shown: View::hidden(),
@@ -207,6 +216,7 @@ impl Daemon {
                     self.cancel_recording();
                     if self.agent_busy {
                         self.agent.cancel();
+                        self.user_waiting = false;
                         self.release_computer().await;
                     }
                 } else {
@@ -306,6 +316,7 @@ impl Daemon {
 
     fn request(&mut self, text: String) {
         self.message = None;
+        self.user_waiting = true;
         // Busy right away; the agent confirms shortly.
         self.agent_busy = true;
         self.agent.send(text);
@@ -315,14 +326,23 @@ impl Daemon {
         match event {
             agent::Event::Busy(busy) => self.agent_busy = busy,
             agent::Event::Reply(Some(text)) => {
+                self.user_waiting = false;
+                self.desktop.chime();
                 self.message = Some(Message {
                     error: false,
                     text,
                     expires: None,
                 })
             }
-            agent::Event::Reply(None) => {}
+            agent::Event::Reply(None) => {
+                // A silent trigger run stays silent; a request the user
+                // made still says it's done.
+                if std::mem::take(&mut self.user_waiting) {
+                    self.desktop.chime();
+                }
+            }
             agent::Event::Error(text) => {
+                self.user_waiting = false;
                 eprintln!("reca: agent error: {text}");
                 self.show_error(text);
                 return;
@@ -392,6 +412,9 @@ impl Daemon {
         if config.agent != self.config.agent {
             self.agent.reload(config.agent.clone());
         }
+        if config.sound != self.config.sound {
+            self.desktop.set_sound(config.sound.clone());
+        }
         if config.speech != self.config.speech {
             match Transcriber::spawn(config.speech.clone()) {
                 Ok(transcriber) => self.transcriber = Some(transcriber),
@@ -417,6 +440,7 @@ impl Daemon {
                 self.release_computer().await;
                 if self.agent_busy {
                     self.agent.cancel();
+                    self.user_waiting = false;
                 }
             }
             ipc::Command::Quit => return true,

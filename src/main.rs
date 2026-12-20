@@ -2,18 +2,24 @@
 
 mod agent;
 mod audio;
+mod clipboard;
 mod computer;
 mod config;
 mod cursor;
 mod daemon;
+mod desktop;
 mod hotkey;
 mod input;
 mod intuition;
 mod ipc;
 mod mcp;
+mod media;
+mod panels;
 mod popup;
 mod screenshot;
+mod sound;
 mod transcribe;
+mod windows;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};

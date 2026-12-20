@@ -1,12 +1,15 @@
 //! `reca mcp`: a small MCP server (JSON-RPC over stdio) that Claude Code
 //! starts for RECA's own tools: screenshots, computer use (forwarded to the
-//! daemon, which owns the input devices) and RECA's settings. Tool errors are
-//! returned to the model as errors, never as success.
+//! daemon, which owns the input devices), windows, media, clipboard,
+//! notifications, music, floating panels, Intuition and RECA's settings.
+//! Tool errors are returned to the model as errors, never as success.
 
 use crate::{
+    clipboard,
     config::{self, Config},
-    ipc,
+    ipc, media,
     screenshot::{self, Mapping, Target},
+    windows,
 };
 use std::sync::Mutex;
 
@@ -66,12 +69,17 @@ fn tools() -> Value {
     json!([
         {
             "name": "screenshot",
-            "description": "Capture the screen quickly and return it as an image. By default the focused monitor; use target \"window\" for just the active window, or \"all\" for every monitor. The mouse tool then takes x/y in this image's pixels.",
+            "description": "Capture the screen quickly and return it as an image. By default the focused monitor. Cheaper, sharper views of a part: target \"window\" (the active window, or the one named by window), \"region\" (x, y, width, height in desktop pixels) or \"cursor\" (an area around the mouse, width/height default 640x400). \"all\" covers every monitor. The mouse tool then takes x/y in this image's pixels.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "target": {"type": "string", "enum": ["monitor", "window", "all"], "default": "monitor"},
+                    "target": {"type": "string", "enum": ["monitor", "window", "region", "cursor", "all"], "default": "monitor"},
                     "monitor": {"type": "string", "description": "Monitor name (from hyprctl monitors) when target is monitor. Default: the focused one."},
+                    "window": {"type": "string", "description": "For target window: a window's address, class or title (see the windows tool). Default: the active window."},
+                    "x": {"type": "integer"},
+                    "y": {"type": "integer"},
+                    "width": {"type": "integer", "minimum": 16},
+                    "height": {"type": "integer", "minimum": 16},
                     "max_size": {"type": "integer", "minimum": 256, "maximum": 4096, "default": screenshot::DEFAULT_MAX_SIZE, "description": "Longest image side in pixels. Smaller is faster and cheaper; raise it only to read small text."}
                 }
             }
@@ -135,8 +143,8 @@ fn tools() -> Value {
                     "prompt": {"type": "string", "description": "What to do when it fires, e.g. \"Remind the user to stretch.\""},
                     "when": {
                         "type": "object",
-                        "description": "One of: {type:\"time\", at:\"2026-12-20T18:30\" (local; fires once)} | {type:\"time\", daily:\"08:00\", days?:[\"mon\",\"fri\"]} | {type:\"time\", every_minutes:N (min 5)} | {type:\"window\", event:\"open\"|\"close\"|\"focus\"|\"title\", class?, title?} | {type:\"process\", name, event:\"start\"|\"exit\"} | {type:\"command\", match?, failed_only?, min_duration_seconds?} (shell commands the user runs) | {type:\"file\", path, event:\"created\"|\"modified\"|\"deleted\"|\"any\"} (a file or a folder's entries) | {type:\"notification\", app?, text?}. Text fields are case-insensitive substrings; \"a|b\" matches either.",
-                        "properties": {"type": {"type": "string", "enum": ["time", "window", "process", "command", "file", "notification"]}},
+                        "description": "One of: {type:\"time\", at:\"2026-12-20T18:30\" (local; fires once)} | {type:\"time\", daily:\"08:00\", days?:[\"mon\",\"fri\"]} | {type:\"time\", every_minutes:N (min 5)} | {type:\"window\", event:\"open\"|\"close\"|\"focus\"|\"title\", class?, title?} | {type:\"process\", name, event:\"start\"|\"exit\"} | {type:\"command\", match?, failed_only?, min_duration_seconds?} (shell commands the user runs) | {type:\"file\", path, event:\"created\"|\"modified\"|\"deleted\"|\"any\"} (a file or a folder's entries) | {type:\"notification\", app?, text?} | {type:\"screen\", event:\"change\"|\"still\", region?:\"monitor\"|\"monitor:<name>\"|\"window:<class or title>\"|\"x,y,w,h\", threshold_percent? (default 2), still_seconds? (default 5)} (watches pixels every 2 s without using your limits; \"still\" fires once an area that was changing settles, e.g. a download or render finishing; only what is visible on screen counts). Text fields are case-insensitive substrings; \"a|b\" matches either.",
+                        "properties": {"type": {"type": "string", "enum": ["time", "window", "process", "command", "file", "notification", "screen"]}},
                         "required": ["type"]
                     },
                     "once": {"type": "boolean", "description": "Delete after firing once. Default: true for time.at, false otherwise."},
@@ -155,6 +163,142 @@ fn tools() -> Value {
             "name": "delete_trigger",
             "description": "Delete one of your Intuition triggers by id (or exact name).",
             "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}
+        },
+        {
+            "name": "windows",
+            "description": "List the open Hyprland windows (address, class, title, workspace, position, size, floating/pinned/fullscreen, which is focused) and the current workspace. Cheaper than a screenshot for anything about windows.",
+            "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
+            "name": "window",
+            "description": "Act on a window chosen by address (\"0x…\"), class:…, title:…, plain text matching class or title, or \"active\" (default). Actions: focus, close (asks it politely), float, tile, pin/unpin (on every workspace), fullscreen/exit_fullscreen, move (x, y desktop pixels), resize (width, height), center, to_workspace (workspace), and switch_workspace (workspace; no window needed). Moving or resizing floats the window first.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["focus", "close", "float", "tile", "pin", "unpin", "fullscreen", "exit_fullscreen", "move", "resize", "center", "to_workspace", "switch_workspace"]},
+                    "window": {"type": "string"},
+                    "x": {"type": "number"},
+                    "y": {"type": "number"},
+                    "width": {"type": "number"},
+                    "height": {"type": "number"},
+                    "workspace": {"type": ["integer", "string"]}
+                },
+                "required": ["action"]
+            }
+        },
+        {
+            "name": "desktop_status",
+            "description": "One cheap overview: the time, focused window and workspace, media players and what they play, master volume, what is on the clipboard, battery, open panels and whether music is playing.",
+            "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
+            "name": "media",
+            "description": "Control media players (Spotify, browsers, mpv… over MPRIS). Actions: status (what is playing), play, pause, play_pause, stop, next, previous, seek (seconds, negative goes back). Without player: pause/stop pause everything playing and play resumes the most recently paused one. player is part of a player's name or of the playing title.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["status", "play", "pause", "play_pause", "stop", "next", "previous", "seek"], "default": "status"},
+                    "player": {"type": "string"},
+                    "seconds": {"type": "number"}
+                }
+            }
+        },
+        {
+            "name": "volume",
+            "description": "Read or change volume. target: \"master\" (default output), \"mic\", or an app's name (only apps currently playing sound). level sets a percentage (0-150), change adds or subtracts percentage points, mute is true, false or \"toggle\". With none of them it just reports the volume.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "default": "master"},
+                    "level": {"type": "number", "minimum": 0, "maximum": 150},
+                    "change": {"type": "number", "minimum": -150, "maximum": 150},
+                    "mute": {"type": ["boolean", "string"]}
+                }
+            }
+        },
+        {
+            "name": "clipboard_get",
+            "description": "Read the clipboard: text (up to max_chars), a list of copied files, or an image (returned so you can see it; large ones are saved to a file to Read).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"max_chars": {"type": "integer", "minimum": 100, "maximum": 50000, "default": 4000}}
+            }
+        },
+        {
+            "name": "clipboard_set",
+            "description": "Put text on the clipboard, or a file's contents (images keep their type, e.g. a PNG pastes as an image). Give text or file.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string"},
+                    "file": {"type": "string", "description": "Path (~/ allowed)."},
+                    "mime": {"type": "string", "description": "Override the type, e.g. text/html."}
+                }
+            }
+        },
+        {
+            "name": "notify",
+            "description": "Show a desktop notification that stays in the notification center, e.g. for reminders that should outlast your reply bubble.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "body": {"type": "string"},
+                    "urgency": {"type": "string", "enum": ["low", "normal", "critical"], "default": "normal"},
+                    "timeout_seconds": {"type": "number", "description": "0 keeps it until dismissed. Default: the notification daemon's."},
+                    "icon": {"type": "string", "description": "Icon name or image path."}
+                },
+                "required": ["title"]
+            }
+        },
+        {
+            "name": "play_music",
+            "description": "Compose and play music or sound effects through General MIDI (rendered with a soundfont; new music replaces what plays). score = {tempo: bpm (default 110), tracks: [{instrument: General MIDI name or 0-127 (e.g. acoustic_grand_piano, electric_piano_1, string_ensemble_1, choir_aahs, flute, trumpet, acoustic_guitar_nylon, electric_bass_finger, pad_warm, lead_square, music_box, marimba, fx_rain, seashore, bird_tweet, applause, helicopter), drums: true for percussion, volume 0-127, pan -64..63, velocity 1-127, notes: \"…\"}]}. notes are tokens played in sequence: C4/4 (quarter middle C), F#3/8. (dotted eighth), Bb4/8t (triplet), C4+E4+G4/2 (chord), r/4 (rest), 60/16 (MIDI number), !110 suffix for velocity; a token without /length reuses the last length; | is ignored. Drum names: kick, snare, clap, rim, hat, open_hat, pedal_hat, crash, ride, splash, tom_low, tom_mid, tom_high, cowbell, tambourine, shaker, conga, bongo_high, woodblock, triangle. Tracks play together from the start.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "score": {"type": "object"},
+                    "save_as": {"type": "string", "description": "Also save as a .mid or .wav file."},
+                    "play": {"type": "boolean", "default": true}
+                },
+                "required": ["score"]
+            }
+        },
+        {
+            "name": "stop_sound",
+            "description": "Stop the music you are playing.",
+            "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
+            "name": "panel",
+            "description": "Open or update a floating panel: a window on the user's desktop that shows your HTML (Chromium, so CSS, SVG, canvas and scripts work). Several can be open at once; they always float and don't take focus. An HTML fragment gets RECA's frosted dark style (buttons, .primary, .card, .row, inputs); a full document keeps its own. Local images: <img src=\"file:///home/…\">. Draw over images with an absolutely positioned <svg> (arrows, circles, labels). Buttons: data-action=\"name\" runs one of the actions you declare ({run: shell command} | {ask: text sent to you as a request} | {listen: true} starts recording the user's voice | {close: true} | {reply: value}); data-reply=\"value\" answers you; <form> submits its fields as an answer; scripts can call reca.action(name), reca.reply(value), reca.close(). With wait_seconds the call waits for that answer (an ask-the-user dialog); answers arriving later reach you as a new message. Pass an existing id to replace its content, resize, move, pin or change actions; omitted fields keep their values.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "description": "Your name for it (letters, digits, - _). New panels get one if omitted."},
+                    "title": {"type": "string"},
+                    "html": {"type": "string"},
+                    "width": {"type": "integer", "minimum": 120, "maximum": 4000, "default": 420},
+                    "height": {"type": "integer", "minimum": 60, "maximum": 3000, "default": 300},
+                    "position": {"type": "string", "enum": ["top_right", "top_left", "top", "bottom_right", "bottom_left", "bottom", "left", "right", "center", "cursor"], "default": "top_right"},
+                    "x": {"type": "number", "description": "Desktop pixels (with y) instead of position."},
+                    "y": {"type": "number"},
+                    "pinned": {"type": "boolean", "description": "Show on every workspace. Default false."},
+                    "focus": {"type": "boolean", "description": "Give it keyboard focus (for typing into it)."},
+                    "actions": {"type": "object", "additionalProperties": {"type": "object"}},
+                    "wait_seconds": {"type": "number", "minimum": 1, "maximum": 900}
+                }
+            }
+        },
+        {
+            "name": "close_panel",
+            "description": "Close a floating panel by id, or \"all\".",
+            "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}
+        },
+        {
+            "name": "list_panels",
+            "description": "List open floating panels with their ids, titles, sizes, positions and actions.",
+            "inputSchema": {"type": "object", "properties": {}}
         },
         {
             "name": "get_settings",
@@ -200,6 +344,31 @@ async fn call(params: &Value) -> Value {
         }
         "type_text" => computer_tool(arguments, json!({"op": "type"}), &["text", "delay_ms"]).await,
         "mouse" => mouse_tool(arguments).await,
+        "windows" => windows::list().map(text),
+        "window" => windows::act(arguments).map(text),
+        "desktop_status" => desktop_status().await.map(text),
+        "media" => media::media(arguments).await.map(text),
+        "volume" => media::volume(arguments).await.map(text),
+        "notify" => media::notify(arguments).await.map(text),
+        "clipboard_get" => clipboard_get(arguments).await,
+        "clipboard_set" => desktop_tool("clipboard_set", arguments)
+            .await
+            .map(|result| text(result["message"].as_str().unwrap_or("Copied."))),
+        "play_music" => play_music(arguments).await,
+        "stop_sound" => desktop_tool("stop_sound", arguments).await.map(|result| {
+            text(if result["stopped"] == true {
+                "Stopped."
+            } else {
+                "Nothing was playing."
+            })
+        }),
+        "panel" => panel_tool(arguments).await,
+        "close_panel" => desktop_tool("panel_close", arguments)
+            .await
+            .map(|result| text(format!("Closed {}.", result["closed"]))),
+        "list_panels" => desktop_tool("panel_list", arguments).await.map(|result| {
+            text(serde_json::to_string_pretty(&result["panels"]).unwrap_or_default())
+        }),
         "set_trigger" => trigger_tool("set", arguments).await,
         "list_triggers" => trigger_tool("list", arguments).await,
         "delete_trigger" => trigger_tool("delete", arguments).await,
@@ -219,11 +388,50 @@ fn text(message: impl Into<String>) -> Value {
 }
 
 async fn screenshot_tool(arguments: &Value) -> Result<Value> {
+    let size = |name: &str, default: u32| -> u32 {
+        arguments[name]
+            .as_u64()
+            .map(|v| v.clamp(16, 8000) as u32)
+            .unwrap_or(default)
+    };
     let target = match arguments["target"].as_str().unwrap_or("monitor") {
         "monitor" => Target::Monitor,
-        "window" => Target::Window,
+        "window" => match arguments["window"]
+            .as_str()
+            .filter(|w| !w.trim().is_empty() && *w != "active")
+        {
+            // Another window: capture its rectangle.
+            Some(selector) => {
+                let client = windows::find(selector)?;
+                Target::Region {
+                    x: client["at"][0].as_i64().unwrap_or(0),
+                    y: client["at"][1].as_i64().unwrap_or(0),
+                    width: client["size"][0].as_u64().unwrap_or(100).max(16) as u32,
+                    height: client["size"][1].as_u64().unwrap_or(100).max(16) as u32,
+                }
+            }
+            None => Target::Window,
+        },
+        "region" => {
+            let (Some(x), Some(y)) = (arguments["x"].as_i64(), arguments["y"].as_i64()) else {
+                bail!("target region needs x, y, width and height (desktop pixels)");
+            };
+            if arguments["width"].is_null() || arguments["height"].is_null() {
+                bail!("target region needs x, y, width and height (desktop pixels)");
+            }
+            Target::Region {
+                x,
+                y,
+                width: size("width", 0),
+                height: size("height", 0),
+            }
+        }
+        "cursor" => Target::Cursor {
+            width: size("width", 640),
+            height: size("height", 400),
+        },
         "all" => Target::All,
-        other => bail!("unknown target {other:?}; use monitor, window or all"),
+        other => bail!("unknown target {other:?}; use monitor, window, region, cursor or all"),
     };
     let max_size = arguments["max_size"]
         .as_u64()
@@ -362,6 +570,176 @@ async fn mouse_tool(arguments: &Value) -> Result<Value> {
     computer_tool(arguments, request, &[]).await
 }
 
+async fn desktop_tool(op: &str, arguments: &Value) -> Result<Value> {
+    let mut request = if arguments.is_object() {
+        arguments.clone()
+    } else {
+        json!({})
+    };
+    request["op"] = json!(op);
+    ipc::desktop(&request).await
+}
+
+async fn clipboard_get(arguments: &Value) -> Result<Value> {
+    let max_chars = arguments["max_chars"]
+        .as_u64()
+        .unwrap_or(4000)
+        .clamp(100, 50_000) as usize;
+    Ok(match clipboard::get(max_chars).await? {
+        clipboard::Contents::Empty => text("The clipboard is empty."),
+        clipboard::Contents::Text {
+            text: body,
+            total_chars,
+        } => {
+            let mut message = body;
+            if total_chars > max_chars {
+                message.push_str(&format!(
+                    "\n[… {} more characters not shown]",
+                    total_chars - max_chars
+                ));
+            }
+            text(message)
+        }
+        clipboard::Contents::Image { mime, bytes } => {
+            if clipboard::too_big_to_inline(&bytes) {
+                let extension = mime.rsplit('/').next().unwrap_or("png");
+                let path = config::runtime_dir().join(format!("reca-clipboard.{extension}"));
+                std::fs::write(&path, &bytes)
+                    .with_context(|| format!("writing {}", path.display()))?;
+                text(format!(
+                    "The clipboard holds a large image ({} KiB); saved it to {} (Read it to look).",
+                    bytes.len() / 1024,
+                    path.display()
+                ))
+            } else {
+                json!([
+                    {
+                        "type": "image",
+                        "data": base64::engine::general_purpose::STANDARD.encode(&bytes),
+                        "mimeType": mime
+                    },
+                    {"type": "text", "text": "The clipboard holds this image."}
+                ])
+            }
+        }
+    })
+}
+
+async fn play_music(arguments: &Value) -> Result<Value> {
+    let result = desktop_tool("music", arguments).await?;
+    let mut message = if result["playing"] == true {
+        format!(
+            "Playing {} s of music ({}).",
+            result["seconds"],
+            result["soundfont"].as_str().unwrap_or("soundfont")
+        )
+    } else {
+        format!("Rendered {} s of music.", result["seconds"])
+    };
+    if let Some(saved) = result["saved"].as_str() {
+        message.push_str(&format!(" Saved {saved}."));
+    }
+    Ok(text(message))
+}
+
+async fn panel_tool(arguments: &Value) -> Result<Value> {
+    let result = desktop_tool("panel_show", arguments).await?;
+    let id = result["id"].as_str().unwrap_or_default();
+    let mut message = format!(
+        "Panel {id:?} {} ({}x{}, {}{}).",
+        if result["opened"] == true {
+            "is open"
+        } else {
+            "updated"
+        },
+        result["size"][0],
+        result["size"][1],
+        result["position"]
+            .as_str()
+            .unwrap_or_default()
+            .replace('_', " "),
+        if result["pinned"] == true {
+            ", pinned"
+        } else {
+            ""
+        }
+    );
+    if !result["answer"].is_null() {
+        if result["answer"]["closed"] == true {
+            message.push_str(" The user closed it without answering.");
+        } else {
+            message.push_str(&format!(" The user answered: {}", result["answer"]));
+        }
+    } else if result["timed_out"] == true {
+        message
+            .push_str(" No answer yet (it stays open; a later answer reaches you as a message).");
+    }
+    Ok(text(message))
+}
+
+async fn desktop_status() -> Result<String> {
+    let mut lines = vec![format!(
+        "Time: {}",
+        chrono::Local::now().format("%A %Y-%m-%d %H:%M")
+    )];
+    match windows::find("active") {
+        Ok(client) => lines.push(format!(
+            "Focused window: {}",
+            windows::describe(&client, client["address"].as_str())
+        )),
+        Err(_) => lines.push("Focused window: none".into()),
+    }
+    match media::now_playing().await {
+        Ok(players) if players.is_empty() => lines.push("Media: no players".into()),
+        Ok(players) => lines.push(format!("Media: {}", players.join("; "))),
+        Err(error) => lines.push(format!("Media: unavailable ({error:#})")),
+    }
+    match media::master_volume().await {
+        Ok(volume) => lines.push(format!("Master volume: {volume}")),
+        Err(error) => lines.push(format!("Master volume: unavailable ({error:#})")),
+    }
+    match clipboard::preview().await {
+        Ok(preview) => lines.push(format!("Clipboard: {preview}")),
+        Err(error) => lines.push(format!("Clipboard: unavailable ({error:#})")),
+    }
+    if let Some(battery) = battery() {
+        lines.push(format!("Battery: {battery}"));
+    }
+    if let Ok(status) = ipc::desktop(&json!({"op": "status"})).await {
+        lines.push(format!(
+            "Panels open: {}; music playing: {}",
+            status["panels"],
+            if status["music_playing"] == true {
+                "yes"
+            } else {
+                "no"
+            }
+        ));
+    }
+    Ok(lines.join("\n"))
+}
+
+fn battery() -> Option<String> {
+    let entries = std::fs::read_dir("/sys/class/power_supply").ok()?;
+    let batteries: Vec<String> = entries
+        .flatten()
+        .filter(|entry| {
+            std::fs::read_to_string(entry.path().join("type")).is_ok_and(|t| t.trim() == "Battery")
+        })
+        .filter_map(|entry| {
+            let read = |name: &str| std::fs::read_to_string(entry.path().join(name)).ok();
+            let capacity = read("capacity")?;
+            let status = read("status").unwrap_or_default();
+            Some(format!(
+                "{}% {}",
+                capacity.trim(),
+                status.trim().to_lowercase()
+            ))
+        })
+        .collect();
+    (!batteries.is_empty()).then(|| batteries.join(", "))
+}
+
 fn get_settings() -> Result<String> {
     let path = config::config_path()?;
     let config = Config::load()?;
@@ -436,6 +814,19 @@ mod tests {
                 "set_trigger",
                 "list_triggers",
                 "delete_trigger",
+                "windows",
+                "window",
+                "desktop_status",
+                "media",
+                "volume",
+                "clipboard_get",
+                "clipboard_set",
+                "notify",
+                "play_music",
+                "stop_sound",
+                "panel",
+                "close_panel",
+                "list_panels",
                 "get_settings",
                 "set_hotkey",
                 "set_model"
@@ -456,6 +847,12 @@ mod tests {
         let result = call(&json!({"name": "screenshot", "arguments": {"target": "moon"}})).await;
         assert_eq!(result["isError"], true);
         let result = call(&json!({"name": "nope", "arguments": {}})).await;
+        assert_eq!(result["isError"], true);
+        let result =
+            call(&json!({"name": "screenshot", "arguments": {"target": "region", "x": 1}})).await;
+        assert_eq!(result["isError"], true);
+        let result =
+            call(&json!({"name": "notify", "arguments": {"title": "x", "urgency": "panic"}})).await;
         assert_eq!(result["isError"], true);
         // Screenshot-relative coordinates need a screenshot to refer to.
         let result =

@@ -19,6 +19,7 @@ pub struct Config {
     pub agent: Agent,
     pub computer: Computer,
     pub intuition: Intuition,
+    pub sound: Sound,
 }
 
 impl Default for Config {
@@ -30,6 +31,7 @@ impl Default for Config {
             agent: Agent::default(),
             computer: Computer::default(),
             intuition: Intuition::default(),
+            sound: Sound::default(),
         }
     }
 }
@@ -184,6 +186,40 @@ impl Default for Intuition {
             enabled: true,
             max_per_hour: 30,
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sound {
+    /// Played when a reply arrives (or a spoken request finishes). Empty: none.
+    pub reply_chime: String,
+    /// 0.0–1.0 (1.0 is the file's own loudness).
+    pub chime_volume: f32,
+    /// Loudness of music the agent plays.
+    pub music_volume: f32,
+    /// A General MIDI soundfont (.sf2) for music. Empty: the bundled one.
+    pub soundfont: String,
+}
+
+impl Default for Sound {
+    fn default() -> Self {
+        Self {
+            reply_chime: "~/Music/Sound Effects/reca-notification.mp3".into(),
+            chime_volume: 0.4,
+            music_volume: 0.7,
+            soundfont: String::new(),
+        }
+    }
+}
+
+/// `~/…` → the home directory.
+pub fn expand_home(path: &str) -> PathBuf {
+    match path.strip_prefix("~/") {
+        Some(rest) => dirs::home_dir()
+            .map(|home| home.join(rest))
+            .unwrap_or_else(|| PathBuf::from(path)),
+        None => PathBuf::from(path),
     }
 }
 
@@ -380,6 +416,16 @@ cursor_color = "#3B82F6"
 enabled = true
 # At most this many triggers fire per hour.
 max_per_hour = 30
+
+[sound]
+# Played when a reply arrives or a spoken request finishes. Empty: no sound.
+reply_chime = "~/Music/Sound Effects/reca-notification.mp3"
+# 0.0-1.0, where 1.0 is the file's own loudness.
+chime_volume = 0.4
+# Loudness of music the agent plays.
+music_volume = 0.7
+# A General MIDI soundfont (.sf2) for music. Empty: the one RECA was built with.
+soundfont = ""
 "##;
 
 #[cfg(test)]

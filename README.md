@@ -12,6 +12,7 @@ Release notes are in [`CHANGELOG.md`](CHANGELOG.md). RECA 1.x (the terminal chat
 - Your user in the `input` group (RECA reads the hotkey from `/dev/input`, like NoKeyboard).
 - `claude` (Claude Code) on `PATH` and signed in with `claude` once. No API key is needed.
 - `grim` for screenshots, and a microphone.
+- For the desktop tools: `wl-clipboard` (clipboard), `playerctl` (media), PipeWire's `wpctl`, `pw-dump` and `pw-play` (volume and sounds), and `busctl` (notifications). FluidSynth, a General MIDI soundfont and QtWebEngine (panels) come with the Nix build.
 - A Vulkan GPU is strongly recommended for transcription (it falls back to the CPU otherwise).
 
 ## Build and run
@@ -58,12 +59,19 @@ RECA runs one long-lived `claude -p` process in stream-json mode with:
 
 - **Built-in tools:** Bash, Read (including images), Write, Edit, Glob, Grep, WebSearch, WebFetch, and Agent for subagents.
 - **RECA's own MCP tools** (`reca mcp`):
-  - `screenshot`: focused monitor, active window, or all monitors. It goes straight from `grim` to a downscaled JPEG in about 50 ms.
+  - `screenshot`: the focused monitor, any window, a region, the area around the cursor, or all monitors. It goes straight from `grim` to a downscaled JPEG in about 50 ms.
+  - `desktop_status`: one cheap overview of the time, focused window, media, volume, clipboard, battery and open panels.
+  - `windows` and `window` for **window control** without screenshots: list, focus, close, float, tile, pin, fullscreen, move, resize, center, send to a workspace, switch workspace.
+  - `media` and `volume`: play, pause, skip and "what's playing" for any MPRIS player, plus master, microphone and per-app volume ("set my master volume to 75%", "pause the video").
+  - `clipboard_get` and `clipboard_set`: read text or images from the clipboard, put text or files (images too) on it.
+  - `notify`: desktop notifications that stay in the notification center, handy for reminders.
+  - `play_music` and `stop_sound`: the agent writes a small score (instruments, chords, drums, General MIDI sound effects), FluidSynth renders it, and it plays. It can also be saved as `.mid` or `.wav`.
+  - `panel`, `close_panel` and `list_panels` for **floating panels**: windows the agent fills with its own HTML (notes, timers, checklists, images with arrows drawn over them, small dashboards). Several can be open at once. They always float, don't steal focus, can be pinned to every workspace, and get RECA's frosted look unless the agent styles them itself. Buttons can run a command the agent declared, send RECA a request, start listening, or answer a question the agent is waiting on.
   - `key`, `type_text` and `mouse` for **computer use**: chords, holds, any Unicode text, clicks, scrolling and drags through Wayland virtual input devices. Mouse coordinates are pixels of the latest screenshot, and `screenshot_after` checks the result in the same step. While the agent is in control, your cursor's outline turns blue, using a recoloured copy of your XCursor theme.
-  - `set_trigger`, `list_triggers` and `delete_trigger` for **Intuition**: the agent wakes itself up at a time (once, daily, every N minutes) or on an event. Events can be a window opening, closing, gaining focus or changing title; a process starting or exiting; a shell command finishing or failing; a file or folder changing; or a desktop notification. Ask "remind me at 6", "when Steam opens, mute Discord" or "if a cargo build fails, look at why". Each trigger has a cooldown and there's an hourly cap, so a noisy trigger can't eat your limits. `reca triggers` lists them. Command triggers need the shell hook (`reca install-shell-hook` for fish).
+  - `set_trigger`, `list_triggers` and `delete_trigger` for **Intuition**: the agent wakes itself up at a time (once, daily, every N minutes) or on an event. Events can be a window opening, closing, gaining focus or changing title; a process starting or exiting; a shell command finishing or failing; a file or folder changing; a desktop notification; or an area of the screen changing or settling down after a change. Screen areas are watched locally from tiny frames every 2 seconds, so watching costs no Claude usage. Ask "remind me at 6", "when Steam opens, mute Discord" or "if a cargo build fails, look at why". Each trigger has a cooldown and there's an hourly cap, so a noisy trigger can't eat your limits. `reca triggers` lists them. Command triggers need the shell hook (`reca install-shell-hook` for fish).
   - `get_settings`, `set_hotkey` and `set_model`, so you can just ask it to change the talk key or its model.
 - **Its own home** at `~/.local/share/reca/home`, with a personal memory in `memory/` (indexed by `MEMORY.md`), separate from your other Claude Code projects. It can still reach your whole home directory.
-- **Low usage of your Claude limits.** By default it runs Sonnet at low effort, and its toolset and persona are deliberately small. Replies are one short sentence. After an hour without requests the next one starts a fresh conversation, and memory carries over. Bigger jobs can go to a subagent on another model.
+- **Low usage of your Claude limits.** By default it runs Sonnet at low effort, and its toolset and persona are deliberately small. Replies are one short sentence, and a soft chime plays when one arrives. After an hour without requests the next one starts a fresh conversation, and memory carries over. Bigger jobs can go to a subagent on another model.
 
 It runs with `bypassPermissions` for now, so it acts without asking. It's told to move deleted files to the trash and to ask before anything irreversible. Change `agent.permission_mode` to make it stricter.
 
@@ -91,13 +99,19 @@ enabled = true
 blue_cursor = true
 cursor_theme = "Bibata-Modern-Classic"   # your XCursor theme; a blue-outlined copy is generated
 cursor_color = "#3B82F6"
+
+[sound]
+reply_chime = "~/Music/Sound Effects/reca-notification.mp3"   # "" for silence
+chime_volume = 0.4
+music_volume = 0.7
+soundfont = ""                 # empty: the GeneralUser GS soundfont RECA was built with
 ```
 
 Logs go to stderr (or `journalctl --user -u reca -f` for the service). Set `RECA_DEBUG=1` for timings, Whisper/Vulkan details and per-turn cost.
 
 ## Development
 
-`./run.sh build` builds both parts: the Rust daemon (`src/`) and the Qt Quick popup (`popup/`), which the daemon drives over stdin. Then run `nix-shell --run 'cargo test'`.
+`./run.sh build` builds everything: the Rust daemon (`src/`), the Qt Quick popup and the QtWebEngine panel helper (`popup/`). The daemon drives both helpers over stdin and stdout. Then run `nix-shell --run 'cargo test'`.
 
 | Module | Role |
 | --- | --- |

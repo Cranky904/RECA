@@ -1,0 +1,180 @@
+//! The Wayland clipboard through wl-clipboard. Reading happens in the
+//! agent's tool process; writing goes through the daemon, because `wl-copy`
+//! keeps serving the clipboard in the background and must outlive the agent's
+//! process group (which RECA stops when a task is cancelled).
+
+use anyhow::{Context, Result, bail};
+use std::{path::Path, process::Stdio, time::Duration};
+use tokio::{io::AsyncWriteExt, process::Command};
+
+/// Images larger than this are saved to a file instead of returned inline.
+const INLINE_IMAGE_LIMIT: usize = 3_500_000;
+
+pub enum Contents {
+    Empty,
+    Text { text: String, total_chars: usize },
+    Image { mime: String, bytes: Vec<u8> },
+}
+
+async fn paste(args: &[&str]) -> Result<Vec<u8>> {
+    let output = tokio::time::timeout(
+        Duration::from_secs(5),
+        Command::new("wl-paste")
+            .args(args)
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .context("wl-paste timed out")?
+    .context("could not run wl-paste (is wl-clipboard installed?)")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("Nothing is copied") || stderr.contains("No selection") {
+            return Ok(Vec::new());
+        }
+        bail!("wl-paste failed: {}", stderr.trim());
+    }
+    Ok(output.stdout)
+}
+
+pub async fn types() -> Result<Vec<String>> {
+    let listing = paste(&["--list-types"]).await?;
+    Ok(String::from_utf8_lossy(&listing)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+fn image_type(types: &[String]) -> Option<&String> {
+    ["image/png", "image/jpeg", "image/webp", "image/gif"]
+        .iter()
+        .find_map(|wanted| types.iter().find(|t| t == wanted))
+}
+
+pub async fn get(max_chars: usize) -> Result<Contents> {
+    let types = types().await?;
+    if types.is_empty() {
+        return Ok(Contents::Empty);
+    }
+    if let Some(mime) = image_type(&types) {
+        let bytes = paste(&["--no-newline", "--type", mime]).await?;
+        return Ok(Contents::Image {
+            mime: mime.clone(),
+            bytes,
+        });
+    }
+    let text_type = types
+        .iter()
+        .find(|t| t.starts_with("text/plain;charset=utf-8"))
+        .or_else(|| types.iter().find(|t| t.as_str() == "text/uri-list"))
+        .or_else(|| types.iter().find(|t| t.starts_with("text/")))
+        .or_else(|| types.iter().find(|t| t.as_str() == "UTF8_STRING"))
+        .cloned();
+    let Some(text_type) = text_type else {
+        bail!(
+            "the clipboard holds no text or image (types: {})",
+            types.join(", ")
+        );
+    };
+    let bytes = paste(&["--no-newline", "--type", &text_type]).await?;
+    let text = String::from_utf8_lossy(&bytes);
+    let total_chars = text.chars().count();
+    Ok(Contents::Text {
+        text: text.chars().take(max_chars).collect(),
+        total_chars,
+    })
+}
+
+/// A short description for status overviews.
+pub async fn preview() -> Result<String> {
+    Ok(match get(160).await? {
+        Contents::Empty => "empty".into(),
+        Contents::Image { mime, bytes } => format!("an image ({mime}, {} KiB)", bytes.len() / 1024),
+        Contents::Text { text, total_chars } => format!(
+            "{total_chars} characters of text: {:?}{}",
+            text.replace('\n', " "),
+            if total_chars > 160 { "…" } else { "" }
+        ),
+    })
+}
+
+/// Whether an image should be saved to a file rather than sent inline.
+pub fn too_big_to_inline(bytes: &[u8]) -> bool {
+    bytes.len() > INLINE_IMAGE_LIMIT
+}
+
+/// Puts text, or a file's contents under `mime`, on the clipboard.
+pub async fn set(text: Option<&str>, file: Option<&Path>, mime: Option<&str>) -> Result<String> {
+    let (bytes, mime, label) = match (text, file) {
+        (Some(text), None) => (
+            text.as_bytes().to_vec(),
+            mime.map(str::to_owned),
+            format!("{} characters of text", text.chars().count()),
+        ),
+        (None, Some(path)) => {
+            let bytes =
+                std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+            let guessed = match path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_lowercase)
+                .as_deref()
+            {
+                Some("png") => Some("image/png"),
+                Some("jpg" | "jpeg") => Some("image/jpeg"),
+                Some("webp") => Some("image/webp"),
+                Some("gif") => Some("image/gif"),
+                Some("svg") => Some("image/svg+xml"),
+                Some("html" | "htm") => Some("text/html"),
+                _ => None,
+            };
+            let mime = mime.map(str::to_owned).or(guessed.map(str::to_owned));
+            let label = format!("{} ({})", path.display(), mime.as_deref().unwrap_or("text"));
+            (bytes, mime, label)
+        }
+        _ => bail!("give either text or file"),
+    };
+    if bytes.len() > 50_000_000 {
+        bail!("that is too large for the clipboard (over 50 MB)");
+    }
+    let mut command = Command::new("wl-copy");
+    if let Some(mime) = &mime {
+        command.args(["--type", mime]);
+    }
+    let mut child = command
+        .stdin(Stdio::piped())
+        // The forked server inherits these; pipes would never reach EOF.
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("could not run wl-copy (is wl-clipboard installed?)")?;
+    let mut stdin = child.stdin.take().context("wl-copy has no stdin")?;
+    stdin.write_all(&bytes).await?;
+    drop(stdin);
+    // wl-copy forks a server that keeps the selection and its parent exits.
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .context("wl-copy timed out")??;
+    if !status.success() {
+        bail!("wl-copy failed ({status})");
+    }
+    Ok(format!("Copied {label} to the clipboard."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn images_are_preferred_in_a_sensible_order() {
+        let types: Vec<String> = ["text/plain", "image/jpeg", "image/png"]
+            .iter()
+            .map(|t| t.to_string())
+            .collect();
+        assert_eq!(image_type(&types).map(String::as_str), Some("image/png"));
+        assert_eq!(image_type(&types[..1]), None);
+    }
+}

@@ -1,5 +1,6 @@
-# Build environment for RECA: the Rust daemon (whisper.cpp with Vulkan, ALSA)
-# and the Qt Quick popup (Qt 6 + LayerShellQt).
+# Build environment for RECA: the Rust daemon (whisper.cpp with Vulkan, ALSA),
+# the Qt Quick popup (Qt 6 + LayerShellQt) and the floating panels (Qt
+# WebEngine). Music uses FluidSynth with the GeneralUser GS soundfont.
 { pkgs ? import <nixpkgs> { } }:
 
 pkgs.mkShell {
@@ -20,6 +21,7 @@ pkgs.mkShell {
     qt6.qtbase
     qt6.qtdeclarative
     qt6.qtwayland
+    qt6.qtwebengine
     kdePackages.layer-shell-qt
     wayland
   ];
@@ -27,7 +29,16 @@ pkgs.mkShell {
   # Embedded into the daemon at build time so the popup finds the Wayland
   # platform plugin and QML modules even when started outside this shell.
   RECA_QT_PLUGIN_PATH = "${pkgs.qt6.qtbase}/${pkgs.qt6.qtbase.qtPluginPrefix}:${pkgs.qt6.qtwayland}/${pkgs.qt6.qtbase.qtPluginPrefix}:${pkgs.kdePackages.layer-shell-qt}/${pkgs.qt6.qtbase.qtPluginPrefix}";
-  RECA_QML_IMPORT_PATH = "${pkgs.qt6.qtdeclarative}/${pkgs.qt6.qtbase.qtQmlPrefix}:${pkgs.kdePackages.layer-shell-qt}/${pkgs.qt6.qtbase.qtQmlPrefix}";
+  RECA_QML_IMPORT_PATH = "${pkgs.qt6.qtdeclarative}/${pkgs.qt6.qtbase.qtQmlPrefix}:${pkgs.kdePackages.layer-shell-qt}/${pkgs.qt6.qtbase.qtQmlPrefix}:${pkgs.qt6.qtwebengine}/${pkgs.qt6.qtbase.qtQmlPrefix}";
+
+  # QtWebEngine's helper process and data live in its own package.
+  RECA_WEBENGINE_PROCESS = "${pkgs.qt6.qtwebengine}/libexec/QtWebEngineProcess";
+  RECA_WEBENGINE_RESOURCES = "${pkgs.qt6.qtwebengine}/resources";
+  RECA_WEBENGINE_LOCALES = "${pkgs.qt6.qtwebengine}/qtwebengine_locales";
+
+  # Music: FluidSynth renders General MIDI with this soundfont.
+  RECA_FLUIDSYNTH = "${pkgs.fluidsynth}/bin/fluidsynth";
+  RECA_SOUNDFONT = "${pkgs.soundfont-generaluser-gs}/share/soundfonts/GeneralUser-GS.sf2";
 
   RECA_DEV_SHELL = "1";
 

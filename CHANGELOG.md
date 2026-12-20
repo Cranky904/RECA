@@ -2,6 +2,30 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.3 — 2026-12-20
+
+### Added
+
+- A soft chime (`~/Music/Sound Effects/reca-notification.mp3`, at 40% volume) when a reply arrives or a spoken request finishes. Silent trigger runs stay silent. New `[sound]` settings: `reply_chime`, `chime_volume`, `music_volume`, `soundfont`.
+- Floating panels (`panel`, `close_panel`, `list_panels`):
+  - the agent fills them with its own HTML, so they can show text, images, SVG drawings over images, forms or small tools
+  - several can be open at once; they always float on Hyprland, don't take focus, and can be pinned to every workspace
+  - they have a chosen size and a position (corners, edges, center, near the cursor or exact pixels), and panels in the same corner stack
+  - buttons can run a command the agent declared, send RECA a request, start listening, close the panel, or answer a question the agent is waiting on (`wait_seconds`)
+  - they get RECA's frosted dark style, with keyboard focus rings, unless the agent writes a whole document
+  - links open in the browser
+  - shown by a new QtWebEngine helper, `reca-panel`, which renders in software
+- Music and sound effects (`play_music`, `stop_sound`): a compact score format (notes, chords, rests, triplets, velocities, drum names, all 128 General MIDI instruments), written as a MIDI file, rendered with FluidSynth and the GeneralUser GS soundfont, and played through PipeWire. It can be saved as `.mid` or `.wav`.
+- Window control (`windows`, `window`): list windows; focus, close, float, tile, pin, fullscreen, move, resize, center or send one to a workspace; switch workspace. Windows are picked by address, class or title.
+- Media control (`media`, `volume`):
+  - MPRIS players: play, pause, play/pause, stop, next, previous, seek and status
+  - master, microphone and per-app volume in percent, plus mute
+- Clipboard (`clipboard_get`, `clipboard_set`): read text, copied files or images (shown to the agent); write text or a file's contents (images keep their type).
+- Notifications (`notify`) for reminders that should stay in the notification center.
+- `desktop_status`: the time, focused window, media, volume, clipboard, battery, panels and music in one call.
+- Screenshots can capture any window, a region, or the area around the cursor.
+- Intuition screen triggers: an area of the screen (the monitor, a window or a rectangle) changing, or settling down after a change, watched locally from tiny frames every 2 seconds.
+
 ## 2.2 — 2026-12-20
 
 ### Added
