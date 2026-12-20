@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Effects
+import QtQuick.Shapes
 
 // RECA's popup. Listening: a frosted pill with a live waveform.
 // Working (transcribing or thinking): it folds into a circle with RECA's
@@ -56,6 +57,84 @@ Window {
         lineHeight: replyText.lineHeight
     }
 
+    // Voice activity, like a voice chat's speaking ring: a level counts as
+    // speech when it clears the room's noise floor by a margin. The floor
+    // drops quickly to quiet levels and creeps up slowly, so steady noise
+    // (a fan, music) stops counting after a while. The glow fades in fast,
+    // holds through short pauses between words, and fades out slowly.
+    Item {
+        id: voice
+
+        property real floor: 0.35
+        property bool active: false
+        property real glow: active && root.listening ? 1 : 0
+
+        Behavior on glow { NumberAnimation { duration: voice.active ? 110 : 520; easing.type: Easing.OutCubic } }
+
+        function feed(level) {
+            if (!root.listening)
+                return;
+            floor = level < floor ? floor * 0.6 + level * 0.4 : Math.min(floor + 0.004, level);
+            if (level > Math.max(floor + 0.16, 0.32)) {
+                active = true;
+                hold.restart();
+            }
+        }
+
+        Timer {
+            id: hold
+            interval: 380
+            onTriggered: voice.active = false
+        }
+
+        Connections {
+            target: root
+            function onListeningChanged() {
+                voice.floor = 0.35;
+                voice.active = false;
+                hold.stop();
+            }
+        }
+        Connections {
+            target: root.bridge
+            function onLevelChanged() { voice.feed(root.bridge.level) }
+        }
+    }
+
+    // A soft blue halo around the glass while you speak.
+    Item {
+        x: glass.x
+        y: glass.y
+        width: glass.width
+        height: glass.height
+        opacity: voice.glow * 0.85 * glass.opacity
+        visible: opacity > 0.01
+
+        Shape {
+            id: halo
+
+            anchors.fill: parent
+            visible: false
+            preferredRendererType: Shape.CurveRenderer
+
+            ShapePath {
+                fillColor: "transparent"
+                strokeColor: Qt.rgba(0.38, 0.62, 1, 1)
+                strokeWidth: 3
+                PathPolyline { path: glass.outline }
+            }
+        }
+
+        MultiEffect {
+            source: halo
+            anchors.fill: halo
+            autoPaddingEnabled: true
+            blurEnabled: true
+            blurMax: 20
+            blur: 0.8
+        }
+    }
+
     Glass {
         id: glass
 
@@ -73,10 +152,13 @@ Window {
         radius: root.speaking ? Math.min(targetHeight / 2, root.overflowing ? 32 : 54)
                               : targetHeight / 2
         exponent: 2
-        edge: root.listening && root.bridge.handsFree ? Qt.rgba(0.36, 0.58, 0.97, 0.9)
+        // Listening: the edge lights up blue while you actually speak.
+        edge: root.listening ? root.mix(root.bridge.handsFree ? Qt.rgba(0.36, 0.58, 0.97, 0.9)
+                                                              : Qt.rgba(1, 1, 1, 0.14),
+                                        Qt.rgba(0.45, 0.68, 1, 1), voice.glow)
             : hover.hovered && root.speaking ? Qt.rgba(1, 1, 1, 0.32)
             : Qt.rgba(1, 1, 1, 0.14)
-        edgeWidth: root.listening && root.bridge.handsFree ? 1.5 : 1
+        edgeWidth: root.listening ? Math.max(root.bridge.handsFree ? 1.5 : 1, 1 + 0.5 * voice.glow) : 1
 
         opacity: root.shown ? 1 : 0
         scale: root.shown ? 1 : 0.9
@@ -87,7 +169,8 @@ Window {
         Behavior on radius { NumberAnimation { duration: 300; easing.type: Easing.OutCubic } }
         Behavior on opacity { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
         Behavior on scale { NumberAnimation { duration: 260; easing.type: Easing.OutBack } }
-        Behavior on edge { ColorAnimation { duration: 160 } }
+        // The voice glow animates itself; this smooths changes of state.
+        Behavior on edge { enabled: !root.listening; ColorAnimation { duration: 160 } }
 
         onXChanged: root.updateInputRegion()
         onYChanged: root.updateInputRegion()
@@ -277,6 +360,11 @@ Window {
         active: root.working
         x: glass.x + glass.width / 2 + glass.width * 0.354 - width / 2
         y: glass.y + glass.height / 2 + glass.height * 0.354 - height / 2
+    }
+
+    function mix(a, b, t) {
+        return Qt.rgba(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t,
+                       a.b + (b.b - a.b) * t, a.a + (b.a - a.a) * t);
     }
 
     function updateInputRegion() {

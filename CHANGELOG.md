@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.5.3 — 2026-12-20
+
+### Added
+
+- While you're recording, the pill's edge lights up blue with a soft glow when you actually speak, like a voice chat's speaking ring. The threshold follows your room's noise floor, so steady background noise stops counting. The glow fades in quickly, holds through short pauses and fades out slowly. In hands-free mode the thin blue edge stays and the glow adds to it.
+
 ## 2.5.2 — 2026-12-20
 
 ### Changed
