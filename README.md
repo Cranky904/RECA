@@ -117,6 +117,12 @@ soundfont = ""                 # empty: the GeneralUser GS soundfont RECA was bu
 [context]
 window = true                  # tell the agent which window was focused when you spoke
 selection_seconds = 120        # attach text highlighted this recently; 0 never does
+
+[popup]
+style = "classic"              # classic smoked midnight frost solid graphite obsidian slate mist
+                               # liquid clear holo aurora grain starlight tide bubble shimmer
+                               # ember retro lava prism fireflies
+accent = "#3B82F6"             # spark, speaking glow, hands-free edge, badges
 ```
 
 Logs go to stderr (or `journalctl --user -u reca -f` for the service). Set `RECA_DEBUG=1` for timings, Whisper/Vulkan details and per-turn cost.

@@ -18,7 +18,9 @@ Window {
     readonly property bool working: mode === "working"
     readonly property bool speaking: mode === "reply" || mode === "error"
 
-    readonly property color blue: "#3B82F6"
+    // The accent colour (`[popup] accent`) and lighter shades of it.
+    readonly property color accent: bridge.accent
+    function light(t) { return mix(accent, Qt.rgba(1, 1, 1, 1), t); }
     readonly property color ink: "#F1F5F9"
     readonly property color warning: "#FCA5A5"
     readonly property real maxTextWidth: 440
@@ -101,7 +103,7 @@ Window {
         }
     }
 
-    // A soft blue halo around the glass while you speak.
+    // A soft halo in the accent colour around the glass while you speak.
     Item {
         x: glass.x
         y: glass.y
@@ -119,7 +121,7 @@ Window {
 
             ShapePath {
                 fillColor: "transparent"
-                strokeColor: Qt.rgba(0.38, 0.62, 1, 1)
+                strokeColor: root.light(0.2)
                 strokeWidth: 3
                 PathPolyline { path: glass.outline }
             }
@@ -152,12 +154,15 @@ Window {
         radius: root.speaking ? Math.min(targetHeight / 2, root.overflowing ? 32 : 54)
                               : targetHeight / 2
         exponent: 2
-        // Listening: the edge lights up blue while you actually speak.
-        edge: root.listening ? root.mix(root.bridge.handsFree ? Qt.rgba(0.36, 0.58, 0.97, 0.9)
-                                                              : Qt.rgba(1, 1, 1, 0.14),
-                                        Qt.rgba(0.45, 0.68, 1, 1), voice.glow)
+        style: root.bridge.style
+        accent: root.accent
+        // Listening: the edge lights up in the accent colour while you
+        // actually speak.
+        edge: root.listening ? root.mix(root.bridge.handsFree ? root.withAlpha(root.light(0.17), 0.9)
+                                                              : restingEdge,
+                                        root.light(0.28), voice.glow)
             : hover.hovered && root.speaking ? Qt.rgba(1, 1, 1, 0.32)
-            : Qt.rgba(1, 1, 1, 0.14)
+            : restingEdge
         edgeWidth: root.listening ? Math.max(root.bridge.handsFree ? 1.5 : 1, 1 + 0.5 * voice.glow) : 1
 
         opacity: root.shown ? 1 : 0
@@ -195,7 +200,7 @@ Window {
                     width: 9
                     height: 9
                     radius: 4.5
-                    color: root.blue
+                    color: root.accent
                     scale: 1 + root.bridge.level * 0.7
                     Behavior on scale { NumberAnimation { duration: 80 } }
                 }
@@ -212,6 +217,8 @@ Window {
 
         // Working: the spark.
         Spark {
+            color: root.accent
+            glow: root.light(0.2)
             anchors.centerIn: parent
             width: 40
             height: 40
@@ -356,11 +363,14 @@ Window {
 
     // Which tool the agent is using, on the working circle's lower-right edge.
     Badge {
+        color: root.light(0.2)
         kind: root.bridge.activity
         active: root.working
         x: glass.x + glass.width / 2 + glass.width * 0.354 - width / 2
         y: glass.y + glass.height / 2 + glass.height * 0.354 - height / 2
     }
+
+    function withAlpha(c, a) { return Qt.rgba(c.r, c.g, c.b, a); }
 
     function mix(a, b, t) {
         return Qt.rgba(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t,

@@ -4,7 +4,7 @@ import QtQuick.Shapes
 
 // RECA's spark (from reca.svg): a large four-point star and a small one.
 // While RECA works, the large star breathes and turns slightly and the small
-// one twinkles, both glowing in RECA blue.
+// one twinkles, both glowing in the accent colour (RECA blue by default).
 Item {
     id: spark
 

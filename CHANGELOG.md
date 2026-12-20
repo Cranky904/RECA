@@ -2,6 +2,17 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.6 — 2026-12-20
+
+### Added
+
+- Popup styles: `[popup] style` picks how the glass looks, and changes apply right away.
+  - Plain: `classic` (the look so far and the default), `smoked`, `midnight` (tinted with the accent), `frost`, `solid`, `graphite`, `obsidian`, `slate`, `mist`.
+  - Glass: `liquid` (a lit rim and a refraction band), `clear` (the same without blur behind it), `holo` (a slowly turning iridescent rim).
+  - Alive: `aurora`, `grain`, `starlight`, `tide`, `bubble`, `shimmer`, `ember`, `retro`, `lava`, `prism`, `fireflies`. Their animations pause while the popup is hidden.
+- `[popup] accent`: the colour of the spark, the speaking glow, the hands-free edge, the tool badges and the accent-aware styles. RECA blue (`#3B82F6`) stays the default.
+- The agent can change both when you ask (`set_appearance`).
+
 ## 2.5.3 — 2026-12-20
 
 ### Added

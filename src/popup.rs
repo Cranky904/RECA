@@ -2,6 +2,7 @@
 //! over stdin with one JSON object per line. The popup is a pure view; it
 //! only reports clicks back.
 
+use crate::config;
 use anyhow::{Context, Result};
 use serde_json::json;
 use std::{path::PathBuf, process::Stdio, time::Duration};
@@ -53,6 +54,7 @@ enum Message {
     View(View),
     Level(f32),
     Activity(&'static str),
+    Restyle(config::Popup),
 }
 
 #[derive(Clone)]
@@ -62,12 +64,18 @@ pub struct Popup {
 
 impl Popup {
     /// `dismissed` receives a message whenever the user clicks the bubble.
-    pub fn spawn(dismissed: mpsc::UnboundedSender<()>) -> Result<Self> {
+    pub fn spawn(dismissed: mpsc::UnboundedSender<()>, appearance: config::Popup) -> Result<Self> {
         let binary = locate("reca-popup", "RECA_POPUP")?;
         apply_blur_rule();
         let (messages, receiver) = mpsc::unbounded_channel();
-        tokio::spawn(run(binary, receiver, dismissed));
+        tokio::spawn(run(binary, receiver, dismissed, appearance));
         Ok(Self { messages })
+    }
+
+    /// A new style or accent: the popup restarts with it (what it shows is
+    /// restored), since the clear style needs a different layer namespace.
+    pub fn restyle(&self, appearance: config::Popup) {
+        let _ = self.messages.send(Message::Restyle(appearance));
     }
 
     pub fn show(&self, view: View) {
@@ -150,12 +158,21 @@ async fn run(
     binary: PathBuf,
     mut messages: mpsc::UnboundedReceiver<Message>,
     dismissed: mpsc::UnboundedSender<()>,
+    mut appearance: config::Popup,
 ) {
     let mut current = View::hidden();
     let mut activity = "";
     let mut failures = 0u32;
     loop {
-        let mut child: Child = match qt_command(&binary).spawn() {
+        let mut command = qt_command(&binary);
+        // Not `--style`: Qt takes that argument for itself.
+        command.args([
+            "--surface",
+            &appearance.style,
+            "--accent",
+            &appearance.accent,
+        ]);
+        let mut child: Child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
                 eprintln!("reca: could not start the popup: {error}");
@@ -178,6 +195,7 @@ async fn run(
         let _ = send_view(&mut stdin, &current).await;
         let _ = send_line(&mut stdin, &json!({"activity": activity})).await;
         let started = tokio::time::Instant::now();
+        let mut restyled = false;
 
         loop {
             tokio::select! {
@@ -199,6 +217,11 @@ async fn run(
                             activity = icon;
                             send_line(&mut stdin, &json!({"activity": icon})).await
                         }
+                        Message::Restyle(new) => {
+                            appearance = new;
+                            restyled = true;
+                            break;
+                        }
                     };
                     if written.is_err() {
                         break;
@@ -209,6 +232,9 @@ async fn run(
         }
 
         let _ = child.kill().await;
+        if restyled {
+            continue;
+        }
         if started.elapsed() > Duration::from_secs(30) {
             failures = 0;
         }

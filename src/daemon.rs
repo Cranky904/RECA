@@ -81,7 +81,7 @@ pub async fn run() -> Result<()> {
     let config = Config::load()?;
 
     let (dismissed_tx, mut dismissed) = mpsc::unbounded_channel();
-    let popup = Popup::spawn(dismissed_tx)?;
+    let popup = Popup::spawn(dismissed_tx, config.popup.clone())?;
     let recorder = Recorder::spawn()?;
     let transcriber = match Transcriber::spawn(config.speech.clone()) {
         Ok(transcriber) => Some(transcriber),
@@ -441,6 +441,9 @@ impl Daemon {
         }
         if config.sound != self.config.sound {
             self.desktop.set_sound(config.sound.clone());
+        }
+        if config.popup != self.config.popup {
+            self.popup.restyle(config.popup.clone());
         }
         if config.context != self.config.context {
             self.context.set_settings(config.context.clone());

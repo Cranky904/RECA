@@ -17,7 +17,7 @@ qt_add_qml_module(reca-popup
     URI Reca
     VERSION 1.0
     SOURCES bridge.cpp bridge.hpp
-    QML_FILES Overlay.qml Glass.qml Spark.qml Waveform.qml Badge.qml
+    QML_FILES Overlay.qml Glass.qml Decor.qml Spark.qml Waveform.qml Badge.qml
     NO_RESOURCE_TARGET_PATH
 )
 

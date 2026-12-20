@@ -21,6 +21,7 @@ pub struct Config {
     pub intuition: Intuition,
     pub sound: Sound,
     pub context: RequestContext,
+    pub popup: Popup,
 }
 
 impl Default for Config {
@@ -34,6 +35,7 @@ impl Default for Config {
             intuition: Intuition::default(),
             sound: Sound::default(),
             context: RequestContext::default(),
+            popup: Popup::default(),
         }
     }
 }
@@ -242,6 +244,56 @@ impl Default for RequestContext {
     }
 }
 
+/// The popup's surface styles (see popup/Glass.qml).
+pub const STYLES: [&str; 23] = [
+    "classic",
+    "smoked",
+    "midnight",
+    "frost",
+    "solid",
+    "graphite",
+    "obsidian",
+    "slate",
+    "mist",
+    "liquid",
+    "clear",
+    "aurora",
+    "holo",
+    "grain",
+    "starlight",
+    "tide",
+    "bubble",
+    "shimmer",
+    "ember",
+    "retro",
+    "lava",
+    "prism",
+    "fireflies",
+];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Popup {
+    /// One of `STYLES`.
+    pub style: String,
+    /// `#rrggbb`: the spark, the speaking glow, hands-free edge and badges.
+    pub accent: String,
+}
+
+impl Default for Popup {
+    fn default() -> Self {
+        Self {
+            style: "classic".into(),
+            accent: "#3B82F6".into(),
+        }
+    }
+}
+
+pub fn is_hex_color(text: &str) -> bool {
+    text.strip_prefix('#')
+        .is_some_and(|hex| hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
 /// `~/…` → the home directory.
 pub fn expand_home(path: &str) -> PathBuf {
     match path.strip_prefix("~/") {
@@ -295,6 +347,12 @@ impl Config {
         parse_keys(&self.hotkey.keys)?;
         if self.agent.model.trim().is_empty() {
             bail!("agent.model must not be empty");
+        }
+        if !STYLES.contains(&self.popup.style.as_str()) {
+            bail!("popup.style must be one of {}", STYLES.join(", "));
+        }
+        if !is_hex_color(&self.popup.accent) {
+            bail!("popup.accent must be a colour like \"#3B82F6\"");
         }
         Ok(())
     }
@@ -470,6 +528,15 @@ window = true
 # They also carry text you highlighted at most this many seconds before
 # speaking, so "translate this" just works. 0: never attach it.
 selection_seconds = 120
+
+[popup]
+# How the popup's glass looks. Plain: classic, smoked, midnight, frost,
+# solid, graphite, obsidian, slate, mist. Glass: liquid, clear (no blur),
+# holo. Alive: aurora, grain, starlight, tide, bubble, shimmer, ember, retro,
+# lava, prism, fireflies.
+style = "classic"
+# The spark, the speaking glow, the hands-free edge and the tool badges.
+accent = "#3B82F6"
 "##;
 
 #[cfg(test)]
@@ -495,6 +562,19 @@ mod tests {
         assert_eq!(parse_key("KEY_F13").unwrap(), evdev::KeyCode::KEY_F13);
         assert!(parse_key("KEY_NOPE").is_err());
         assert!(parse_keys(&[]).is_err());
+    }
+
+    #[test]
+    fn appearance_is_validated() {
+        let mut config = Config::default();
+        config.popup.style = "lava".into();
+        config.popup.accent = "#22c55e".into();
+        assert!(config.validate().is_ok());
+        config.popup.style = "plaid".into();
+        assert!(config.validate().is_err());
+        config.popup.style = "lava".into();
+        config.popup.accent = "green".into();
+        assert!(config.validate().is_err());
     }
 
     #[test]

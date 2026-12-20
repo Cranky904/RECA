@@ -307,6 +307,17 @@ fn tools() -> Value {
             "inputSchema": {"type": "object", "properties": {}}
         },
         {
+            "name": "set_appearance",
+            "description": "Change how RECA's popup looks: its surface style and/or accent colour. Use when the user asks. Applies right away.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "style": {"type": "string", "enum": config::STYLES, "description": "Plain: classic, smoked, midnight, frost, solid, graphite, obsidian, slate, mist. Glass: liquid, clear (no blur behind), holo (iridescent rim). Alive: aurora, grain, starlight, tide, bubble, shimmer, ember, retro, lava, prism, fireflies."},
+                    "accent": {"type": "string", "description": "A colour like \"#22C55E\" for the spark, speaking glow and badges. RECA blue is #3B82F6."}
+                }
+            }
+        },
+        {
             "name": "get_settings",
             "description": "Show RECA's current settings (hotkey, speech, audio and agent model).",
             "inputSchema": {"type": "object", "properties": {}}
@@ -382,6 +393,7 @@ async fn call(params: &Value) -> Value {
         "get_settings" => get_settings().map(text),
         "set_hotkey" => set_hotkey(arguments).map(text),
         "set_model" => set_model(arguments).map(text),
+        "set_appearance" => set_appearance(arguments).map(text),
         _ => Err(anyhow!("unknown tool {name}")),
     };
     match result {
@@ -796,6 +808,34 @@ fn set_model(arguments: &Value) -> Result<String> {
     Ok(message)
 }
 
+fn set_appearance(arguments: &Value) -> Result<String> {
+    let style = arguments["style"].as_str().map(str::trim);
+    let accent = arguments["accent"].as_str().map(str::trim);
+    if style.is_none() && accent.is_none() {
+        bail!("give a style, an accent, or both");
+    }
+    let mut changed = Vec::new();
+    if let Some(style) = style {
+        if !config::STYLES.contains(&style) {
+            bail!(
+                "unknown style {style:?}; choose one of {}",
+                config::STYLES.join(", ")
+            );
+        }
+        config::set_value("popup", "style", toml_edit::value(style))?;
+        changed.push(format!("style {style}"));
+    }
+    if let Some(accent) = accent {
+        if !config::is_hex_color(accent) {
+            bail!("the accent must be a colour like #22C55E");
+        }
+        let accent = accent.to_uppercase();
+        config::set_value("popup", "accent", toml_edit::value(accent.as_str()))?;
+        changed.push(format!("accent {accent}"));
+    }
+    Ok(format!("The popup now uses {}.", changed.join(" and ")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -835,6 +875,7 @@ mod tests {
                 "close_panel",
                 "list_panels",
                 "usage",
+                "set_appearance",
                 "get_settings",
                 "set_hotkey",
                 "set_model"
