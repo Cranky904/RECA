@@ -144,8 +144,10 @@ Window {
         Item {
             id: replyView
 
+            // Assigned, never bound: scrollBy() animates through the
+            // Behavior, and a new reply jumps back to the top.
             property real scrollTarget: 0
-            property real scroll: scrollTarget
+            property real scroll: 0
             readonly property real maxScroll: Math.max(0, replyText.height - height)
 
             anchors.centerIn: parent
@@ -156,10 +158,21 @@ Window {
             visible: opacity > 0
 
             Behavior on opacity { NumberAnimation { duration: root.speaking ? 240 : 90 } }
-            Behavior on scroll { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+            Behavior on scroll {
+                id: scrollMotion
+                NumberAnimation { duration: 140; easing.type: Easing.OutCubic }
+            }
 
             function scrollBy(pixels) {
                 scrollTarget = Math.max(0, Math.min(maxScroll, scrollTarget + pixels));
+                scroll = scrollTarget;
+            }
+
+            function scrollToTop() {
+                scrollMotion.enabled = false;
+                scrollTarget = 0;
+                scroll = 0;
+                scrollMotion.enabled = true;
             }
 
             Text {
@@ -176,10 +189,7 @@ Window {
                 lineHeight: 1.15
 
                 // A new reply starts at its beginning.
-                onTextChanged: {
-                    replyView.scrollTarget = 0;
-                    replyView.scroll = 0;
-                }
+                onTextChanged: replyView.scrollToTop()
             }
 
             layer.enabled: root.overflowing
@@ -236,7 +246,6 @@ Window {
         WheelHandler {
             target: null
             enabled: root.speaking && root.overflowing
-            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
             onWheel: (event) => {
                 const pixels = event.pixelDelta.y !== 0 ? event.pixelDelta.y
                              : event.angleDelta.y / 120 * root.lineStep * 3;
