@@ -347,6 +347,11 @@ impl Daemon {
                 self.show_error(text);
                 return;
             }
+            agent::Event::Notice(text) => {
+                eprintln!("reca: {text}");
+                self.show_error(text);
+                return;
+            }
         }
         self.render();
     }

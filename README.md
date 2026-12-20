@@ -92,6 +92,7 @@ languages = ["en"]             # add more to auto-detect among them; [] means an
 [agent]
 model = "sonnet"
 effort = "low"
+fast_mode = false              # quicker replies, billed as extra usage on your Claude account
 permission_mode = "bypassPermissions"
 new_session_after_idle_minutes = 60
 

@@ -30,6 +30,8 @@ pub enum Event {
     /// to stay silent.
     Reply(Option<String>),
     Error(String),
+    /// Something the user should know that doesn't end their request.
+    Notice(String),
 }
 
 enum Request {
@@ -58,6 +60,7 @@ impl Agent {
             reply: None,
             restart_after_turn: false,
             last_spawn_failure: None,
+            fast_notice_shown: false,
         };
         tokio::spawn(manager.run(receiver));
         Ok(Self { commands })
@@ -158,6 +161,9 @@ struct Manager {
     reply: Option<String>,
     restart_after_turn: bool,
     last_spawn_failure: Option<std::time::Instant>,
+    /// Whether the user was told why fast mode couldn't turn on, so it isn't
+    /// repeated on every restart.
+    fast_notice_shown: bool,
 }
 
 impl Manager {
@@ -245,8 +251,12 @@ impl Manager {
         }
         let restart = config.model != self.config.model
             || config.effort != self.config.effort
+            || config.fast_mode != self.config.fast_mode
             || config.permission_mode != self.config.permission_mode
             || config.claude_path != self.config.claude_path;
+        if config.fast_mode && !self.config.fast_mode {
+            self.fast_notice_shown = false;
+        }
         self.config = config;
         if !restart {
             return;
@@ -259,6 +269,30 @@ impl Manager {
             if let Err(error) = self.ensure_running(output) {
                 eprintln!("reca: {error:#}");
             }
+        }
+    }
+
+    /// Claude Code reports in its init message whether fast mode is on. When
+    /// it was asked for but refused (no extra usage, unsupported model, …),
+    /// say why once instead of silently running at standard speed.
+    fn check_fast_mode(&mut self, init: &Value) {
+        if !self.config.fast_mode || init["fast_mode_state"] == "on" {
+            return;
+        }
+        let reason = match init["fast_mode_disabled_reason"].as_str() {
+            Some("extra_usage_disabled") => "extra usage is off for your Claude account".to_owned(),
+            Some(reason) => reason.replace('_', " "),
+            None => match init["fast_mode_state"].as_str() {
+                Some(state) => format!("Claude Code reports it as {state}"),
+                None => "this Claude Code version doesn't report it".to_owned(),
+            },
+        };
+        eprintln!("reca: fast mode is not active: {reason}");
+        if !self.fast_notice_shown {
+            self.fast_notice_shown = true;
+            let _ = self
+                .events
+                .send(Event::Notice(format!("Fast mode is off: {reason}.")));
         }
     }
 
@@ -292,6 +326,7 @@ impl Manager {
                     self.state.session_id = Some(id.to_owned());
                     self.state.save();
                 }
+                self.check_fast_mode(&value);
             }
             Some("result") => {
                 self.pending = self.pending.saturating_sub(1);
@@ -375,6 +410,11 @@ impl Manager {
             .args(["--append-system-prompt", PERSONA]);
         if !self.config.effort.trim().is_empty() {
             command.args(["--effort", self.config.effort.trim()]);
+        }
+        if self.config.fast_mode {
+            // Fast mode has no CLI flag; it's a setting. `--settings` still
+            // applies with `--setting-sources project`.
+            command.args(["--settings", r#"{"fastMode":true}"#]);
         }
         if let Some(session) = &resume {
             command.args(["--resume", session]);

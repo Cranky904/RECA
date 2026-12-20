@@ -2,6 +2,13 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.4 — 2026-12-20
+
+### Added
+
+- `fast_mode` in `[agent]`: turns on Claude Code's fast mode for quicker replies. Fast mode is billed as extra usage, so extra usage has to be on for your Claude account. Changing it restarts the agent after the current reply, and the conversation continues.
+- If Claude Code refuses fast mode (for example because extra usage is off), RECA says why once instead of quietly running at standard speed.
+
 ## 2.3.1 — 2026-12-20
 
 ### Fixed

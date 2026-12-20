@@ -119,6 +119,9 @@ pub struct Agent {
     pub model: String,
     /// Claude Code effort level (`low`, `medium`, `high`, `xhigh`, `max`). Empty: CLI default.
     pub effort: String,
+    /// Claude Code fast mode: quicker replies, billed as extra usage, so it
+    /// needs extra usage turned on for your Claude account.
+    pub fast_mode: bool,
     /// Claude Code permission mode, e.g. `bypassPermissions`, `acceptEdits`, `default`.
     pub permission_mode: String,
     /// The `claude` executable.
@@ -133,6 +136,7 @@ impl Default for Agent {
         Self {
             model: "sonnet".into(),
             effort: "low".into(),
+            fast_mode: false,
             permission_mode: "bypassPermissions".into(),
             claude_path: "claude".into(),
             new_session_after_idle_minutes: 60,
@@ -395,6 +399,9 @@ max_duration_s = 300
 model = "sonnet"
 # low, medium, high, xhigh or max. Lower uses less of your Claude limits.
 effort = "low"
+# Fast mode: quicker replies, billed as extra usage (turn extra usage on for
+# your Claude account first). It doesn't come out of your normal limits.
+fast_mode = false
 # bypassPermissions lets the agent act without asking. Safer: acceptEdits or default.
 permission_mode = "bypassPermissions"
 claude_path = "claude"
