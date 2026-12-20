@@ -1,0 +1,27 @@
+[package]
+name = "reca-popup"
+version = "2.7.0"
+description = "Rune GPU-rendered Wayland layer-shell popup for RECA"
+license = "MIT"
+edition = "2024"
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "ec0f3e3860c2173ff3ccba5252c31725f17052fa", default-features = false, features = [
+    "full-runtime",
+    "direct-vulkan",
+    "wgsl-compiler",
+    "layer-effects",
+    "uber-shaders",
+    "text-full",
+    "embedded-sans",
+    "icons",
+    "svg",
+    "headless",
+    "png",
+    "json",
+] }
+serde_json = "1.0.157"
+
+[dev-dependencies]
+rune-paint = { git = "https://github.com/anomalyco/rune", rev = "ec0f3e3860c2173ff3ccba5252c31725f17052fa" }
+rune-wgsl = { git = "https://github.com/anomalyco/rune", rev = "ec0f3e3860c2173ff3ccba5252c31725f17052fa" }

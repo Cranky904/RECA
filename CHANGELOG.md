@@ -2,6 +2,14 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.7 — 2026-12-21
+
+### Changed
+
+- Rebuilt `reca-popup` on [Rune](https://github.com/anomalyco/rune) (pure Rust, native Wayland `wlr-layer-shell`, direct Vulkan) instead of Qt Quick + `LayerShellQt`.
+- All 23 frosted-glass styles, 11 animated decorations, specular/hairline/holo rims, soft shadows, and the voice-activity speaking halo now render in a single WGSL fragment shader (`reca-popup/src/glass.wgsl`).
+- `reca-popup` now builds as part of the Cargo workspace (`reca-popup/`) with no Qt/C++/`LayerShellQt` dependency; `reca-panel` stays on QtWebEngine.
+
 ## 2.6 — 2026-12-20
 
 ### Added

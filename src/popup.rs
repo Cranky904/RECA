@@ -1,4 +1,4 @@
-//! Runs the Qt Quick popup (`reca-popup`) as a child process and drives it
+//! Runs the Rune GPU popup (`reca-popup`) as a child process and drives it
 //! over stdin with one JSON object per line. The popup is a pure view; it
 //! only reports clicks back.
 
@@ -164,14 +164,18 @@ async fn run(
     let mut activity = "";
     let mut failures = 0u32;
     loop {
-        let mut command = qt_command(&binary);
-        // Not `--style`: Qt takes that argument for itself.
-        command.args([
-            "--surface",
-            &appearance.style,
-            "--accent",
-            &appearance.accent,
-        ]);
+        let mut command = Command::new(&binary);
+        command
+            .args([
+                "--surface",
+                &appearance.style,
+                "--accent",
+                &appearance.accent,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true);
         let mut child: Child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {

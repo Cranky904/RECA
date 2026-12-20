@@ -1,0 +1,615 @@
+//! Popup view state, voice-activity tracking, rolling loudness bars,
+//! badge linger/swap state machine, and smooth animations.
+
+use crate::glyphs;
+use crate::styles::{StyleSpec, parse_hex_rgb};
+
+pub const SURFACE_W: f32 = 560.0;
+pub const SURFACE_H: f32 = 320.0;
+pub const MAX_TEXT_W: f32 = 440.0;
+pub const MAX_TEXT_H: f32 = 256.0;
+pub const WAVEFORM_BARS: usize = 19;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    Hidden,
+    Listening,
+    Working,
+    Reply,
+    Error,
+}
+
+impl Mode {
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "listening" => Self::Listening,
+            "working" => Self::Working,
+            "reply" => Self::Reply,
+            "error" => Self::Error,
+            _ => Self::Hidden,
+        }
+    }
+
+    pub fn is_shown(self) -> bool {
+        self != Self::Hidden
+    }
+
+    pub fn is_speaking(self) -> bool {
+        matches!(self, Self::Reply | Self::Error)
+    }
+}
+
+/// Incoming command parsed from stdin JSON lines.
+#[derive(Clone, Debug)]
+pub enum Incoming {
+    State {
+        mode: Mode,
+        text: String,
+        hands_free: bool,
+    },
+    Level(f32),
+    Activity(String),
+}
+
+impl Incoming {
+    pub fn parse_line(line: &str) -> Option<Self> {
+        let value: serde_json::Value = serde_json::from_str(line).ok()?;
+        let obj = value.as_object()?;
+        if let Some(level) = obj.get("level").and_then(|v| v.as_f64()) {
+            return Some(Self::Level((level as f32).clamp(0.0, 1.0)));
+        }
+        if let Some(activity) = obj.get("activity").and_then(|v| v.as_str()) {
+            return Some(Self::Activity(activity.to_owned()));
+        }
+        if let Some(state) = obj.get("state").and_then(|v| v.as_str()) {
+            let text = obj
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned();
+            let hands_free = obj
+                .get("handsFree")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            return Some(Self::State {
+                mode: Mode::from_str(state),
+                text,
+                hands_free,
+            });
+        }
+        None
+    }
+}
+
+/// Adaptive voice-activity detector (matches `Overlay.qml`'s `voice` item).
+#[derive(Clone, Debug)]
+pub struct VoiceActivity {
+    pub floor: f32,
+    pub active: bool,
+    pub hold_until: f64,
+    pub glow: f32,
+}
+
+impl Default for VoiceActivity {
+    fn default() -> Self {
+        Self {
+            floor: 0.35,
+            active: false,
+            hold_until: 0.0,
+            glow: 0.0,
+        }
+    }
+}
+
+impl VoiceActivity {
+    pub fn reset(&mut self) {
+        self.floor = 0.35;
+        self.active = false;
+        self.hold_until = 0.0;
+    }
+
+    pub fn feed(&mut self, level: f32, now: f64) {
+        self.floor = if level < self.floor {
+            self.floor * 0.6 + level * 0.4
+        } else {
+            (self.floor + 0.004).min(level)
+        };
+        if level > (self.floor + 0.16).max(0.32) {
+            self.active = true;
+            self.hold_until = now + 0.38;
+        }
+    }
+
+    pub fn tick(&mut self, listening: bool, now: f64, dt: f32) -> bool {
+        if self.active && now >= self.hold_until {
+            self.active = false;
+        }
+        let target = if self.active && listening { 1.0 } else { 0.0 };
+        let tau = if self.active { 0.045 } else { 0.18 };
+        step_exp(&mut self.glow, target, tau, dt)
+    }
+}
+
+/// Tool badge linger & cross-fade state machine (matches `Badge.qml`).
+#[derive(Clone, Debug, Default)]
+pub struct BadgeState {
+    pub kind: String,
+    pub shown: String,
+    pub drawn: String,
+    pub linger_until: Option<f64>,
+    pub swap_phase: Option<SwapPhase>,
+    pub opacity: f32,
+    pub scale: f32,
+    pub glyph_opacity: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum SwapPhase {
+    FadingOut { started: f64 },
+    FadingIn { started: f64 },
+}
+
+impl BadgeState {
+    pub fn set_kind(&mut self, kind: String, working: bool, now: f64) {
+        if kind == self.kind {
+            return;
+        }
+        self.kind = kind;
+        if !self.kind.is_empty() {
+            self.linger_until = None;
+            if self.shown.is_empty() || !working {
+                self.swap_phase = None;
+                self.glyph_opacity = 1.0;
+                self.shown = self.kind.clone();
+                if !self.shown.is_empty() {
+                    self.drawn = self.shown.clone();
+                }
+            } else if self.kind != self.shown {
+                self.swap_phase = Some(SwapPhase::FadingOut { started: now });
+            }
+        } else {
+            self.linger_until = Some(now + 0.45);
+        }
+    }
+
+    pub fn set_active(&mut self, working: bool) {
+        if !working {
+            self.linger_until = None;
+            self.swap_phase = None;
+            self.shown.clear();
+        } else if !self.kind.is_empty() {
+            self.glyph_opacity = 1.0;
+            self.shown = self.kind.clone();
+            self.drawn = self.shown.clone();
+        }
+    }
+
+    pub fn visible_kind(&self, working: bool) -> bool {
+        working && !self.shown.is_empty() && glyphs::badge_path(&self.shown).is_some()
+    }
+
+    pub fn tick(&mut self, working: bool, now: f64, dt: f32) -> bool {
+        let mut moving = false;
+        if let Some(until) = self.linger_until {
+            if now >= until {
+                self.linger_until = None;
+                self.shown.clear();
+            } else {
+                moving = true;
+            }
+        }
+        if let Some(phase) = self.swap_phase {
+            moving = true;
+            match phase {
+                SwapPhase::FadingOut { started } => {
+                    let t = ((now - started) / 0.09).clamp(0.0, 1.0) as f32;
+                    self.glyph_opacity = 1.0 - t;
+                    if t >= 1.0 {
+                        if !self.kind.is_empty() {
+                            self.shown = self.kind.clone();
+                            self.drawn = self.shown.clone();
+                        }
+                        self.swap_phase = Some(SwapPhase::FadingIn { started: now });
+                    }
+                }
+                SwapPhase::FadingIn { started } => {
+                    let t = ((now - started) / 0.14).clamp(0.0, 1.0) as f32;
+                    self.glyph_opacity = t;
+                    if t >= 1.0 {
+                        self.glyph_opacity = 1.0;
+                        self.swap_phase = None;
+                    }
+                }
+            }
+        }
+        let vis = self.visible_kind(working);
+        let target_op = if vis { 1.0 } else { 0.0 };
+        let target_sc = if vis { 1.0 } else { 0.4 };
+        moving |= step_exp(&mut self.opacity, target_op, 0.06, dt);
+        moving |= step_exp(&mut self.scale, target_sc, 0.08, dt);
+        moving
+    }
+}
+
+pub struct PopupState {
+    pub style_name: String,
+    pub style: StyleSpec,
+    pub accent_rgb: [f32; 3],
+
+    pub mode: Mode,
+    pub text: String,
+    pub text_generation: u64,
+    pub hands_free: bool,
+    pub hovered: bool,
+
+    pub level: f32,
+    pub smooth_level: f32,
+    pub history: [f32; WAVEFORM_BARS],
+    pub smooth_bars: [f32; WAVEFORM_BARS],
+    pub voice: VoiceActivity,
+    pub badge: BadgeState,
+
+    // Measured / estimated reply text box dimensions.
+    pub reply_w: f32,
+    pub reply_h: f32,
+    pub overflowing: bool,
+    pub single_line: bool,
+
+    // Animated pill geometry.
+    pub pill_w: f32,
+    pub pill_h: f32,
+    pub pill_r: f32,
+    pub glass_opacity: f32,
+    pub glass_scale: f32,
+    pub listen_opacity: f32,
+    pub work_opacity: f32,
+    pub reply_opacity: f32,
+
+    pub now: f64,
+    pub last_tick: Option<f64>,
+    pub work_started: f64,
+}
+
+impl PopupState {
+    pub fn new(style_name: String, accent_hex: &str) -> Self {
+        let style = StyleSpec::by_name(&style_name);
+        let accent_rgb = parse_hex_rgb(accent_hex).unwrap_or([0.231, 0.510, 0.965]);
+        Self {
+            style_name,
+            style,
+            accent_rgb,
+            mode: Mode::Hidden,
+            text: String::new(),
+            text_generation: 0,
+            hands_free: false,
+            hovered: false,
+            level: 0.0,
+            smooth_level: 0.0,
+            history: [0.0; WAVEFORM_BARS],
+            smooth_bars: [0.0; WAVEFORM_BARS],
+            voice: VoiceActivity::default(),
+            badge: BadgeState {
+                scale: 0.4,
+                glyph_opacity: 1.0,
+                ..Default::default()
+            },
+            reply_w: 160.0,
+            reply_h: 22.0,
+            overflowing: false,
+            single_line: true,
+            pill_w: 176.0,
+            pill_h: 64.0,
+            pill_r: 32.0,
+            glass_opacity: 0.0,
+            glass_scale: 0.9,
+            listen_opacity: 0.0,
+            work_opacity: 0.0,
+            reply_opacity: 0.0,
+            now: 0.0,
+            last_tick: None,
+            work_started: 0.0,
+        }
+    }
+
+    pub fn apply(&mut self, msg: Incoming) -> bool {
+        match msg {
+            Incoming::State {
+                mode,
+                text,
+                hands_free,
+            } => {
+                let prev_mode = self.mode;
+                let text_changed = self.text != text;
+                self.mode = mode;
+                self.text = text;
+                self.hands_free = hands_free;
+                if text_changed {
+                    self.text_generation = self.text_generation.wrapping_add(1);
+                    self.estimate_reply_box();
+                }
+                if mode == Mode::Listening && prev_mode != Mode::Listening {
+                    self.voice.reset();
+                    self.history = [0.0; WAVEFORM_BARS];
+                    self.smooth_bars = [0.0; WAVEFORM_BARS];
+                }
+                if mode == Mode::Working && prev_mode != Mode::Working {
+                    self.work_started = self.now;
+                }
+                if !mode.is_speaking() {
+                    self.hovered = false;
+                }
+                self.badge.set_active(mode == Mode::Working);
+                // If transitioning from hidden, snap initial pill size to target so it
+                // pops in cleanly at the right shape instead of morphing from an old size.
+                if prev_mode == Mode::Hidden && mode.is_shown() && self.glass_opacity < 0.02 {
+                    let (tw, th, tr) = self.target_pill();
+                    self.pill_w = tw;
+                    self.pill_h = th;
+                    self.pill_r = tr;
+                }
+                true
+            }
+            Incoming::Level(level) => {
+                self.level = level;
+                if self.mode == Mode::Listening {
+                    self.history.rotate_left(1);
+                    self.history[WAVEFORM_BARS - 1] = level;
+                    self.voice.feed(level, self.now);
+                    true
+                } else {
+                    false
+                }
+            }
+            Incoming::Activity(kind) => {
+                self.badge
+                    .set_kind(kind, self.mode == Mode::Working, self.now);
+                true
+            }
+        }
+    }
+
+    /// Updates reply box size from Rune's measured layout when available, or
+    /// estimates it before the first layout pass.
+    pub fn estimate_reply_box(&mut self) {
+        if self.text.is_empty() {
+            self.reply_w = 120.0;
+            self.reply_h = 20.0;
+            self.overflowing = false;
+            self.single_line = true;
+            return;
+        }
+        // Conservative estimate for Inter Medium 14px (~7.6pt avg char width, 20pt line height).
+        let char_w = 7.8_f32;
+        let line_h = 20.0_f32;
+        let mut max_line_w = 0.0_f32;
+        let mut total_lines = 0usize;
+        for para in self.text.split('\n') {
+            let w = (para.chars().count() as f32) * char_w;
+            max_line_w = max_line_w.max(w);
+            let wrapped = ((w / MAX_TEXT_W).ceil() as usize).max(1);
+            total_lines += wrapped;
+        }
+        self.single_line = total_lines <= 1 && max_line_w <= MAX_TEXT_W;
+        self.reply_w = max_line_w.clamp(60.0, MAX_TEXT_W);
+        let full_h = (total_lines as f32) * line_h;
+        self.overflowing = full_h > MAX_TEXT_H + 0.5;
+        self.reply_h = full_h.min(MAX_TEXT_H);
+    }
+
+    /// Refines the pill dimensions from the actual laid-out reply text size.
+    pub fn sync_measured_reply(&mut self, measured_w: f32, measured_h: f32) -> bool {
+        if !self.mode.is_speaking() || measured_w <= 1.0 || measured_h <= 1.0 {
+            return false;
+        }
+        let clamped_w = measured_w.clamp(40.0, MAX_TEXT_W);
+        let overflowing = measured_h > MAX_TEXT_H + 0.5;
+        let clamped_h = measured_h.min(MAX_TEXT_H);
+        let single_line = measured_h <= 26.0 && measured_w < MAX_TEXT_W - 2.0;
+        let changed = (clamped_w - self.reply_w).abs() > 1.0
+            || (clamped_h - self.reply_h).abs() > 1.0
+            || overflowing != self.overflowing
+            || single_line != self.single_line;
+        if changed {
+            self.reply_w = clamped_w;
+            self.reply_h = clamped_h;
+            self.overflowing = overflowing;
+            self.single_line = single_line;
+        }
+        changed
+    }
+
+    pub fn target_pill(&self) -> (f32, f32, f32) {
+        if self.mode.is_speaking() {
+            let w = (self.reply_w + 40.0).clamp(80.0, SURFACE_W - 48.0);
+            let h = (self.reply_h + 28.0).clamp(48.0, SURFACE_H - 36.0);
+            let cap = if self.overflowing { 32.0 } else { 54.0 };
+            let r = (h * 0.5).min(cap);
+            (w, h, r)
+        } else if self.mode == Mode::Working {
+            (64.0, 64.0, 32.0)
+        } else {
+            (176.0, 64.0, 32.0)
+        }
+    }
+
+    pub fn is_visually_visible(&self) -> bool {
+        self.mode.is_shown() || self.glass_opacity > 0.01
+    }
+
+    /// Advances all smooth animations. Returns `true` while another frame is needed.
+    pub fn tick(&mut self, now: f64) -> bool {
+        let dt = match self.last_tick {
+            Some(prev) => ((now - prev) as f32).clamp(0.0, 0.05),
+            None => 1.0 / 60.0,
+        };
+        self.now = now;
+        self.last_tick = Some(now);
+
+        let mut moving = false;
+        let (tw, th, tr) = self.target_pill();
+        moving |= step_exp(&mut self.pill_w, tw, 0.09, dt);
+        moving |= step_exp(&mut self.pill_h, th, 0.09, dt);
+        moving |= step_exp(&mut self.pill_r, tr, 0.09, dt);
+
+        let shown = self.mode.is_shown();
+        moving |= step_exp(
+            &mut self.glass_opacity,
+            if shown { 1.0 } else { 0.0 },
+            0.055,
+            dt,
+        );
+        moving |= step_exp(
+            &mut self.glass_scale,
+            if shown { 1.0 } else { 0.9 },
+            0.075,
+            dt,
+        );
+
+        moving |= step_exp(
+            &mut self.listen_opacity,
+            if self.mode == Mode::Listening {
+                1.0
+            } else {
+                0.0
+            },
+            if self.mode == Mode::Listening {
+                0.07
+            } else {
+                0.03
+            },
+            dt,
+        );
+        moving |= step_exp(
+            &mut self.work_opacity,
+            if self.mode == Mode::Working { 1.0 } else { 0.0 },
+            if self.mode == Mode::Working {
+                0.08
+            } else {
+                0.04
+            },
+            dt,
+        );
+        moving |= step_exp(
+            &mut self.reply_opacity,
+            if self.mode.is_speaking() { 1.0 } else { 0.0 },
+            if self.mode.is_speaking() { 0.075 } else { 0.03 },
+            dt,
+        );
+
+        moving |= step_exp(&mut self.smooth_level, self.level, 0.035, dt);
+        for i in 0..WAVEFORM_BARS {
+            moving |= step_exp(&mut self.smooth_bars[i], self.history[i], 0.03, dt);
+        }
+
+        moving |= self.voice.tick(self.mode == Mode::Listening, now, dt);
+        moving |= self.badge.tick(self.mode == Mode::Working, now, dt);
+
+        moving || self.needs_continuous_frames()
+    }
+
+    pub fn needs_continuous_frames(&self) -> bool {
+        if !self.is_visually_visible() {
+            return false;
+        }
+        self.mode == Mode::Working || self.work_opacity > 0.01 || self.style.is_animated()
+    }
+
+    /// Computes RECA's spark animation parameters at `now`:
+    /// `(big_scale, big_angle_rad, small_scale, small_opacity, glow_opacity)`.
+    pub fn spark_frame(&self) -> (f32, f32, f32, f32, f32) {
+        let elapsed = (self.now - self.work_started).max(0.0) as f32;
+
+        // Large star cycle: 520ms grow/turn, 120ms pause, 760ms return (total 1.40s).
+        let big_t = elapsed % 1.40;
+        let (big_scale, big_deg, glow_op) = if big_t < 0.52 {
+            let u = big_t / 0.52;
+            let s = 0.82 + (1.04 - 0.82) * ease_out_back(u, 2.2);
+            let deg = 9.0 * ease_out_cubic(u);
+            let g = 0.45 + (1.0 - 0.45) * ease_out_quad((big_t / 0.42).min(1.0));
+            (s, deg, g)
+        } else if big_t < 0.64 {
+            (1.04, 9.0, 1.0)
+        } else {
+            let u = (big_t - 0.64) / 0.76;
+            let k = ease_in_out_sine(u);
+            (
+                1.04 + (0.82 - 1.04) * k,
+                9.0 * (1.0 - k),
+                1.0 + (0.45 - 1.0) * k,
+            )
+        };
+
+        // Small star cycle: 380ms pause, 200ms pop, 180ms settle, 260ms pause, 380ms fade, 20ms pause (1.42s).
+        let sm_t = elapsed % 1.42;
+        let (small_scale, small_op) = if sm_t < 0.38 {
+            (0.45, 0.30)
+        } else if sm_t < 0.58 {
+            let u = (sm_t - 0.38) / 0.20;
+            let op_u = ((sm_t - 0.38) / 0.16).min(1.0);
+            (
+                0.45 + (1.20 - 0.45) * ease_out_quad(u),
+                0.30 + (1.0 - 0.30) * op_u,
+            )
+        } else if sm_t < 0.76 {
+            let u = (sm_t - 0.58) / 0.18;
+            (1.20 + (0.95 - 1.20) * ease_in_out_quad(u), 1.0)
+        } else if sm_t < 1.02 {
+            (0.95, 1.0)
+        } else if sm_t < 1.40 {
+            let u = (sm_t - 1.02) / 0.38;
+            let k = u * u;
+            (0.95 + (0.45 - 0.95) * k, 1.0 + (0.30 - 1.0) * k)
+        } else {
+            (0.45, 0.30)
+        };
+
+        (
+            big_scale,
+            big_deg.to_radians(),
+            small_scale,
+            small_op,
+            glow_op,
+        )
+    }
+}
+
+fn step_exp(value: &mut f32, target: f32, tau: f32, dt: f32) -> bool {
+    let diff = target - *value;
+    if diff.abs() < 0.002 {
+        *value = target;
+        false
+    } else {
+        let factor = 1.0 - (-dt / tau.max(0.001)).exp();
+        *value += diff * factor;
+        true
+    }
+}
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u * u
+}
+
+fn ease_out_quad(t: f32) -> f32 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u
+}
+
+fn ease_in_out_quad(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        2.0 * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(2) * 0.5
+    }
+}
+
+fn ease_in_out_sine(t: f32) -> f32 {
+    0.5 - 0.5 * (std::f32::consts::PI * t.clamp(0.0, 1.0)).cos()
+}
+
+fn ease_out_back(t: f32, overshoot: f32) -> f32 {
+    let u = t.clamp(0.0, 1.0) - 1.0;
+    1.0 + (overshoot + 1.0) * u * u * u + overshoot * u * u
+}

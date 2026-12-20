@@ -1,0 +1,572 @@
+//! RECA's Rune GPU-rendered Wayland layer-shell popup (`reca-popup`).
+//!
+//! Driven over stdin by the RECA daemon with one JSON object per line, and
+//! writes `{"event":"dismiss"}\n` to stdout when the user clicks a reply.
+
+mod glyphs;
+mod state;
+mod styles;
+
+use std::io::{BufRead, Write};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use rune::{
+    Align, App, AppSpec, Color, Cursor, Cx, DisplayTarget, El, ElementShader, ExclusiveZone,
+    KeyPolicy, LoopSpec, OverlayHandle, OverlayInput, OverlayOptions, OverlaySpec, RunOptions,
+    ScreenEdge, ScrollSpec, ShaderSpec, ShaderUniforms, TextStyle, Tx, WaylandLayer, WindowSpec,
+    canvas, col, el, row, text,
+};
+
+use state::{Incoming, Mode, PopupState, SURFACE_H, SURFACE_W, WAVEFORM_BARS};
+use styles::{light_rgb, lighter_rgb, mix_rgba, srgb_color};
+
+const GLASS_WGSL: &str = include_str!("glass.wgsl");
+/// Padding around the pill in the shader element for outer shadow and speaking halo.
+const HALO_PAD: f32 = 24.0;
+
+static GLASS_SHADER: OnceLock<ShaderSpec> = OnceLock::new();
+static OVERLAY_HANDLE: OnceLock<OverlayHandle<PopupState>> = OnceLock::new();
+
+fn glass_shader() -> &'static ShaderSpec {
+    GLASS_SHADER.get_or_init(|| ShaderSpec::new(GLASS_WGSL))
+}
+
+fn emit_dismiss() {
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(b"{\"event\":\"dismiss\"}\n");
+    let _ = out.flush();
+}
+
+struct CliArgs {
+    surface: String,
+    accent: String,
+}
+
+fn parse_args() -> CliArgs {
+    let mut surface = String::from("classic");
+    let mut accent = String::from("#3B82F6");
+    let args: Vec<String> = std::env::args().collect();
+    let mut i = 1;
+    while i + 1 < args.len() {
+        match args[i].as_str() {
+            "--surface" => {
+                surface = args[i + 1].clone();
+                i += 2;
+            }
+            "--accent" => {
+                accent = args[i + 1].clone();
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    CliArgs { surface, accent }
+}
+
+fn poll(s: &mut PopupState, now: f64, _tx: &mut Tx) -> bool {
+    let was_visible = s.is_visually_visible();
+    let keep_going = s.tick(now);
+    let now_visible = s.is_visually_visible();
+    if was_visible && !now_visible {
+        if let Some(handle) = OVERLAY_HANDLE.get() {
+            handle.hide();
+        }
+    }
+    keep_going
+}
+
+fn build_glass_uniforms(s: &PopupState) -> ShaderUniforms {
+    let tint = s.style.resolved_tint(s.accent_rgb);
+    let (s_top, s_mid, s_bot, has_sheen) = match s.style.sheen {
+        Some([a, b, c]) => (a, b, c, 1.0),
+        None => (0.0, 0.0, 0.0, 0.0),
+    };
+    let sheen_ink = s.style.sheen_ink(s.accent_rgb);
+    let resting_edge = [1.0, 1.0, 1.0, s.style.rim_alpha];
+
+    let (edge_col, edge_w, force_edge) = if s.mode == Mode::Listening {
+        let base = if s.hands_free {
+            let c = light_rgb(s.accent_rgb, 0.17);
+            [c[0], c[1], c[2], 0.90]
+        } else {
+            resting_edge
+        };
+        let glow_c = light_rgb(s.accent_rgb, 0.28);
+        let edge = mix_rgba(base, [glow_c[0], glow_c[1], glow_c[2], 1.0], s.voice.glow);
+        let ew = (if s.hands_free { 1.5_f32 } else { 1.0 }).max(1.0 + 0.5 * s.voice.glow);
+        let force = s.hands_free || s.voice.glow > 0.01;
+        (edge, ew, if force { 1.0 } else { 0.0 })
+    } else if s.hovered && s.mode.is_speaking() {
+        ([1.0, 1.0, 1.0, 0.32], 1.0, 1.0)
+    } else {
+        (resting_edge, 1.0, 0.0)
+    };
+
+    ShaderUniforms::new()
+        .vec4([s.pill_w, s.pill_h, s.pill_r, edge_w])
+        .vec4(tint)
+        .vec4([s_top, s_mid, s_bot, has_sheen])
+        .vec4([
+            sheen_ink[0],
+            sheen_ink[1],
+            sheen_ink[2],
+            s.style.rim as u8 as f32,
+        ])
+        .vec4(edge_col)
+        .vec4([
+            s.accent_rgb[0],
+            s.accent_rgb[1],
+            s.accent_rgb[2],
+            s.style.decor as u8 as f32,
+        ])
+        .vec4([
+            if s.style.shadow { 1.0 } else { 0.0 },
+            if s.style.band { 1.0 } else { 0.0 },
+            force_edge,
+            s.voice.glow * s.glass_opacity,
+        ])
+}
+
+fn listening_content(s: &PopupState, ink: Color, accent: Color) -> El {
+    let dot_scale = 1.0 + s.smooth_level * 0.7;
+    let dot_size = 9.0 * dot_scale;
+    let dot = row().key("listen-dot-box").size(16.0, 26.0).center().child(
+        el().key("listen-dot")
+            .size(dot_size, dot_size)
+            .radius(dot_size * 0.5)
+            .fill(accent),
+    );
+
+    let bars = (0..WAVEFORM_BARS).map(|i| {
+        let v = s.smooth_bars[i];
+        let h = 3.0 + v * 23.0;
+        let op = 0.35 + 0.65 * (i as f32 / (WAVEFORM_BARS - 1) as f32);
+        el().key(format!("bar-{i}"))
+            .size(3.0, h)
+            .radius(1.5)
+            .fill(ink.alpha(op))
+    });
+
+    let waveform = row()
+        .key("waveform")
+        .h(26.0)
+        .gap(2.0)
+        .center_y()
+        .children(bars);
+
+    row()
+        .key("listening")
+        .w_full()
+        .h_full()
+        .center()
+        .gap(12.0)
+        .dim(s.listen_opacity)
+        .child(dot)
+        .child(waveform)
+}
+
+fn working_content(s: &PopupState, accent: Color, glow_col: Color) -> El {
+    let (big_scale, big_rot, small_scale, small_op, glow_op) = s.spark_frame();
+    let unit = 40.0 / 330.0;
+
+    // Big star: centered around (240, 272) in 512x512 artwork → offset in 40x40 box.
+    let big_w = 280.0 * unit;
+    let big_cx = 20.0 + (240.0 - 258.0) * unit;
+    let big_cy = 20.0 + (272.0 - 254.0) * unit;
+    let big = canvas(glyphs::big_star_shape(accent))
+        .key("spark-big")
+        .absolute(big_cx - big_w * 0.5, big_cy - big_w * 0.5)
+        .size(big_w, big_w)
+        .scale(big_scale)
+        .rotate(big_rot);
+
+    // Small star: centered around (372, 140) in 512x512 artwork.
+    let sm_w = 88.0 * unit;
+    let sm_cx = 20.0 + (372.0 - 258.0) * unit;
+    let sm_cy = 20.0 + (140.0 - 254.0) * unit;
+    let small_col = srgb_color(lighter_rgb(s.accent_rgb, 1.25), 1.0);
+    let small = canvas(glyphs::small_star_shape(small_col))
+        .key("spark-small")
+        .absolute(sm_cx - sm_w * 0.5, sm_cy - sm_w * 0.5)
+        .size(sm_w, sm_w)
+        .scale(small_scale)
+        .dim(small_op);
+
+    // Soft accent glow behind the stars.
+    let glow_circle = el()
+        .key("spark-glow")
+        .absolute(4.0, 4.0)
+        .size(32.0, 32.0)
+        .radius(16.0)
+        .fill(glow_col.alpha(0.28 * glow_op));
+
+    let spark = el()
+        .key("spark")
+        .size(40.0, 40.0)
+        .child(glow_circle)
+        .child(big)
+        .child(small);
+
+    row()
+        .key("working")
+        .w_full()
+        .h_full()
+        .center()
+        .dim(s.work_opacity)
+        .scale(0.6 + 0.4 * s.work_opacity)
+        .child(spark)
+}
+
+fn reply_content(s: &PopupState, ink: Color, warning: Color) -> El {
+    let text_color = if s.mode == Mode::Error { warning } else { ink };
+    let align = if s.single_line {
+        Align::Center
+    } else {
+        Align::Start
+    };
+    let reply_text = text(s.text.clone())
+        .key(format!("reply-text-{}", s.text_generation))
+        .w(s.reply_w)
+        .wrap()
+        .align(align)
+        .font(TextStyle::new(14.0, 500.0))
+        .color(text_color)
+        .on_layout(|st: &mut PopupState, rect| {
+            st.sync_measured_reply(rect[2], rect[3]);
+        });
+
+    let mut scroller = col()
+        .key(format!("reply-scroll-{}", s.text_generation))
+        .size(s.reply_w, s.reply_h)
+        .scroll(ScrollSpec::default())
+        .child(reply_text);
+
+    if s.overflowing {
+        scroller = scroller.scroll_edge_fade(18.0);
+    }
+
+    row()
+        .key("reply-box")
+        .w_full()
+        .h_full()
+        .center()
+        .dim(s.reply_opacity)
+        .child(scroller)
+}
+
+fn badge_view(s: &PopupState, pill_x: f32, pill_y: f32) -> Option<El> {
+    if s.badge.opacity <= 0.01 || s.badge.drawn.is_empty() {
+        return None;
+    }
+    let glyph_col = srgb_color(light_rgb(s.accent_rgb, 0.2), 1.0);
+    let shape = glyphs::badge_shape(&s.badge.drawn, glyph_col)?;
+    let bx = pill_x + s.pill_w * 0.5 + s.pill_w * 0.354 - 12.0;
+    let by = pill_y + s.pill_h * 0.5 + s.pill_h * 0.354 - 12.0;
+
+    Some(
+        row()
+            .key("tool-badge")
+            .absolute(bx, by)
+            .size(24.0, 24.0)
+            .radius(12.0)
+            .center()
+            .fill(srgb_color([0.07, 0.08, 0.11], 0.90))
+            .border(1.0, Color::WHITE.alpha(0.18))
+            .dim(s.badge.opacity)
+            .scale(s.badge.scale)
+            .child(
+                canvas(shape)
+                    .key("tool-badge-glyph")
+                    .size(13.0, 13.0)
+                    .dim(s.badge.glyph_opacity),
+            ),
+    )
+}
+
+pub fn view(s: &PopupState, _cx: &mut Cx<PopupState>) -> El {
+    let mut root = el().key("root").w_full().h_full();
+    if !s.is_visually_visible() {
+        return root;
+    }
+
+    let ink = srgb_color([0.945, 0.961, 0.976], 1.0); // #F1F5F9
+    let warning = srgb_color([0.988, 0.647, 0.647], 1.0); // #FCA5A5
+    let accent = srgb_color(s.accent_rgb, 1.0);
+    let glow_col = srgb_color(light_rgb(s.accent_rgb, 0.2), 1.0);
+
+    let pill_x = ((SURFACE_W - s.pill_w) * 0.5).round();
+    let pill_y = SURFACE_H - s.pill_h - 8.0;
+
+    // Glass backdrop + effects + halo + shadow rendered in one WGSL pass.
+    let mut shader = ElementShader::new(glass_shader()).uniforms(build_glass_uniforms(s));
+    if s.style.is_animated() {
+        shader = shader.with_clock();
+    }
+    let glass_bg = el()
+        .key("glass-shader")
+        .absolute(pill_x - HALO_PAD, pill_y - HALO_PAD)
+        .size(s.pill_w + HALO_PAD * 2.0, s.pill_h + HALO_PAD * 2.0)
+        .dim(s.glass_opacity)
+        .scale(s.glass_scale)
+        .shader(shader);
+
+    // Interactive pill content layer (only `.hit()` when showing a reply/error).
+    let mut pill = el()
+        .key("pill-content")
+        .absolute(pill_x, pill_y)
+        .size(s.pill_w, s.pill_h)
+        .radius(s.pill_r)
+        .clip_rounded(s.pill_r)
+        .dim(s.glass_opacity)
+        .scale(s.glass_scale);
+
+    if s.mode.is_speaking() && s.mode.is_shown() {
+        pill = pill
+            .hit()
+            .cursor(Cursor::Pointer)
+            .on_hover_change(|st: &mut PopupState, hovered, _tx| {
+                st.hovered = hovered;
+            })
+            .on_press(|_st: &mut PopupState| {
+                emit_dismiss();
+            });
+    }
+
+    if s.listen_opacity > 0.01 {
+        pill = pill.child(listening_content(s, ink, accent));
+    }
+    if s.work_opacity > 0.01 {
+        pill = pill.child(working_content(s, accent, glow_col));
+    }
+    if s.reply_opacity > 0.01 {
+        pill = pill.child(reply_content(s, ink, warning));
+    }
+
+    root = root.child(glass_bg).child(pill);
+
+    if let Some(badge) = badge_view(s, pill_x, pill_y) {
+        root = root.child(badge);
+    }
+
+    // Keep frames flowing while animations are active.
+    if s.needs_continuous_frames() {
+        root = root.child(
+            el().key("frame-driver")
+                .absolute(0.0, 0.0)
+                .size(1.0, 1.0)
+                .looping(LoopSpec::rotation(1.0)),
+        );
+    }
+
+    root
+}
+
+fn main() {
+    let cli = parse_args();
+    // Hyprland's blur rule matches the "reca" namespace; the clear style
+    // stays unblurred by using "reca-clear".
+    let namespace: &'static str = if cli.surface == "clear" {
+        "reca-clear"
+    } else {
+        "reca"
+    };
+    let initial_surface = cli.surface.clone();
+    let initial_accent = cli.accent.clone();
+
+    rune::run_windows_with(RunOptions { accessory: true }, move |_| {
+        let mut app = App::new(AppSpec::new(
+            "reca-popup",
+            (1.0, 1.0),
+            || (),
+            |_: &(), _| el(),
+        ))
+        .windowless();
+
+        let opts = OverlayOptions {
+            display: DisplayTarget::Primary,
+            keys: KeyPolicy::None,
+            input: OverlayInput::Regions,
+            prewarm: true,
+            ..Default::default()
+        };
+
+        let spec = OverlaySpec::new(namespace, (SURFACE_W, SURFACE_H), view)
+            .edge(ScreenEdge::Bottom)
+            .margin(24.0)
+            .align(Align::Center)
+            .wayland_layer(WaylandLayer::Overlay)
+            .exclusive_zone(ExclusiveZone::Ignore)
+            .options(opts)
+            .srgb_blend(true)
+            .prewarm_shaders([glass_shader().clone()])
+            .poll(poll);
+
+        let overlay = app.overlay(
+            spec,
+            PopupState::new(initial_surface.clone(), &initial_accent),
+        );
+        let _ = OVERLAY_HANDLE.set(overlay.clone());
+
+        let app_handle = app.handle();
+        let shown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shown_reader = shown.clone();
+        std::thread::spawn(move || {
+            let stdin = std::io::stdin();
+            let mut reader = std::io::BufReader::new(stdin.lock());
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => {
+                        app_handle.quit();
+                        break;
+                    }
+                    Ok(_) => {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let Some(msg) = Incoming::parse_line(trimmed) else {
+                            continue;
+                        };
+                        let should_show = match &msg {
+                            Incoming::State { mode, .. } => Some(mode.is_shown()),
+                            _ => None,
+                        };
+                        overlay.update(move |s, _tx| {
+                            s.apply(msg);
+                        });
+                        if let Some(want_show) = should_show {
+                            let was_shown =
+                                shown_reader.swap(want_show, std::sync::atomic::Ordering::AcqRel);
+                            if want_show && !was_shown {
+                                overlay.show();
+                            }
+                            // Hiding happens in `poll` once `glass_opacity` fades out,
+                            // or immediately if the overlay wasn't visible.
+                            if !want_show && !was_shown {
+                                overlay.hide();
+                            }
+                        }
+                    }
+                }
+            }
+            // Give quit a moment if stdin closed right at startup.
+            std::thread::sleep(Duration::from_millis(10));
+        });
+
+        vec![WindowSpec::from_app("reca-popup", app)]
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_protocol_messages() {
+        let m =
+            Incoming::parse_line(r#"{"state":"listening","text":"","handsFree":true}"#).unwrap();
+        assert!(matches!(
+            m,
+            Incoming::State {
+                mode: Mode::Listening,
+                hands_free: true,
+                ..
+            }
+        ));
+        let l = Incoming::parse_line(r#"{"level":0.75}"#).unwrap();
+        assert!(matches!(l, Incoming::Level(v) if (v - 0.75).abs() < 0.001));
+        let a = Incoming::parse_line(r#"{"activity":"web"}"#).unwrap();
+        assert!(matches!(a, Incoming::Activity(ref k) if k == "web"));
+    }
+
+    #[test]
+    fn renders_all_modes_headlessly() {
+        let mut state = PopupState::new("classic".into(), "#3B82F6");
+        state.apply(Incoming::State {
+            mode: Mode::Listening,
+            text: String::new(),
+            hands_free: true,
+        });
+        state.apply(Incoming::Level(0.65));
+        let mut rt = rune::Runtime::new(
+            state,
+            view,
+            (SURFACE_W, SURFACE_H),
+            rune::Env::new(true, 1.0),
+        );
+        let mut t = 0.0;
+        for _ in 0..30 {
+            t += 1.0 / 60.0;
+            rt.update(move |s, _| {
+                s.tick(t);
+            });
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("waveform"))
+        );
+
+        rt.update(|s, _| {
+            s.apply(Incoming::State {
+                mode: Mode::Working,
+                text: String::new(),
+                hands_free: false,
+            });
+            s.apply(Incoming::Activity("web".into()));
+        });
+        for _ in 0..30 {
+            t += 1.0 / 60.0;
+            rt.update(move |s, _| {
+                s.tick(t);
+            });
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("spark"))
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("tool-badge"))
+        );
+
+        rt.update(|s, _| {
+            s.apply(Incoming::State {
+                mode: Mode::Reply,
+                text: "Done. Opened Firefox on workspace 2.".into(),
+                hands_free: false,
+            });
+        });
+        for _ in 0..30 {
+            t += 1.0 / 60.0;
+            rt.update(move |s, _| {
+                s.tick(t);
+            });
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("reply-box"))
+        );
+    }
+
+    #[test]
+    fn glass_shader_compiles_to_spirv() {
+        let full = format!(
+            "{}\n{}",
+            rune_paint::ELEMENT_SHADER_PRELUDE_WGSL,
+            GLASS_WGSL
+        );
+        let spv = rune_wgsl::compile_to_spv(&full, &rune_wgsl::SpvOptions::default())
+            .expect("glass.wgsl must compile to valid SPIR-V");
+        assert!(!spv.is_empty());
+    }
+}

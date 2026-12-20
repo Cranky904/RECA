@@ -17,7 +17,7 @@ if [[ "${RECA_DEV_SHELL:-}" != 1 ]]; then
     exec nix-shell "$project_dir/shell.nix" --run "$launch"
 fi
 
-cargo build --release
+cargo build --release --workspace
 if [[ ! -f build/popup/build.ninja ]]; then
     cmake -S popup -B build/popup -G Ninja -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_RUNTIME_OUTPUT_DIRECTORY="$project_dir/target/release"

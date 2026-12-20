@@ -129,7 +129,7 @@ Logs go to stderr (or `journalctl --user -u reca -f` for the service). Set `RECA
 
 ## Development
 
-`./run.sh build` builds everything: the Rust daemon (`src/`), the Qt Quick popup and the QtWebEngine panel helper (`popup/`). The daemon drives both helpers over stdin and stdout. Then run `nix-shell --run 'cargo test'`.
+`./run.sh build` builds everything: the Rust daemon (`src/`), the Rune GPU popup (`reca-popup/`), and the QtWebEngine panel helper (`popup/`). The daemon drives both helpers over stdin and stdout. Then run `nix-shell --run 'cargo test --workspace'`.
 
 | Module | Role |
 | --- | --- |
@@ -140,7 +140,7 @@ Logs go to stderr (or `journalctl --user -u reca -f` for the service). Set `RECA
 | `mcp.rs`, `screenshot.rs` | RECA's MCP tools |
 | `computer.rs`, `input.rs`, `cursor.rs` | Computer use: virtual keyboard/pointer, hand-back, blue cursor |
 | `intuition.rs` | Triggers: clock, Hyprland events, /proc, shell hook, file polling, dbus-monitor |
-| `popup.rs`, `popup/` | The frosted-glass overlay (LayerShellQt, QML) |
+| `popup.rs`, `reca-popup/` | The frosted-glass overlay (Rune, Wayland layer-shell, WGSL) |
 | `daemon.rs`, `ipc.rs`, `config.rs` | State machine, `reca toggle/ask/…`, settings |
 
 Hotkey behaviour and speech cleanup follow phrolova's NoKeyboard, reimplemented in Rust.
