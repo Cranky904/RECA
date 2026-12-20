@@ -246,9 +246,13 @@ Window {
         WheelHandler {
             target: null
             enabled: root.speaking && root.overflowing
+            // Qt Wayland reports Hyprland's wheel as a "touchpad" device.
+            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+            // Wheel notches move three lines; touchpad swipes (which come
+            // with scroll phases) follow the fingers pixel by pixel.
             onWheel: (event) => {
-                const pixels = event.pixelDelta.y !== 0 ? event.pixelDelta.y
-                             : event.angleDelta.y / 120 * root.lineStep * 3;
+                const swipe = event.phase !== Qt.NoScrollPhase && event.pixelDelta.y !== 0;
+                const pixels = swipe ? event.pixelDelta.y : event.angleDelta.y / 120 * root.lineStep * 3;
                 replyView.scrollBy(-pixels);
             }
         }

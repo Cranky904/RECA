@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.4.2 — 2026-12-20
+
+### Fixed
+
+- The mouse wheel really scrolls long replies now. Qt Wayland reports Hyprland's wheel as a touchpad, which the bubble's wheel handler ignored. Each wheel notch moves three lines; touchpad swipes follow the fingers.
+
 ## 2.4.1 — 2026-12-20
 
 ### Fixed
