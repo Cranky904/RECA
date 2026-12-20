@@ -3,7 +3,7 @@ import QtQuick.Effects
 
 // RECA's popup. Listening: a frosted squircle with a live waveform.
 // Working (transcribing or thinking): it folds into a circle with RECA's
-// twinkling spark. Reply/error: the same glass widens to hold the message
+// twinkling spark. Reply/error: the glass widens into a pill holding the message
 // until it is clicked away; long ones stop growing and scroll with the wheel.
 // While a tool runs, a small badge on the circle's edge shows which one.
 Window {
@@ -67,10 +67,12 @@ Window {
         height: targetHeight
         x: Math.round((root.width - width) / 2)
         y: root.height - height - 8
-        // Squircle: full-height superellipse ends, like a pill but flatter;
-        // replies keep the same corners once they grow taller.
-        radius: root.speaking ? Math.min(targetHeight / 2, 28) : targetHeight / 2
-        exponent: root.working ? 2 : 3.2
+        // Listening: a squircle (superellipse ends, flatter than a pill).
+        // Replies: a true pill with round ends. Tall ones cap the radius so
+        // the curve never clips the text (inset 20 by 14) or the scroll thumb.
+        radius: root.speaking ? Math.min(targetHeight / 2, root.overflowing ? 32 : 54)
+                              : targetHeight / 2
+        exponent: root.listening ? 3.2 : 2
         edge: root.listening && root.bridge.handsFree ? Qt.rgba(0.36, 0.58, 0.97, 0.9)
             : hover.hovered && root.speaking ? Qt.rgba(1, 1, 1, 0.32)
             : Qt.rgba(1, 1, 1, 0.14)

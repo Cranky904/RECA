@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.5.1 — 2026-12-20
+
+### Changed
+
+- The reply bubble is a true pill with round ends instead of flatter squircle ends. Taller replies keep large round corners that stay clear of the text, and scrolling ones use slightly tighter corners so the scroll thumb fits. The listening box keeps its squircle shape.
+
 ## 2.5 — 2026-12-20
 
 ### Added
