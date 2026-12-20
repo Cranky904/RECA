@@ -46,6 +46,14 @@ void Bridge::handleLine(const QByteArray& line)
         emit levelChanged();
         return;
     }
+    if (message.contains(QStringLiteral("activity"))) {
+        const QString activity = message.value(QStringLiteral("activity")).toString();
+        if (activity != activity_) {
+            activity_ = activity;
+            emit activityChanged();
+        }
+        return;
+    }
     if (message.contains(QStringLiteral("state"))) {
         state_ = message.value(QStringLiteral("state")).toString();
         text_ = message.value(QStringLiteral("text")).toString();

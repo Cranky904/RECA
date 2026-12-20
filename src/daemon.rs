@@ -6,6 +6,7 @@ use crate::{
     audio::{Recorder, SAMPLE_RATE},
     computer::Computer,
     config::{self, Config},
+    context::{self, Watcher},
     desktop::Desktop,
     hotkey::{self, Action},
     intuition::Intuition,
@@ -28,6 +29,14 @@ const ERROR_VISIBLE: Duration = Duration::from_secs(8);
 struct Recording {
     hands_free: bool,
     started: Instant,
+    /// What the user was looking at when they started speaking.
+    context: tokio::task::JoinHandle<Option<String>>,
+}
+
+/// A finished transcription and the context captured when it started.
+struct Heard {
+    text: String,
+    context: Option<String>,
 }
 
 struct Message {
@@ -53,8 +62,9 @@ struct Daemon {
     /// so its end gets the chime even when the reply is silent.
     user_waiting: bool,
     desktop: Desktop,
+    context: Watcher,
     levels: mpsc::UnboundedSender<f32>,
-    transcripts: mpsc::UnboundedSender<Result<String>>,
+    transcripts: mpsc::UnboundedSender<Result<Heard>>,
     shown: View,
 }
 
@@ -113,6 +123,7 @@ pub async fn run() -> Result<()> {
         None
     };
     let desktop = Desktop::new(config.sound.clone(), ipc_tx.clone());
+    let context = Watcher::spawn(config.context.clone());
     let services = ipc::Services {
         computer: computer.clone(),
         intuition,
@@ -135,6 +146,7 @@ pub async fn run() -> Result<()> {
         message: None,
         user_waiting: false,
         desktop,
+        context,
         levels: levels_tx,
         transcripts: transcripts_tx,
         shown: View::hidden(),
@@ -235,6 +247,7 @@ impl Daemon {
         self.recording = Some(Recording {
             hands_free,
             started: Instant::now(),
+            context: tokio::spawn(self.context.clone().capture()),
         });
         self.recording_flag.store(true, Ordering::SeqCst);
         self.render();
@@ -250,7 +263,8 @@ impl Daemon {
     }
 
     fn cancel_recording(&mut self) {
-        if self.recording.take().is_some() {
+        if let Some(recording) = self.recording.take() {
+            recording.context.abort();
             self.recorder.cancel();
             self.recording_flag.store(false, Ordering::SeqCst);
             self.render();
@@ -265,11 +279,13 @@ impl Daemon {
         let held = recording.started.elapsed();
         let min = Duration::from_millis(self.config.audio.min_duration_ms);
         if held < min {
+            recording.context.abort();
             self.recorder.cancel();
             self.render();
             return;
         }
         let Some(transcriber) = self.transcriber.clone() else {
+            recording.context.abort();
             self.recorder.cancel();
             self.show_error("Speech model missing: run `reca download-models`".into());
             return;
@@ -280,6 +296,7 @@ impl Daemon {
         let tail = Duration::from_millis(self.config.audio.tail_ms);
         let min_samples = (min.as_millis() as usize * SAMPLE_RATE as usize) / 1000;
         let results = self.transcripts.clone();
+        let context = recording.context;
         tokio::spawn(async move {
             let result = async {
                 let audio = recorder.stop(tail).await?;
@@ -289,17 +306,18 @@ impl Daemon {
                 transcriber.transcribe(audio).await
             }
             .await;
-            let _ = results.send(result);
+            let context = context.await.ok().flatten();
+            let _ = results.send(result.map(|text| Heard { text, context }));
         });
     }
 
-    fn transcribed(&mut self, result: Result<String>) {
+    fn transcribed(&mut self, result: Result<Heard>) {
         self.transcribing = self.transcribing.saturating_sub(1);
         match result {
-            Ok(text) if text.trim().is_empty() => {}
-            Ok(text) => {
-                eprintln!("reca: heard: {text}");
-                self.request(text);
+            Ok(heard) if heard.text.trim().is_empty() => {}
+            Ok(heard) => {
+                eprintln!("reca: heard: {}", heard.text);
+                self.request(context::compose(&heard.text, heard.context.as_deref()));
             }
             Err(error) => self.show_error(format!("{error:#}")),
         }
@@ -350,6 +368,10 @@ impl Daemon {
             agent::Event::Notice(text) => {
                 eprintln!("reca: {text}");
                 self.show_error(text);
+                return;
+            }
+            agent::Event::Activity(icon) => {
+                self.popup.activity(icon.unwrap_or_default());
                 return;
             }
         }
@@ -419,6 +441,9 @@ impl Daemon {
         }
         if config.sound != self.config.sound {
             self.desktop.set_sound(config.sound.clone());
+        }
+        if config.context != self.config.context {
+            self.context.set_settings(config.context.clone());
         }
         if config.speech != self.config.speech {
             match Transcriber::spawn(config.speech.clone()) {

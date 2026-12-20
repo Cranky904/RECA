@@ -1,7 +1,8 @@
 //! `reca mcp`: a small MCP server (JSON-RPC over stdio) that Claude Code
 //! starts for RECA's own tools: screenshots, computer use (forwarded to the
 //! daemon, which owns the input devices), windows, media, clipboard,
-//! notifications, music, floating panels, Intuition and RECA's settings.
+//! notifications, music, floating panels, Intuition, usage limits and RECA's
+//! settings.
 //! Tool errors are returned to the model as errors, never as success.
 
 use crate::{
@@ -9,7 +10,7 @@ use crate::{
     config::{self, Config},
     ipc, media,
     screenshot::{self, Mapping, Target},
-    windows,
+    usage, windows,
 };
 use std::sync::Mutex;
 
@@ -301,6 +302,11 @@ fn tools() -> Value {
             "inputSchema": {"type": "object", "properties": {}}
         },
         {
+            "name": "usage",
+            "description": "The user's Claude usage limits: how much of the 5-hour and weekly windows is used, when each resets, and whether extra usage is on. Use it when the user asks about their usage or limits.",
+            "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
             "name": "get_settings",
             "description": "Show RECA's current settings (hotkey, speech, audio and agent model).",
             "inputSchema": {"type": "object", "properties": {}}
@@ -372,6 +378,7 @@ async fn call(params: &Value) -> Value {
         "set_trigger" => trigger_tool("set", arguments).await,
         "list_triggers" => trigger_tool("list", arguments).await,
         "delete_trigger" => trigger_tool("delete", arguments).await,
+        "usage" => usage::report().map(text),
         "get_settings" => get_settings().map(text),
         "set_hotkey" => set_hotkey(arguments).map(text),
         "set_model" => set_model(arguments).map(text),
@@ -827,6 +834,7 @@ mod tests {
                 "panel",
                 "close_panel",
                 "list_panels",
+                "usage",
                 "get_settings",
                 "set_hotkey",
                 "set_model"

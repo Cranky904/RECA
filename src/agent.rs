@@ -4,7 +4,11 @@
 //! `--resume` when settings change or a task is cancelled, and starts a fresh
 //! conversation after long idle periods so old context isn't re-sent forever.
 
-use crate::config::{self, Agent as AgentConfig};
+use crate::{
+    approval,
+    config::{self, Agent as AgentConfig},
+    usage,
+};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -32,6 +36,9 @@ pub enum Event {
     Error(String),
     /// Something the user should know that doesn't end their request.
     Notice(String),
+    /// The icon for the tool the agent is using right now (see
+    /// `tool_icon`); `None` while it thinks or when it's done.
+    Activity(Option<&'static str>),
 }
 
 enum Request {
@@ -61,6 +68,8 @@ impl Agent {
             restart_after_turn: false,
             last_spawn_failure: None,
             fast_notice_shown: false,
+            tools: Vec::new(),
+            activity: None,
         };
         tokio::spawn(manager.run(receiver));
         Ok(Self { commands })
@@ -164,6 +173,10 @@ struct Manager {
     /// Whether the user was told why fast mode couldn't turn on, so it isn't
     /// repeated on every restart.
     fast_notice_shown: bool,
+    /// Tools that started and haven't returned yet (subagents' included),
+    /// oldest first, with their icons.
+    tools: Vec<(String, &'static str)>,
+    activity: Option<&'static str>,
 }
 
 impl Manager {
@@ -239,6 +252,7 @@ impl Manager {
         self.stop().await;
         self.pending = 0;
         self.reply = None;
+        self.clear_tools();
         let _ = self.events.send(Event::Busy(false));
         if let Err(error) = self.ensure_running(output) {
             eprintln!("reca: {error:#}");
@@ -253,6 +267,7 @@ impl Manager {
             || config.effort != self.config.effort
             || config.fast_mode != self.config.fast_mode
             || config.permission_mode != self.config.permission_mode
+            || config.ask_before_risky != self.config.ask_before_risky
             || config.claude_path != self.config.claude_path;
         if config.fast_mode && !self.config.fast_mode {
             self.fast_notice_shown = false;
@@ -303,6 +318,7 @@ impl Manager {
             }
             Output::Exited(generation, detail) if generation == self.generation => {
                 self.child = None;
+                self.clear_tools();
                 if self.pending > 0 {
                     self.pending = 0;
                     let _ = self.events.send(Event::Error(if detail.is_empty() {
@@ -328,6 +344,30 @@ impl Manager {
                 }
                 self.check_fast_mode(&value);
             }
+            Some("rate_limit_event") => usage::save(&value["rate_limit_info"]),
+            Some("assistant") => {
+                for block in content(&value) {
+                    if block["type"] == "tool_use"
+                        && let (Some(id), Some(icon)) = (
+                            block["id"].as_str(),
+                            tool_icon(block["name"].as_str().unwrap_or_default()),
+                        )
+                    {
+                        self.tools.push((id.to_owned(), icon));
+                    }
+                }
+                self.update_activity();
+            }
+            Some("user") => {
+                for block in content(&value) {
+                    if block["type"] == "tool_result"
+                        && let Some(id) = block["tool_use_id"].as_str()
+                    {
+                        self.tools.retain(|(started, _)| started != id);
+                    }
+                }
+                self.update_activity();
+            }
             Some("result") => {
                 self.pending = self.pending.saturating_sub(1);
                 let text = value["result"].as_str().unwrap_or_default();
@@ -352,6 +392,7 @@ impl Manager {
                     );
                 }
                 if self.pending == 0 {
+                    self.clear_tools();
                     let _ = self.events.send(Event::Reply(self.reply.take()));
                     let _ = self.events.send(Event::Busy(false));
                     self.state.last_activity = now();
@@ -366,6 +407,20 @@ impl Manager {
             }
             _ => {}
         }
+    }
+
+    /// Tells the popup which tool is running, when that changes.
+    fn update_activity(&mut self) {
+        let current = self.tools.last().map(|(_, icon)| *icon);
+        if current != self.activity {
+            self.activity = current;
+            let _ = self.events.send(Event::Activity(current));
+        }
+    }
+
+    fn clear_tools(&mut self) {
+        self.tools.clear();
+        self.update_activity();
     }
 
     fn ensure_running(&mut self, output: &mpsc::UnboundedSender<Output>) -> Result<()> {
@@ -411,15 +466,27 @@ impl Manager {
         if !self.config.effort.trim().is_empty() {
             command.args(["--effort", self.config.effort.trim()]);
         }
+        // Fast mode has no CLI flag, and the approval hook is a hook; both
+        // are settings. `--settings` still applies with `--setting-sources project`.
+        let mut settings = serde_json::Map::new();
         if self.config.fast_mode {
-            // Fast mode has no CLI flag; it's a setting. `--settings` still
-            // applies with `--setting-sources project`.
-            command.args(["--settings", r#"{"fastMode":true}"#]);
+            settings.insert("fastMode".into(), json!(true));
+        }
+        if self.config.ask_before_risky
+            && let Value::Object(hooks) = approval::hook_settings(&exe)
+        {
+            settings.extend(hooks);
+        }
+        if !settings.is_empty() {
+            command
+                .arg("--settings")
+                .arg(Value::Object(settings).to_string());
         }
         if let Some(session) = &resume {
             command.args(["--resume", session]);
         }
         command
+            .env(approval::AGENT_ENV, "1")
             .current_dir(&self.home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -510,6 +577,39 @@ impl Manager {
             let _ = running.child.kill().await;
         }
     }
+}
+
+/// The content blocks of an assistant or user message.
+fn content(value: &Value) -> &[Value] {
+    value["message"]["content"]
+        .as_array()
+        .map_or(&[], Vec::as_slice)
+}
+
+/// The popup's badge for a tool (names match `popup/Badge.qml`). Quick,
+/// invisible tools have none, so the badge doesn't flicker for them.
+fn tool_icon(name: &str) -> Option<&'static str> {
+    let icon = match name.strip_prefix("mcp__reca__").unwrap_or(name) {
+        "WebSearch" | "WebFetch" => "web",
+        "Bash" => "shell",
+        "Read" => "file",
+        "Write" | "Edit" | "NotebookEdit" => "edit",
+        "Glob" | "Grep" => "search",
+        "Agent" | "Task" => "agent",
+        "screenshot" => "screen",
+        "key" | "type_text" | "mouse" => "pointer",
+        "panel" | "close_panel" | "list_panels" => "panel",
+        "windows" | "window" => "window",
+        "play_music" | "stop_sound" => "music",
+        "media" | "volume" => "sound",
+        "clipboard_get" | "clipboard_set" => "clipboard",
+        "notify" => "bell",
+        "set_trigger" | "list_triggers" | "delete_trigger" => "clock",
+        "usage" => "gauge",
+        "get_settings" | "set_hotkey" | "set_model" => "gear",
+        _ => return None,
+    };
+    Some(icon)
 }
 
 async fn write_line(stdin: &mut ChildStdin, value: &Value) -> Result<()> {
@@ -608,6 +708,14 @@ fn strip_urls(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tools_map_to_badges() {
+        assert_eq!(tool_icon("WebSearch"), Some("web"));
+        assert_eq!(tool_icon("mcp__reca__screenshot"), Some("screen"));
+        assert_eq!(tool_icon("mcp__reca__desktop_status"), None);
+        assert_eq!(tool_icon("TodoWrite"), None);
+    }
 
     #[test]
     fn silent_and_markdown_replies() {

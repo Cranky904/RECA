@@ -5,6 +5,7 @@ import QtQuick.Effects
 // Working (transcribing or thinking): it folds into a circle with RECA's
 // twinkling spark. Reply/error: the same glass widens to hold the message
 // until it is clicked away; long ones stop growing and scroll with the wheel.
+// While a tool runs, a small badge on the circle's edge shows which one.
 Window {
     id: root
 
@@ -267,6 +268,14 @@ Window {
             enabled: root.speaking
             onTapped: root.bridge.dismiss()
         }
+    }
+
+    // Which tool the agent is using, on the working circle's lower-right edge.
+    Badge {
+        kind: root.bridge.activity
+        active: root.working
+        x: glass.x + glass.width / 2 + glass.width * 0.354 - width / 2
+        y: glass.y + glass.height / 2 + glass.height * 0.354 - height / 2
     }
 
     function updateInputRegion() {

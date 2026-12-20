@@ -88,6 +88,17 @@ pub async fn get(max_chars: usize) -> Result<Contents> {
     })
 }
 
+/// The highlighted text (the primary selection), if any is text.
+pub async fn primary_text(max_chars: usize) -> Result<Option<(String, usize)>> {
+    let bytes = paste(&["--primary", "--no-newline", "--type", "text"]).await?;
+    let text = String::from_utf8_lossy(&bytes);
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    let total_chars = text.chars().count();
+    Ok(Some((text.chars().take(max_chars).collect(), total_chars)))
+}
+
 /// A short description for status overviews.
 pub async fn preview() -> Result<String> {
     Ok(match get(160).await? {

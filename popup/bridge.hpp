@@ -1,7 +1,8 @@
 #pragma once
 
 // The popup is a pure view. The RECA daemon writes one JSON object per line
-// to stdin ({"state": …, "text": …, "handsFree": …} or {"level": 0.4}) and
+// to stdin ({"state": …, "text": …, "handsFree": …}, {"level": 0.4} or
+// {"activity": "web"}) and
 // reads {"event": "dismiss"} lines from stdout.
 
 #include <QObject>
@@ -18,6 +19,7 @@ class Bridge : public QObject {
     Q_PROPERTY(QString text READ text NOTIFY stateChanged)
     Q_PROPERTY(bool handsFree READ handsFree NOTIFY stateChanged)
     Q_PROPERTY(qreal level READ level NOTIFY levelChanged)
+    Q_PROPERTY(QString activity READ activity NOTIFY activityChanged)
 
 public:
     explicit Bridge(QObject* parent = nullptr);
@@ -26,6 +28,7 @@ public:
     QString text() const { return text_; }
     bool handsFree() const { return handsFree_; }
     qreal level() const { return level_; }
+    QString activity() const { return activity_; }
 
     void setWindow(QWindow* window) { window_ = window; }
 
@@ -37,6 +40,7 @@ public:
 signals:
     void stateChanged();
     void levelChanged();
+    void activityChanged();
 
 private:
     void readInput();
@@ -49,4 +53,5 @@ private:
     QString text_;
     bool handsFree_ = false;
     qreal level_ = 0;
+    QString activity_;
 };

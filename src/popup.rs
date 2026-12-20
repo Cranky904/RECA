@@ -52,6 +52,7 @@ impl View {
 enum Message {
     View(View),
     Level(f32),
+    Activity(&'static str),
 }
 
 #[derive(Clone)]
@@ -75,6 +76,11 @@ impl Popup {
 
     pub fn level(&self, level: f32) {
         let _ = self.messages.send(Message::Level(level));
+    }
+
+    /// The badge for the tool the agent is using ("" for none).
+    pub fn activity(&self, icon: &'static str) {
+        let _ = self.messages.send(Message::Activity(icon));
     }
 }
 
@@ -146,6 +152,7 @@ async fn run(
     dismissed: mpsc::UnboundedSender<()>,
 ) {
     let mut current = View::hidden();
+    let mut activity = "";
     let mut failures = 0u32;
     loop {
         let mut child: Child = match qt_command(&binary).spawn() {
@@ -169,6 +176,7 @@ async fn run(
         });
         // Restore what was on screen before a restart.
         let _ = send_view(&mut stdin, &current).await;
+        let _ = send_line(&mut stdin, &json!({"activity": activity})).await;
         let started = tokio::time::Instant::now();
 
         loop {
@@ -187,6 +195,10 @@ async fn run(
                             send_line(&mut stdin, &json!({"level": level})).await
                         }
                         Message::Level(_) => Ok(()),
+                        Message::Activity(icon) => {
+                            activity = icon;
+                            send_line(&mut stdin, &json!({"activity": icon})).await
+                        }
                     };
                     if written.is_err() {
                         break;

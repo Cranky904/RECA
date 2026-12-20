@@ -20,6 +20,7 @@ pub struct Config {
     pub computer: Computer,
     pub intuition: Intuition,
     pub sound: Sound,
+    pub context: RequestContext,
 }
 
 impl Default for Config {
@@ -32,6 +33,7 @@ impl Default for Config {
             computer: Computer::default(),
             intuition: Intuition::default(),
             sound: Sound::default(),
+            context: RequestContext::default(),
         }
     }
 }
@@ -124,6 +126,9 @@ pub struct Agent {
     pub fast_mode: bool,
     /// Claude Code permission mode, e.g. `bypassPermissions`, `acceptEdits`, `default`.
     pub permission_mode: String,
+    /// Ask in a panel before risky shell commands (permanent deletes, root,
+    /// power and session, killing processes, destructive git).
+    pub ask_before_risky: bool,
     /// The `claude` executable.
     pub claude_path: String,
     /// Start a fresh conversation after this long without requests, so old
@@ -138,6 +143,7 @@ impl Default for Agent {
             effort: "low".into(),
             fast_mode: false,
             permission_mode: "bypassPermissions".into(),
+            ask_before_risky: true,
             claude_path: "claude".into(),
             new_session_after_idle_minutes: 60,
         }
@@ -213,6 +219,25 @@ impl Default for Sound {
             chime_volume: 0.4,
             music_volume: 0.7,
             soundfont: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RequestContext {
+    /// Tell the agent which window was focused when you spoke.
+    pub window: bool,
+    /// Attach text highlighted at most this many seconds before you spoke.
+    /// 0 never attaches it.
+    pub selection_seconds: u64,
+}
+
+impl Default for RequestContext {
+    fn default() -> Self {
+        Self {
+            window: true,
+            selection_seconds: 120,
         }
     }
 }
@@ -404,6 +429,11 @@ effort = "low"
 fast_mode = false
 # bypassPermissions lets the agent act without asking. Safer: acceptEdits or default.
 permission_mode = "bypassPermissions"
+# Even so, ask in a panel before risky shell commands: permanent deletes,
+# sudo and other root commands, shutting down or logging out, killing
+# processes RECA didn't start, and destructive git (force-push, reset --hard,
+# clean, deleting branches). No answer within two minutes means no.
+ask_before_risky = true
 claude_path = "claude"
 # Start a fresh conversation after this many idle minutes (memory carries over). 0: never.
 new_session_after_idle_minutes = 60
@@ -433,6 +463,13 @@ chime_volume = 0.4
 music_volume = 0.7
 # A General MIDI soundfont (.sf2) for music. Empty: the one RECA was built with.
 soundfont = ""
+
+[context]
+# Spoken requests tell the agent which window was focused when you spoke.
+window = true
+# They also carry text you highlighted at most this many seconds before
+# speaking, so "translate this" just works. 0: never attach it.
+selection_seconds = 120
 "##;
 
 #[cfg(test)]

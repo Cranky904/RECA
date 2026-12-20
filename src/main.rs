@@ -1,10 +1,12 @@
 //! RECA: hold a key, speak, and Claude Code does it.
 
 mod agent;
+mod approval;
 mod audio;
 mod clipboard;
 mod computer;
 mod config;
+mod context;
 mod cursor;
 mod daemon;
 mod desktop;
@@ -19,6 +21,7 @@ mod popup;
 mod screenshot;
 mod sound;
 mod transcribe;
+mod usage;
 mod windows;
 
 use anyhow::{Context, Result};
@@ -85,6 +88,9 @@ enum Command {
     /// The MCP server Claude Code starts for RECA's tools (internal).
     #[command(hide = true)]
     Mcp,
+    /// Claude Code's hook that asks before risky shell commands (internal).
+    #[command(hide = true)]
+    Approve,
 }
 
 #[derive(Subcommand)]
@@ -145,6 +151,7 @@ async fn main() {
         Command::Screenshot { target, output } => take_screenshot(&target, &output).await,
         Command::Transcribe { file } => transcribe_file(&file).await,
         Command::Mcp => mcp::serve().await,
+        Command::Approve => approval::hook().await,
     };
     if let Err(error) = result {
         eprintln!("reca: {error:#}");

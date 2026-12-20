@@ -1,0 +1,244 @@
+//! What the user is looking at when they speak: the focused window and, if
+//! they highlighted something shortly before, the selected text. Spoken
+//! requests carry it, so "translate this" or "explain this error" work
+//! without a screenshot.
+//!
+//! The primary selection sticks around long after it was made, so RECA
+//! watches it change (`wl-paste --primary --watch`) and only attaches text
+//! selected within `[context] selection_seconds`.
+
+use crate::{clipboard, config, windows};
+use std::{
+    process::Stdio,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::Command,
+};
+
+/// Longer selections are cut here; the agent is told the full length.
+const MAX_SELECTION_CHARS: usize = 4000;
+const MAX_TITLE_CHARS: usize = 120;
+/// wl-paste reports the current selection as soon as it starts watching.
+const STARTUP_EVENT: Duration = Duration::from_secs(1);
+
+/// Windows whose selections never leave the machine (password managers and
+/// authentication prompts).
+const PRIVATE_CLASSES: [&str; 8] = [
+    "keepass",
+    "bitwarden",
+    "1password",
+    "proton.pass",
+    "pinentry",
+    "gcr-prompter",
+    "polkit",
+    "seahorse",
+];
+
+#[derive(Clone)]
+pub struct Watcher {
+    settings: Arc<Mutex<config::RequestContext>>,
+    selected_at: Arc<Mutex<Option<Instant>>>,
+}
+
+impl Watcher {
+    pub fn spawn(settings: config::RequestContext) -> Self {
+        let context = Self {
+            settings: Arc::new(Mutex::new(settings)),
+            selected_at: Arc::new(Mutex::new(None)),
+        };
+        tokio::spawn(watch(context.selected_at.clone()));
+        context
+    }
+
+    pub fn set_settings(&self, settings: config::RequestContext) {
+        if let Ok(mut current) = self.settings.lock() {
+            *current = settings;
+        }
+    }
+
+    /// The context block for a request spoken now, or `None` when there is
+    /// nothing worth attaching.
+    pub async fn capture(self) -> Option<String> {
+        let settings = self.settings.lock().ok()?.clone();
+        let max_age = Duration::from_secs(settings.selection_seconds);
+        let selection_age = self
+            .selected_at
+            .lock()
+            .ok()
+            .and_then(|at| *at)
+            .map(|at| at.elapsed())
+            .filter(|age| !max_age.is_zero() && *age <= max_age);
+        if !settings.window && selection_age.is_none() {
+            return None;
+        }
+
+        let window = tokio::task::spawn_blocking(|| windows::find("active").ok())
+            .await
+            .ok()
+            .flatten();
+        let class = window
+            .as_ref()
+            .and_then(|w| w["class"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+        let title = window
+            .as_ref()
+            .and_then(|w| w["title"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+
+        let selection = match selection_age {
+            Some(age) if !is_private(&class) => {
+                match clipboard::primary_text(MAX_SELECTION_CHARS).await {
+                    Ok(Some((text, total))) => Some((text, total, age)),
+                    Ok(None) => None,
+                    Err(error) => {
+                        if std::env::var_os("RECA_DEBUG").is_some() {
+                            eprintln!("reca: could not read the selection: {error:#}");
+                        }
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        let window = (settings.window && !class.is_empty()).then_some((class, title));
+        block(window, selection)
+    }
+}
+
+/// Formats the context block that follows the transcript.
+fn block(
+    window: Option<(String, String)>,
+    selection: Option<(String, usize, Duration)>,
+) -> Option<String> {
+    if window.is_none() && selection.is_none() {
+        return None;
+    }
+    let mut out = String::from("[Context]");
+    if let Some((class, title)) = window {
+        let title: String = title.chars().take(MAX_TITLE_CHARS).collect();
+        out.push_str(&format!(" Focused window: {class} {title:?}."));
+    }
+    if let Some((text, total, age)) = selection {
+        let cut = if total > text.chars().count() {
+            format!(", cut to the first {MAX_SELECTION_CHARS} of {total} characters")
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "\nSelected text (highlighted {} s ago{cut}):\n\"\"\"\n{text}\n\"\"\"",
+            age.as_secs()
+        ));
+    }
+    Some(out)
+}
+
+fn is_private(class: &str) -> bool {
+    let class = class.to_lowercase();
+    PRIVATE_CLASSES
+        .iter()
+        .any(|private| class.contains(private))
+}
+
+/// The request as the agent receives it: the transcript, then the context.
+pub fn compose(transcript: &str, context: Option<&str>) -> String {
+    match context {
+        Some(context) => format!("{transcript}\n\n{context}"),
+        None => transcript.to_owned(),
+    }
+}
+
+/// Records when the primary selection last changed, for as long as RECA
+/// runs. wl-paste runs `echo` on every change, so each output line is one.
+async fn watch(selected_at: Arc<Mutex<Option<Instant>>>) {
+    let mut failures = 0u32;
+    loop {
+        let started = Instant::now();
+        let child = Command::new("wl-paste")
+            .args(["--primary", "--watch", "echo"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn();
+        let mut child = match child {
+            Ok(child) => child,
+            Err(error) => {
+                eprintln!(
+                    "reca: can't watch the selection, so highlighted text won't be attached: \
+                     could not run wl-paste ({error})"
+                );
+                return;
+            }
+        };
+        if let Some(stdout) = child.stdout.take() {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(_)) = lines.next_line().await {
+                if started.elapsed() < STARTUP_EVENT {
+                    continue;
+                }
+                if let Ok(mut at) = selected_at.lock() {
+                    *at = Some(Instant::now());
+                }
+            }
+        }
+        let _ = child.wait().await;
+        if started.elapsed() > Duration::from_secs(60) {
+            failures = 0;
+        }
+        failures += 1;
+        if failures > 5 {
+            eprintln!(
+                "reca: wl-paste keeps stopping; highlighted text won't be attached to requests"
+            );
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(2 * failures as u64)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_name_the_window_and_quote_the_selection() {
+        assert_eq!(block(None, None), None);
+        assert_eq!(
+            block(Some(("kitty".into(), "fish ~/x".into())), None).unwrap(),
+            "[Context] Focused window: kitty \"fish ~/x\"."
+        );
+        let both = block(
+            Some(("firefox".into(), "Docs".into())),
+            Some(("hello".into(), 5, Duration::from_secs(7))),
+        )
+        .unwrap();
+        assert_eq!(
+            both,
+            "[Context] Focused window: firefox \"Docs\".\n\
+             Selected text (highlighted 7 s ago):\n\"\"\"\nhello\n\"\"\""
+        );
+        let cut = block(None, Some(("ab".into(), 9000, Duration::from_secs(1)))).unwrap();
+        assert!(cut.contains("cut to the first 4000 of 9000 characters"));
+    }
+
+    #[test]
+    fn password_managers_are_private() {
+        assert!(is_private("org.keepassxc.KeePassXC"));
+        assert!(is_private("Bitwarden"));
+        assert!(!is_private("kitty"));
+    }
+
+    #[test]
+    fn requests_put_the_transcript_first() {
+        assert_eq!(compose("translate this", None), "translate this");
+        assert_eq!(
+            compose("translate this", Some("[Context] x")),
+            "translate this\n\n[Context] x"
+        );
+    }
+}

@@ -2,6 +2,15 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.5 — 2026-12-20
+
+### Added
+
+- Spoken requests carry what you're looking at: the focused window and any text you highlighted in the last two minutes, so "translate this" or "explain this error" work without a screenshot. RECA watches the selection to know how recent it is, and never sends selections from password managers. New `[context]` settings: `window` and `selection_seconds`.
+- A small badge on the working circle's edge shows which tool the agent is using (web, shell, files, search, screenshot, mouse and keyboard, panels, windows, music, sound, clipboard, notifications, triggers, subagents, settings). It swaps with a quick cross-fade and lingers briefly so fast tools don't make it flicker.
+- Approval for risky shell commands, even with `bypassPermissions`: permanent deletes, root commands, shutting down or logging out, killing processes RECA didn't start, and destructive git wait for Allow or Deny in a panel showing the exact command. No answer within two minutes, closing the panel or cancelling the task means no, and the model is told not to work around a denial. `agent.ask_before_risky` turns it off.
+- A `usage` tool: the agent can tell you how much of your 5-hour and weekly Claude limits you've used and when they reset, from the report Claude Code sends with every request. It only checks when you ask.
+
 ## 2.4.2 — 2026-12-20
 
 ### Fixed
