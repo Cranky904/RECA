@@ -2,7 +2,7 @@
 
 **Really Efficient Conversational Agent**: a voice-summoned personal computer assistant for Linux (NixOS + Hyprland).
 
-Hold **Right Ctrl** and speak. A small frosted-glass squircle listens while you talk. When you let go, it folds into a circle with RECA's twinkling spark while your words are transcribed locally by Whisper and handed to the agent. The agent is **Claude Code** itself, running on your own Claude login. If it has something to say, the answer appears in the same bubble until you click it away.
+Hold **Right Ctrl** and speak. A small frosted-glass pill listens while you talk. When you let go, it folds into a circle with RECA's twinkling spark while your words are transcribed locally by Whisper and handed to the agent. The agent is **Claude Code** itself, running on your own Claude login. If it has something to say, the answer appears in the same bubble until you click it away.
 
 Release notes are in [`CHANGELOG.md`](CHANGELOG.md). RECA 1.x (the terminal chat app and `reca-bs`) is preserved at the `reca-1-tui-final` tag; [`keepsake.md`](keepsake.md) lists what is worth reviving from it.
 

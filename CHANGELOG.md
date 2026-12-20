@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.5.2 — 2026-12-20
+
+### Changed
+
+- The listening box is a true pill too, matching the reply bubble.
+
 ## 2.5.1 — 2026-12-20
 
 ### Changed

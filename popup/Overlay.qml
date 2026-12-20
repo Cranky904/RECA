@@ -1,7 +1,7 @@
 import QtQuick
 import QtQuick.Effects
 
-// RECA's popup. Listening: a frosted squircle with a live waveform.
+// RECA's popup. Listening: a frosted pill with a live waveform.
 // Working (transcribing or thinking): it folds into a circle with RECA's
 // twinkling spark. Reply/error: the glass widens into a pill holding the message
 // until it is clicked away; long ones stop growing and scroll with the wheel.
@@ -67,12 +67,12 @@ Window {
         height: targetHeight
         x: Math.round((root.width - width) / 2)
         y: root.height - height - 8
-        // Listening: a squircle (superellipse ends, flatter than a pill).
-        // Replies: a true pill with round ends. Tall ones cap the radius so
-        // the curve never clips the text (inset 20 by 14) or the scroll thumb.
+        // A true pill with round ends (and a circle while working). Tall
+        // replies cap the radius so the curve never clips the text (inset 20
+        // by 14) or the scroll thumb.
         radius: root.speaking ? Math.min(targetHeight / 2, root.overflowing ? 32 : 54)
                               : targetHeight / 2
-        exponent: root.listening ? 3.2 : 2
+        exponent: 2
         edge: root.listening && root.bridge.handsFree ? Qt.rgba(0.36, 0.58, 0.97, 0.9)
             : hover.hovered && root.speaking ? Qt.rgba(1, 1, 1, 0.32)
             : Qt.rgba(1, 1, 1, 0.14)
@@ -85,7 +85,6 @@ Window {
         Behavior on targetWidth { NumberAnimation { duration: 300; easing.type: Easing.OutCubic } }
         Behavior on targetHeight { NumberAnimation { duration: 300; easing.type: Easing.OutCubic } }
         Behavior on radius { NumberAnimation { duration: 300; easing.type: Easing.OutCubic } }
-        Behavior on exponent { NumberAnimation { duration: 340; easing.type: Easing.InOutSine } }
         Behavior on opacity { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
         Behavior on scale { NumberAnimation { duration: 260; easing.type: Easing.OutBack } }
         Behavior on edge { ColorAnimation { duration: 160 } }
