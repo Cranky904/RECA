@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.4.1 — 2026-12-20
+
+### Fixed
+
+- Scrolling a long reply works: resetting the scroll position for a new reply no longer disconnects the wheel from the text.
+
 ## 2.4 — 2026-12-20
 
 ### Added

@@ -916,7 +916,7 @@ checksum = "dc33ff2d4973d518d823d61aa239014831e521c75da58e3df4840d3f47749d09"
 
 [[package]]
 name = "reca"
-version = "2.4.0"
+version = "2.4.1"
 dependencies = [
  "anyhow",
  "base64",
