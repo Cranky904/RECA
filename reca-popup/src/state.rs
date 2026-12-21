@@ -279,6 +279,9 @@ pub struct PopupState {
     pub work_opacity: f32,
     pub reply_opacity: f32,
 
+    /// Whether the layer surface is mapped (tracked on the event thread).
+    pub surface_shown: bool,
+
     pub now: f64,
     pub last_tick: Option<f64>,
     pub work_started: f64,
@@ -327,6 +330,8 @@ impl PopupState {
             listen_opacity: 0.0,
             work_opacity: 0.0,
             reply_opacity: 0.0,
+            // Unknown at startup: the first sync unmaps it explicitly.
+            surface_shown: true,
             now: 0.0,
             last_tick: None,
             work_started: 0.0,

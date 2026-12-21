@@ -10,7 +10,7 @@ mod state;
 mod styles;
 
 use std::io::{BufRead, Write};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use rune::{
@@ -70,15 +70,26 @@ fn parse_args() -> CliArgs {
 }
 
 fn poll(s: &mut PopupState, now: f64, _tx: &mut Tx) -> bool {
-    let was_visible = s.is_visually_visible();
     let keep_going = s.tick(now);
-    let now_visible = s.is_visually_visible();
-    if was_visible && !now_visible {
-        if let Some(handle) = OVERLAY_HANDLE.get() {
+    // Unmapped once the fade-out ends.
+    if let Some(handle) = OVERLAY_HANDLE.get() {
+        sync_surface(s, handle);
+    }
+    keep_going
+}
+
+/// Maps the layer surface while there is something to show and unmaps it
+/// once the glass has faded out. Runs on the event thread only.
+fn sync_surface(s: &mut PopupState, handle: &OverlayHandle<PopupState>) {
+    let want = s.mode.is_shown() || s.is_visually_visible();
+    if want != s.surface_shown {
+        s.surface_shown = want;
+        if want {
+            handle.show();
+        } else {
             handle.hide();
         }
     }
-    keep_going
 }
 
 fn build_glass_uniforms(s: &PopupState) -> ShaderUniforms {
@@ -491,8 +502,6 @@ fn main() {
         let _ = OVERLAY_HANDLE.set(overlay.clone());
 
         let app_handle = app.handle();
-        let shown = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let shown_reader = shown.clone();
         std::thread::spawn(move || {
             let stdin = std::io::stdin();
             let mut reader = std::io::BufReader::new(stdin.lock());
@@ -512,25 +521,17 @@ fn main() {
                         let Some(msg) = Incoming::parse_line(trimmed) else {
                             continue;
                         };
-                        let should_show = match &msg {
-                            Incoming::State { mode, .. } => Some(mode.is_shown()),
-                            _ => None,
-                        };
+                        let is_state = matches!(msg, Incoming::State { .. });
+                        let handle = overlay.clone();
+                        // Showing and hiding happen on the event thread, in
+                        // order with `poll`'s hide after a fade-out; deciding
+                        // here could let a late hide win over a new state.
                         overlay.update(move |s, _tx| {
                             s.apply(msg);
+                            if is_state {
+                                sync_surface(s, &handle);
+                            }
                         });
-                        if let Some(want_show) = should_show {
-                            let was_shown =
-                                shown_reader.swap(want_show, std::sync::atomic::Ordering::AcqRel);
-                            if want_show && !was_shown {
-                                overlay.show();
-                            }
-                            // Hiding happens in `poll` once `glass_opacity` fades out,
-                            // or immediately if the overlay wasn't visible.
-                            if !want_show && !was_shown {
-                                overlay.hide();
-                            }
-                        }
                     }
                 }
             }

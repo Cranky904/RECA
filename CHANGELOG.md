@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.7.8 — 2026-12-21
+
+### Fixed
+
+- The popup decides when to map and unmap its layer surface on its event thread, in order with the fade-out. Before, a state arriving just as a dismissed bubble finished fading (pressing the hotkey right after clicking a reply away) could be hidden by the late unmap and stay invisible for the whole recording.
+
 ## 2.7.7 — 2026-12-21
 
 ### Fixed
