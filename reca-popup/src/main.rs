@@ -4,6 +4,7 @@
 //! writes `{"event":"dismiss"}\n` to stdout when the user clicks a reply.
 
 mod glyphs;
+mod outputs;
 #[cfg(feature = "preview")]
 mod preview;
 mod state;
@@ -15,9 +16,9 @@ use std::time::Duration;
 
 use rune::{
     Align, App, AppSpec, Color, Cursor, Cx, DisplayTarget, El, ElementShader, ExclusiveZone,
-    Family, KeyPolicy, LoopSpec, OverlayHandle, OverlayInput, OverlayOptions, OverlaySpec,
-    RunOptions, ScreenEdge, ScrollPos, ScrollSpec, ShaderSpec, ShaderStatus, ShaderUniforms,
-    TextStyle, Tx, WaylandLayer, WindowSpec, canvas, col, el, row, text,
+    Family, KeyPolicy, LoopSpec, NativeDisplayId, OverlayHandle, OverlayInput, OverlayOptions,
+    OverlaySpec, RunOptions, ScreenEdge, ScrollPos, ScrollSpec, ShaderSpec, ShaderStatus,
+    ShaderUniforms, TextStyle, Tx, WaylandLayer, WindowSpec, canvas, col, el, row, text,
 };
 
 use state::{Incoming, MAX_TEXT_W, Mode, PopupState, SURFACE_H, SURFACE_W, WAVEFORM_BARS};
@@ -85,6 +86,11 @@ fn sync_surface(s: &mut PopupState, handle: &OverlayHandle<PopupState>) {
     if want != s.surface_shown {
         s.surface_shown = want;
         if want {
+            // Each show maps a fresh surface on Wayland, so it can land on
+            // the monitor the user is working on.
+            if let Some(global) = s.output {
+                handle.set_display(DisplayTarget::Native(NativeDisplayId::Wayland(global)));
+            }
             handle.show();
         } else {
             handle.hide();
@@ -522,12 +528,23 @@ fn main() {
                             continue;
                         };
                         let is_state = matches!(msg, Incoming::State { .. });
+                        // Looked up here, off the event thread.
+                        let output = match &msg {
+                            Incoming::State {
+                                monitor: Some(name),
+                                ..
+                            } => outputs::global_for(name),
+                            _ => None,
+                        };
                         let handle = overlay.clone();
                         // Showing and hiding happen on the event thread, in
                         // order with `poll`'s hide after a fade-out; deciding
                         // here could let a late hide win over a new state.
                         overlay.update(move |s, _tx| {
                             s.apply(msg);
+                            if output.is_some() {
+                                s.output = output;
+                            }
                             if is_state {
                                 sync_surface(s, &handle);
                             }
@@ -559,6 +576,11 @@ mod tests {
                 ..
             }
         ));
+        let shown = Incoming::parse_line(r#"{"state":"reply","text":"hi","monitor":"DP-4"}"#);
+        assert!(matches!(
+            shown,
+            Some(Incoming::State { monitor: Some(ref name), .. }) if name == "DP-4"
+        ));
         let l = Incoming::parse_line(r#"{"level":0.75}"#).unwrap();
         assert!(matches!(l, Incoming::Level(v) if (v - 0.75).abs() < 0.001));
         let a = Incoming::parse_line(r#"{"activity":"web"}"#).unwrap();
@@ -572,6 +594,7 @@ mod tests {
             mode: Mode::Listening,
             text: String::new(),
             hands_free: true,
+            monitor: None,
         });
         state.apply(Incoming::Level(0.65));
         let mut rt = rune::Runtime::new(
@@ -599,6 +622,7 @@ mod tests {
                 mode: Mode::Working,
                 text: String::new(),
                 hands_free: false,
+                monitor: None,
             });
             s.apply(Incoming::Activity("web".into()));
         });
@@ -625,6 +649,7 @@ mod tests {
                 mode: Mode::Reply,
                 text: "Done. Opened Firefox on workspace 2.".into(),
                 hands_free: false,
+                monitor: None,
             });
         });
         for _ in 0..30 {

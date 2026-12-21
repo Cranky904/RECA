@@ -203,7 +203,12 @@ async fn run(
             }
         });
         // Restore what was on screen before a restart.
-        let _ = send_view(&mut stdin, &current).await;
+        let monitor = if current.mode == Mode::Hidden {
+            None
+        } else {
+            focused_monitor().await
+        };
+        let _ = send_view(&mut stdin, &current, monitor).await;
         let _ = send_line(&mut stdin, &json!({"activity": activity})).await;
         let started = tokio::time::Instant::now();
         let mut restyled = false;
@@ -217,8 +222,14 @@ async fn run(
                     };
                     let written = match message {
                         Message::View(view) => {
+                            // Appearing: on the monitor the user is working on.
+                            let monitor = if current.mode == Mode::Hidden && view.mode != Mode::Hidden {
+                                focused_monitor().await
+                            } else {
+                                None
+                            };
                             current = view;
-                            send_view(&mut stdin, &current).await
+                            send_view(&mut stdin, &current, monitor).await
                         }
                         Message::Level(level) if current.mode == Mode::Listening => {
                             send_line(&mut stdin, &json!({"level": level})).await
@@ -261,12 +272,36 @@ async fn run(
     }
 }
 
-async fn send_view(stdin: &mut ChildStdin, view: &View) -> std::io::Result<()> {
-    send_line(
-        stdin,
-        &json!({"state": view.mode.name(), "text": view.text, "handsFree": view.hands_free}),
-    )
+async fn send_view(
+    stdin: &mut ChildStdin,
+    view: &View,
+    monitor: Option<String>,
+) -> std::io::Result<()> {
+    let mut message =
+        json!({"state": view.mode.name(), "text": view.text, "handsFree": view.hands_free});
+    if let Some(monitor) = monitor {
+        message["monitor"] = json!(monitor);
+    }
+    send_line(stdin, &message).await
+}
+
+/// Hyprland's focused monitor (connector name), where the popup should
+/// appear. `None` elsewhere, and the popup keeps its default output.
+async fn focused_monitor() -> Option<String> {
+    std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
+    tokio::task::spawn_blocking(|| {
+        let reply = crate::input::hyprland_request("j/monitors").ok()?;
+        let monitors: serde_json::Value = serde_json::from_str(&reply).ok()?;
+        monitors
+            .as_array()?
+            .iter()
+            .find(|monitor| monitor["focused"].as_bool() == Some(true))?["name"]
+            .as_str()
+            .map(str::to_owned)
+    })
     .await
+    .ok()
+    .flatten()
 }
 
 async fn send_line(stdin: &mut ChildStdin, value: &serde_json::Value) -> std::io::Result<()> {

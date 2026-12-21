@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.7.9 — 2026-12-21
+
+### Fixed
+
+- The popup appears on the monitor you're working on again (Hyprland's focused monitor), as the Qt popup did. Since the move to Rune it always used the primary display. The daemon names the focused monitor when the popup appears, and the popup finds that output by its connector name.
+
 ## 2.7.8 — 2026-12-21
 
 ### Fixed

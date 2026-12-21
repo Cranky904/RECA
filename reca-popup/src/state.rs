@@ -47,6 +47,8 @@ pub enum Incoming {
         mode: Mode,
         text: String,
         hands_free: bool,
+        /// The focused monitor's connector name, for showing up there.
+        monitor: Option<String>,
     },
     Level(f32),
     Activity(String),
@@ -72,10 +74,16 @@ impl Incoming {
                 .get("handsFree")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let monitor = obj
+                .get("monitor")
+                .and_then(|v| v.as_str())
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned);
             return Some(Self::State {
                 mode: Mode::from_str(state),
                 text,
                 hands_free,
+                monitor,
             });
         }
         None
@@ -281,6 +289,8 @@ pub struct PopupState {
 
     /// Whether the layer surface is mapped (tracked on the event thread).
     pub surface_shown: bool,
+    /// The Wayland output (registry-global name) to map on next time.
+    pub output: Option<u32>,
 
     pub now: f64,
     pub last_tick: Option<f64>,
@@ -332,6 +342,7 @@ impl PopupState {
             reply_opacity: 0.0,
             // Unknown at startup: the first sync unmaps it explicitly.
             surface_shown: true,
+            output: None,
             now: 0.0,
             last_tick: None,
             work_started: 0.0,
@@ -345,6 +356,7 @@ impl PopupState {
                 mode,
                 text,
                 hands_free,
+                monitor: _,
             } => {
                 let prev_mode = self.mode;
                 // Words only change for a new reply; the old ones fade out

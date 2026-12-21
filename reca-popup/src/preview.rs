@@ -31,6 +31,7 @@ fn show(s: &mut PopupState, mode: Mode, text: &str, hands_free: bool) {
         mode,
         text: text.into(),
         hands_free,
+        monitor: None,
     });
 }
 
