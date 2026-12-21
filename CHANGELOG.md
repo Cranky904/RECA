@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.7.16 — 2026-12-21
+
+### Changed
+
+- When you start speaking on another monitor while a reply still waits on the first one, the popup moves over to you instead of listening on the other screen.
+
 ## 2.7.15 — 2026-12-21
 
 ### Changed

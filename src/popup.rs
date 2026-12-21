@@ -195,10 +195,14 @@ async fn run(
                             };
                             let written = match message {
                                 Message::View(view) => {
-                                    // Appearing: on the monitor the user is working on.
-                                    let monitor = if current.mode == Mode::Hidden
-                                        && view.mode != Mode::Hidden
-                                    {
+                                    // On the monitor the user is working on: when
+                                    // it appears, and when they start speaking (a
+                                    // reply may still be waiting on another one).
+                                    let appearing =
+                                        current.mode == Mode::Hidden && view.mode != Mode::Hidden;
+                                    let speaking = current.mode != Mode::Listening
+                                        && view.mode == Mode::Listening;
+                                    let monitor = if appearing || speaking {
                                         focused_monitor().await
                                     } else {
                                         None

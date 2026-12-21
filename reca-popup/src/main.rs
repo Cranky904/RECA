@@ -646,8 +646,17 @@ fn main() {
                         // here could let a late hide win over a new state.
                         overlay.update(move |s, _tx| {
                             s.apply(msg);
-                            if output.is_some() {
-                                s.output = output;
+                            if let Some(global) = output
+                                && s.output != Some(global)
+                            {
+                                s.output = Some(global);
+                                // Already on screen elsewhere (a reply waits
+                                // there until clicked): follow the user over.
+                                if s.surface_shown {
+                                    handle.set_display(DisplayTarget::Native(
+                                        NativeDisplayId::Wayland(global),
+                                    ));
+                                }
                             }
                             if is_state {
                                 sync_surface(s, &handle);
