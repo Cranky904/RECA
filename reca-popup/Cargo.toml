@@ -1,6 +1,6 @@
 [package]
 name = "reca-popup"
-version = "2.7.3"
+version = "2.7.4"
 description = "Rune GPU-rendered Wayland layer-shell popup for RECA"
 license = "MIT"
 edition = "2024"
@@ -21,6 +21,11 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "ec0f3e3860c2173ff3ccb
     "json",
 ] }
 serde_json = "1.0.157"
+
+[features]
+# Offscreen previews for development (`RECA_POPUP_PREVIEW=1 reca-popup --snap …`).
+# Build it into its own target dir so the shipped popup stays lean.
+preview = ["rune/tooling"]
 
 [dev-dependencies]
 rune-paint = { git = "https://github.com/anomalyco/rune", rev = "ec0f3e3860c2173ff3ccba5252c31725f17052fa" }

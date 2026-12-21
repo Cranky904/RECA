@@ -17,6 +17,7 @@
 //   16..19 : edge_rgba (sRGB)
 //   20..23 : accent_rgb, decor_kind (0..11)
 //   24..27 : has_shadow, has_band, force_edge, voice_glow
+//   28     : opacity (the whole glass fades in and out with the popup)
 
 const PI: f32 = 3.14159265359;
 const TAU: f32 = 6.28318530718;
@@ -305,6 +306,7 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
     let has_band = rune_param(25u);
     let force_edge = rune_param(26u);
     let voice_glow = rune_param(27u);
+    let opacity = clamp(rune_param(28u), 0.0, 1.0);
 
     let p = in.uv * u_rune.size;
     let center = u_rune.size * 0.5;
@@ -401,5 +403,5 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
         out = over_srgb(out, glass.rgb, glass.a * inside);
     }
 
-    return rune_from_srgb(out);
+    return rune_from_srgb(vec4<f32>(out.rgb, out.a * opacity));
 }

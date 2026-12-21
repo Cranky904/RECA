@@ -4,6 +4,8 @@
 //! writes `{"event":"dismiss"}\n` to stdout when the user clicks a reply.
 
 mod glyphs;
+#[cfg(feature = "preview")]
+mod preview;
 mod state;
 mod styles;
 
@@ -14,8 +16,8 @@ use std::time::Duration;
 use rune::{
     Align, App, AppSpec, Color, Cursor, Cx, DisplayTarget, El, ElementShader, ExclusiveZone,
     Family, KeyPolicy, LoopSpec, OverlayHandle, OverlayInput, OverlayOptions, OverlaySpec,
-    RunOptions, ScreenEdge, ScrollSpec, ShaderSpec, ShaderUniforms, TextStyle, Tx, WaylandLayer,
-    WindowSpec, canvas, col, el, row, text,
+    RunOptions, ScreenEdge, ScrollSpec, ShaderSpec, ShaderStatus, ShaderUniforms, TextStyle, Tx,
+    WaylandLayer, WindowSpec, canvas, col, el, row, text,
 };
 
 use state::{Incoming, Mode, PopupState, SURFACE_H, SURFACE_W, WAVEFORM_BARS};
@@ -86,16 +88,12 @@ fn build_glass_uniforms(s: &PopupState) -> ShaderUniforms {
     let resting_edge = [1.0, 1.0, 1.0, s.style.rim_alpha];
 
     let (edge_col, edge_w, force_edge) = if s.mode == Mode::Listening {
-        let base = if s.hands_free {
-            let c = light_rgb(s.accent_rgb, 0.17);
-            [c[0], c[1], c[2], 0.90]
-        } else {
-            resting_edge
-        };
+        let hf = light_rgb(s.accent_rgb, 0.17);
+        let base = mix_rgba(resting_edge, [hf[0], hf[1], hf[2], 0.90], s.hands_free_edge);
         let glow_c = light_rgb(s.accent_rgb, 0.28);
         let edge = mix_rgba(base, [glow_c[0], glow_c[1], glow_c[2], 1.0], s.voice.glow);
-        let ew = (if s.hands_free { 1.5_f32 } else { 1.0 }).max(1.0 + 0.5 * s.voice.glow);
-        let force = s.hands_free || s.voice.glow > 0.01;
+        let ew = (1.0 + 0.5 * s.hands_free_edge).max(1.0 + 0.5 * s.voice.glow);
+        let force = s.hands_free_edge > 0.01 || s.voice.glow > 0.01;
         (edge, ew, if force { 1.0 } else { 0.0 })
     } else if s.hovered && s.mode.is_speaking() {
         ([1.0, 1.0, 1.0, 0.32], 1.0, 1.0)
@@ -126,9 +124,11 @@ fn build_glass_uniforms(s: &PopupState) -> ShaderUniforms {
             force_edge,
             s.voice.glow * s.glass_opacity,
         ])
+        // `dim` doesn't reach custom shaders, so the glass fades itself.
+        .vec4([s.glass_opacity, 0.0, 0.0, 0.0])
 }
 
-fn listening_content(s: &PopupState, ink: Color, accent: Color) -> El {
+fn listening_content(s: &PopupState, ink: Color, accent: Color, visibility: f32) -> El {
     let dot_scale = 1.0 + s.smooth_level * 0.7;
     let dot_size = 9.0 * dot_scale;
     let dot = row().key("listen-dot-box").size(16.0, 26.0).center().child(
@@ -161,12 +161,13 @@ fn listening_content(s: &PopupState, ink: Color, accent: Color) -> El {
         .size(s.pill_w, s.pill_h)
         .center()
         .gap(12.0)
-        .dim(s.listen_opacity)
         .child(dot)
         .child(waveform)
+        // `dim` reaches only the children added before it.
+        .dim(visibility)
 }
 
-fn working_content(s: &PopupState, accent: Color, glow_col: Color) -> El {
+fn working_content(s: &PopupState, accent: Color, glow_col: Color, visibility: f32) -> El {
     let (big_scale, big_rot, small_scale, small_op, glow_op) = s.spark_frame();
     let unit = 40.0 / 330.0;
 
@@ -210,10 +211,10 @@ fn working_content(s: &PopupState, accent: Color, glow_col: Color) -> El {
         .key("spark-glow")
         .absolute(0.0, 0.0)
         .size(40.0, 40.0)
-        .dim(0.65 * glow_op)
         .blur(6.5)
         .child(glow_big)
-        .child(glow_small);
+        .child(glow_small)
+        .dim(0.65 * glow_op);
 
     let spark = el()
         .key("spark")
@@ -227,13 +228,13 @@ fn working_content(s: &PopupState, accent: Color, glow_col: Color) -> El {
         .absolute(0.0, 0.0)
         .size(s.pill_w, s.pill_h)
         .center()
-        .dim(s.work_opacity)
         .scale(0.6 + 0.4 * s.work_opacity)
         .child(spark)
+        .dim(visibility)
 }
 
-fn reply_content(s: &PopupState, ink: Color, warning: Color) -> El {
-    let text_color = if s.mode == Mode::Error { warning } else { ink };
+fn reply_content(s: &PopupState, ink: Color, warning: Color, visibility: f32) -> El {
+    let text_color = if s.text_is_error { warning } else { ink };
     let align = if s.single_line {
         Align::Center
     } else {
@@ -268,8 +269,8 @@ fn reply_content(s: &PopupState, ink: Color, warning: Color) -> El {
         .absolute(0.0, 0.0)
         .size(s.pill_w, s.pill_h)
         .center()
-        .dim(s.reply_opacity)
         .child(scroller)
+        .dim(visibility)
 }
 
 fn badge_view(s: &PopupState, pill_x: f32, pill_y: f32) -> Option<El> {
@@ -290,18 +291,18 @@ fn badge_view(s: &PopupState, pill_x: f32, pill_y: f32) -> Option<El> {
             .center()
             .fill(srgb_color([0.07, 0.08, 0.11], 0.90))
             .border(1.0, Color::WHITE.alpha(0.18))
-            .dim(s.badge.opacity)
             .scale(s.badge.scale)
             .child(
                 canvas(shape)
                     .key("tool-badge-glyph")
                     .size(13.0, 13.0)
                     .dim(s.badge.glyph_opacity),
-            ),
+            )
+            .dim(s.badge.opacity),
     )
 }
 
-pub fn view(s: &PopupState, _cx: &mut Cx<PopupState>) -> El {
+pub fn view(s: &PopupState, cx: &mut Cx<PopupState>) -> El {
     let mut root = el().key("root").w_full().h_full();
     if !s.is_visually_visible() {
         return root;
@@ -326,7 +327,6 @@ pub fn view(s: &PopupState, _cx: &mut Cx<PopupState>) -> El {
         .key("glass-shader")
         .absolute(pill_x - HALO_PAD, pill_y - HALO_PAD)
         .size(s.pill_w + HALO_PAD * 2.0, s.pill_h + HALO_PAD * 2.0)
-        .dim(s.glass_opacity)
         .scale(s.glass_scale)
         .shader(shader);
 
@@ -337,7 +337,6 @@ pub fn view(s: &PopupState, _cx: &mut Cx<PopupState>) -> El {
         .size(s.pill_w, s.pill_h)
         .radius(s.pill_r)
         .clip_rounded(s.pill_r)
-        .dim(s.glass_opacity)
         .scale(s.glass_scale);
 
     if s.mode.is_speaking() && s.mode.is_shown() {
@@ -353,17 +352,27 @@ pub fn view(s: &PopupState, _cx: &mut Cx<PopupState>) -> El {
             });
     }
 
+    // A freshly started popup compiles the glass shader in the background;
+    // until then the content waits, so words never float without their glass.
+    // (Headless previews never report shaders ready.)
+    let glass_pending =
+        !cfg!(feature = "preview") && cx.shader_status(glass_shader()) == ShaderStatus::Pending;
+    let (listen, work, reply) = if glass_pending {
+        (0.0, 0.0, 0.0)
+    } else {
+        s.layer_visibility()
+    };
     if s.listen_opacity > 0.01 {
-        pill = pill.child(listening_content(s, ink, accent));
+        pill = pill.child(listening_content(s, ink, accent, listen));
     }
     if s.work_opacity > 0.01 {
-        pill = pill.child(working_content(s, accent, glow_col));
+        pill = pill.child(working_content(s, accent, glow_col, work));
     }
     if s.reply_opacity > 0.01 {
-        pill = pill.child(reply_content(s, ink, warning));
+        pill = pill.child(reply_content(s, ink, warning, reply));
     }
 
-    root = root.child(glass_bg).child(pill);
+    root = root.child(glass_bg).child(pill.dim(s.glass_opacity));
 
     if let Some(badge) = badge_view(s, pill_x, pill_y) {
         root = root.child(badge);
@@ -383,6 +392,11 @@ pub fn view(s: &PopupState, _cx: &mut Cx<PopupState>) -> El {
 }
 
 fn main() {
+    #[cfg(feature = "preview")]
+    if preview::requested() {
+        preview::run();
+        return;
+    }
     let cli = parse_args();
     // Hyprland's blur rule matches the "reca" namespace; the clear style
     // stays unblurred by using "reca-clear".

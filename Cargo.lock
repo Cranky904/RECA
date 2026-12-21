@@ -936,7 +936,7 @@ checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 
 [[package]]
 name = "reca"
-version = "2.7.3"
+version = "2.7.4"
 dependencies = [
  "anyhow",
  "base64",
@@ -959,7 +959,7 @@ dependencies = [
 
 [[package]]
 name = "reca-popup"
-version = "2.7.3"
+version = "2.7.4"
 dependencies = [
  "rune",
  "rune-paint",
@@ -1123,6 +1123,7 @@ dependencies = [
  "rune-image",
  "rune-json",
  "rune-motion",
+ "rune-preview",
  "rune-runtime",
  "rune-runtime-a11y",
  "rune-runtime-paint",
@@ -1324,6 +1325,15 @@ dependencies = [
  "rune-core",
  "rune-motion",
  "rune-paint",
+]
+
+[[package]]
+name = "rune-preview"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=ec0f3e3860c2173ff3ccba5252c31725f17052fa#ec0f3e3860c2173ff3ccba5252c31725f17052fa"
+dependencies = [
+ "libc",
+ "rune-json",
 ]
 
 [[package]]

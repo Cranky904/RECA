@@ -239,8 +239,13 @@ pub struct PopupState {
 
     pub mode: Mode,
     pub text: String,
+    /// The words on show are an error (drawn in the warning colour), kept
+    /// while they fade out into another state.
+    pub text_is_error: bool,
     pub text_generation: u64,
     pub hands_free: bool,
+    /// The hands-free edge, eased in and out (0–1).
+    pub hands_free_edge: f32,
     pub hovered: bool,
 
     pub level: f32,
@@ -282,8 +287,10 @@ impl PopupState {
             accent_rgb,
             mode: Mode::Hidden,
             text: String::new(),
+            text_is_error: false,
             text_generation: 0,
             hands_free: false,
+            hands_free_edge: 0.0,
             hovered: false,
             level: 0.0,
             smooth_level: 0.0,
@@ -322,9 +329,16 @@ impl PopupState {
                 hands_free,
             } => {
                 let prev_mode = self.mode;
-                let text_changed = self.text != text;
+                // Words only change for a new reply; the old ones fade out
+                // with the glass or cross-fade into the next state.
+                let text_changed = mode.is_speaking() && self.text != text;
                 self.mode = mode;
-                self.text = text;
+                if text_changed {
+                    self.text = text;
+                }
+                if mode.is_speaking() {
+                    self.text_is_error = mode == Mode::Error;
+                }
                 self.hands_free = hands_free;
                 if text_changed {
                     self.text_generation = self.text_generation.wrapping_add(1);
@@ -349,6 +363,10 @@ impl PopupState {
                     self.pill_w = tw;
                     self.pill_h = th;
                     self.pill_r = tr;
+                    // What faded out with the glass last time stays gone.
+                    self.listen_opacity = 0.0;
+                    self.work_opacity = 0.0;
+                    self.reply_opacity = 0.0;
                 }
                 true
             }
@@ -440,6 +458,41 @@ impl PopupState {
         }
     }
 
+    /// How well the pill already fits the current mode's content (0–1).
+    /// Content that needs the room (the waveform, reply text) waits for the
+    /// pill to grow most of the way before it fades in, instead of showing
+    /// up clipped while the shape morphs.
+    pub fn content_fit(&self) -> f32 {
+        if !self.mode.is_shown() {
+            return 1.0;
+        }
+        let (tw, th, _) = self.target_pill();
+        let short = (tw - self.pill_w).max(th - self.pill_h).max(0.0);
+        let k = (1.0 - short / 56.0).clamp(0.0, 1.0);
+        k * k * (3.0 - 2.0 * k)
+    }
+
+    /// How visible the listening, working and reply layers are right now.
+    /// The layer of the current mode waits for the outgoing one to fade
+    /// (and for the pill to make room) so two never sit on top of each other.
+    pub fn layer_visibility(&self) -> (f32, f32, f32) {
+        let fit = self.content_fit();
+        let listen = self.listen_opacity;
+        let work = self.work_opacity;
+        let reply = self.reply_opacity;
+        // The incoming layer starts once the outgoing one is mostly gone.
+        let after = |outgoing: f32| {
+            let k = (1.0 - outgoing / 0.4).clamp(0.0, 1.0);
+            k * k
+        };
+        match self.mode {
+            Mode::Listening => (listen * fit * after(work.max(reply)), work, reply),
+            Mode::Working => (listen, work * after(listen.max(reply)), reply),
+            Mode::Reply | Mode::Error => (listen, work, reply * fit * after(listen.max(work))),
+            Mode::Hidden => (listen, work, reply),
+        }
+    }
+
     pub fn is_visually_visible(&self) -> bool {
         self.mode.is_shown() || self.glass_opacity > 0.01
     }
@@ -454,10 +507,13 @@ impl PopupState {
         self.last_tick = Some(now);
 
         let mut moving = false;
-        let (tw, th, tr) = self.target_pill();
-        moving |= step_exp(&mut self.pill_w, tw, 0.09, dt);
-        moving |= step_exp(&mut self.pill_h, th, 0.09, dt);
-        moving |= step_exp(&mut self.pill_r, tr, 0.09, dt);
+        // A hiding popup keeps its shape while it fades out.
+        if self.mode.is_shown() {
+            let (tw, th, tr) = self.target_pill();
+            moving |= step_exp(&mut self.pill_w, tw, 0.09, dt);
+            moving |= step_exp(&mut self.pill_h, th, 0.09, dt);
+            moving |= step_exp(&mut self.pill_r, tr, 0.09, dt);
+        }
 
         let shown = self.mode.is_shown();
         moving |= step_exp(
@@ -473,42 +529,55 @@ impl PopupState {
             dt,
         );
 
-        moving |= step_exp(
-            &mut self.listen_opacity,
-            if self.mode == Mode::Listening {
-                1.0
-            } else {
-                0.0
-            },
-            if self.mode == Mode::Listening {
-                0.07
-            } else {
-                0.03
-            },
-            dt,
-        );
-        moving |= step_exp(
-            &mut self.work_opacity,
-            if self.mode == Mode::Working { 1.0 } else { 0.0 },
-            if self.mode == Mode::Working {
-                0.08
-            } else {
-                0.04
-            },
-            dt,
-        );
-        moving |= step_exp(
-            &mut self.reply_opacity,
-            if self.mode.is_speaking() { 1.0 } else { 0.0 },
-            if self.mode.is_speaking() { 0.075 } else { 0.03 },
-            dt,
-        );
+        // Hiding fades the content out together with the glass.
+        if shown {
+            moving |= step_exp(
+                &mut self.listen_opacity,
+                if self.mode == Mode::Listening {
+                    1.0
+                } else {
+                    0.0
+                },
+                if self.mode == Mode::Listening {
+                    0.07
+                } else {
+                    0.03
+                },
+                dt,
+            );
+            moving |= step_exp(
+                &mut self.work_opacity,
+                if self.mode == Mode::Working { 1.0 } else { 0.0 },
+                if self.mode == Mode::Working {
+                    0.08
+                } else {
+                    0.04
+                },
+                dt,
+            );
+            moving |= step_exp(
+                &mut self.reply_opacity,
+                if self.mode.is_speaking() { 1.0 } else { 0.0 },
+                if self.mode.is_speaking() { 0.075 } else { 0.03 },
+                dt,
+            );
+        }
 
         moving |= step_exp(&mut self.smooth_level, self.level, 0.035, dt);
         for i in 0..WAVEFORM_BARS {
             moving |= step_exp(&mut self.smooth_bars[i], self.history[i], 0.03, dt);
         }
 
+        moving |= step_exp(
+            &mut self.hands_free_edge,
+            if self.hands_free && self.mode == Mode::Listening {
+                1.0
+            } else {
+                0.0
+            },
+            0.08,
+            dt,
+        );
         moving |= self.voice.tick(self.mode == Mode::Listening, now, dt);
         moving |= self.badge.tick(self.mode == Mode::Working, now, dt);
 

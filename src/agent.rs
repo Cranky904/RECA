@@ -606,7 +606,7 @@ fn tool_icon(name: &str) -> Option<&'static str> {
         "notify" => "bell",
         "set_trigger" | "list_triggers" | "delete_trigger" => "clock",
         "usage" => "gauge",
-        "get_settings" | "set_hotkey" | "set_model" => "gear",
+        "get_settings" | "set_hotkey" | "set_model" | "set_appearance" => "gear",
         _ => return None,
     };
     Some(icon)

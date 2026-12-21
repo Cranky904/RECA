@@ -1,0 +1,166 @@
+//! Offscreen previews of the popup for development, rendered by Rune's
+//! headless tooling instead of a layer-shell overlay, e.g.
+//!
+//! ```sh
+//! cargo build --release -p reca-popup --features preview --target-dir target/preview
+//! RECA_POPUP_PREVIEW=1 RECA_PREVIEW_STYLE=liquid target/preview/release/reca-popup \
+//!     --scene reply --settle --at 1.5 --snap reply.png
+//! ```
+//!
+//! The backdrop stands in for the blurred desktop behind the glass.
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use rune::{App, AppSpec, Cx, El, Tx, el};
+
+use crate::state::{Incoming, Mode, PopupState, SURFACE_H, SURFACE_W};
+use crate::styles::srgb_color;
+
+pub fn requested() -> bool {
+    std::env::var_os("RECA_POPUP_PREVIEW").is_some()
+}
+
+fn init() -> PopupState {
+    let style = std::env::var("RECA_PREVIEW_STYLE").unwrap_or_else(|_| "classic".into());
+    let accent = std::env::var("RECA_PREVIEW_ACCENT").unwrap_or_else(|_| "#3B82F6".into());
+    PopupState::new(style, &accent)
+}
+
+fn show(s: &mut PopupState, mode: Mode, text: &str, hands_free: bool) {
+    s.apply(Incoming::State {
+        mode,
+        text: text.into(),
+        hands_free,
+    });
+}
+
+fn speak(s: &mut PopupState) {
+    for i in 0..40 {
+        let level = 0.35 + 0.5 * ((i as f32 * 0.9).sin() * 0.5 + 0.5);
+        s.apply(Incoming::Level(level));
+    }
+}
+
+const LONG_REPLY: &str = "Here is a longer answer that wraps over several lines so the bubble \
+    has to grow. It keeps going for a while to show how the pill turns into a rounded card, \
+    how the text is laid out, and whether the edge fade appears once the reply no longer fits \
+    in the bubble. A few more words make sure it overflows: the quick brown fox jumps over the \
+    lazy dog, again and again, until the scroll fade shows at the bottom edge of the card.";
+
+type Scene = (&'static str, fn(&mut PopupState));
+
+const SCENES: &[Scene] = &[
+    ("listening", |s| {
+        show(s, Mode::Listening, "", false);
+        speak(s);
+    }),
+    ("hands-free", |s| {
+        show(s, Mode::Listening, "", true);
+        speak(s);
+    }),
+    ("working", |s| show(s, Mode::Working, "", false)),
+    ("working-badge", |s| {
+        show(s, Mode::Working, "", false);
+        s.apply(Incoming::Activity("web".into()));
+    }),
+    ("reply", |s| {
+        show(
+            s,
+            Mode::Reply,
+            "Done. Opened Firefox on workspace 2.",
+            false,
+        )
+    }),
+    ("reply-short", |s| show(s, Mode::Reply, "Sure!", false)),
+    ("reply-two-lines", |s| {
+        show(
+            s,
+            Mode::Reply,
+            "Your next meeting is the design review at 15:30, and the build on main passed \
+             a few minutes ago.",
+            false,
+        )
+    }),
+    ("reply-long", |s| show(s, Mode::Reply, LONG_REPLY, false)),
+    ("error", |s| {
+        show(s, Mode::Error, "Microphone: no default microphone", false)
+    }),
+    // Plays `TOUR` over time; render it with `--frames`/`--video` to check transitions.
+    ("tour", |_| TOUR.store(true, Ordering::Relaxed)),
+];
+
+static TOUR: AtomicBool = AtomicBool::new(false);
+static TOUR_STEP: AtomicUsize = AtomicUsize::new(0);
+
+/// `(seconds, step)`: the popup's states in the order a request goes through them.
+const TOUR_SCRIPT: &[(f64, fn(&mut PopupState))] = &[
+    (0.1, |s| show(s, Mode::Listening, "", false)),
+    (1.2, |s| show(s, Mode::Working, "", false)),
+    (1.6, |s| {
+        s.apply(Incoming::Activity("shell".into()));
+    }),
+    (2.3, |s| {
+        s.apply(Incoming::Activity("web".into()));
+    }),
+    (2.9, |s| {
+        s.apply(Incoming::Activity(String::new()));
+    }),
+    (3.1, |s| {
+        show(
+            s,
+            Mode::Reply,
+            "Done. Opened Firefox on workspace 2.",
+            false,
+        )
+    }),
+    (4.4, |s| show(s, Mode::Hidden, "", false)),
+    (5.0, |s| {
+        show(s, Mode::Error, "Microphone: no default microphone", false)
+    }),
+    (5.8, |s| show(s, Mode::Listening, "", true)),
+    (6.8, |s| show(s, Mode::Working, "", false)),
+    (7.4, |s| show(s, Mode::Reply, LONG_REPLY, false)),
+    (8.8, |s| show(s, Mode::Hidden, "", false)),
+];
+
+fn poll(s: &mut PopupState, now: f64, tx: &mut Tx) -> bool {
+    if TOUR.load(Ordering::Relaxed) {
+        let mut step = TOUR_STEP.load(Ordering::Relaxed);
+        while let Some((at, apply)) = TOUR_SCRIPT.get(step)
+            && now >= *at
+        {
+            apply(s);
+            step += 1;
+        }
+        TOUR_STEP.store(step, Ordering::Relaxed);
+        if s.mode == Mode::Listening {
+            let level = 0.35 + 0.5 * ((now as f32 * 13.0).sin() * 0.5 + 0.5);
+            s.apply(Incoming::Level(level));
+        }
+    }
+    crate::poll(s, now, tx)
+}
+
+fn view(s: &PopupState, cx: &mut Cx<PopupState>) -> El {
+    el().key("preview-backdrop")
+        .w_full()
+        .h_full()
+        .linear_gradient(
+            2.2,
+            [
+                (0.0, srgb_color([0.16, 0.20, 0.32], 1.0)),
+                (0.5, srgb_color([0.30, 0.22, 0.38], 1.0)),
+                (1.0, srgb_color([0.10, 0.28, 0.30], 1.0)),
+            ],
+        )
+        .child(crate::view(s, cx))
+}
+
+pub fn run() {
+    App::new(AppSpec {
+        scenes: SCENES,
+        poll: Some(poll),
+        ..AppSpec::new("reca-popup-preview", (SURFACE_W, SURFACE_H), init, view)
+    })
+    .run();
+}

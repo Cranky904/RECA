@@ -2,6 +2,24 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.7.4 — 2026-12-21
+
+### Fixed
+
+- The popup's cross-fades work again. Rune's `dim` only reaches children added before it, so the listening, working and reply contents popped in and out instead of fading, and the spark's glow was never dimmed.
+- The glass now fades in and out with the popup (custom shaders ignore `dim`, so the opacity goes in as a shader uniform). Before, a dismissed reply stayed fully opaque, shrank toward the listening pill and then vanished.
+- A dismissed reply keeps its words and shape while it fades out, instead of blanking the text and morphing first. An error keeps its warning colour while it fades into the next state.
+- The incoming state waits for the outgoing one to fade and for the pill to make room, so the waveform, spark and reply text never sit on top of each other or show up clipped mid-morph.
+- The hands-free edge eases in and out.
+- A freshly started popup (after a restart or a style change) waits for the glass shader to compile instead of showing words with no glass behind them.
+- Text highlighted in a password manager stays private after you switch windows: the selection's privacy is now decided by the window it was made in, not only the window focused when you speak.
+- A one-time reminder set for a moment that has already passed is refused with the current time, so the agent picks the right day instead of firing it at once.
+- `set_appearance` shows the settings badge while it runs.
+
+### Added
+
+- `reca-popup` can render offscreen previews for development (`--features preview`, then `RECA_POPUP_PREVIEW=1 … --scene reply --snap out.png`, or `--scene tour --frames …` to step through every transition).
+
 ## 2.7.3 — 2026-12-21
 
 ### Fixed

@@ -787,6 +787,16 @@ impl Engine {
         if matches!(&when, When::Time { .. }) && next_at.is_none() {
             bail!("that time trigger would never fire");
         }
+        // A moment in the past is almost always the wrong day (today's 06:00
+        // when tomorrow's was meant); firing it at once would be a surprise.
+        if let (When::Time { at: Some(_), .. }, Some(next)) = (&when, next_at)
+            && next < created_at - 60
+        {
+            bail!(
+                "that time has already passed (it is now {}); give a future local time",
+                Local::now().format("%a %Y-%m-%d %H:%M")
+            );
+        }
         let is_time = matches!(&when, When::Time { .. });
         let once = request["once"]
             .as_bool()

@@ -37,19 +37,27 @@ const PRIVATE_CLASSES: [&str; 8] = [
     "seahorse",
 ];
 
+/// The latest change of the primary selection.
+#[derive(Clone, Copy)]
+struct Selected {
+    at: Instant,
+    /// Made while a private window (a password manager, …) had focus.
+    private: bool,
+}
+
 #[derive(Clone)]
 pub struct Watcher {
     settings: Arc<Mutex<config::RequestContext>>,
-    selected_at: Arc<Mutex<Option<Instant>>>,
+    selected: Arc<Mutex<Option<Selected>>>,
 }
 
 impl Watcher {
     pub fn spawn(settings: config::RequestContext) -> Self {
         let context = Self {
             settings: Arc::new(Mutex::new(settings)),
-            selected_at: Arc::new(Mutex::new(None)),
+            selected: Arc::new(Mutex::new(None)),
         };
-        tokio::spawn(watch(context.selected_at.clone()));
+        tokio::spawn(watch(context.selected.clone()));
         context
     }
 
@@ -64,12 +72,10 @@ impl Watcher {
     pub async fn capture(self) -> Option<String> {
         let settings = self.settings.lock().ok()?.clone();
         let max_age = Duration::from_secs(settings.selection_seconds);
-        let selection_age = self
-            .selected_at
-            .lock()
-            .ok()
-            .and_then(|at| *at)
-            .map(|at| at.elapsed())
+        let selected = self.selected.lock().ok().and_then(|selected| *selected);
+        let selection_age = selected
+            .filter(|selected| !selected.private)
+            .map(|selected| selected.at.elapsed())
             .filter(|age| !max_age.is_zero() && *age <= max_age);
         if !settings.window && selection_age.is_none() {
             return None;
@@ -152,9 +158,21 @@ pub fn compose(transcript: &str, context: Option<&str>) -> String {
     }
 }
 
+/// The focused window's class right now ("" when unknown).
+async fn focused_class() -> String {
+    tokio::task::spawn_blocking(|| windows::find("active").ok())
+        .await
+        .ok()
+        .flatten()
+        .and_then(|window| window["class"].as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
 /// Records when the primary selection last changed, for as long as RECA
 /// runs. wl-paste runs `echo` on every change, so each output line is one.
-async fn watch(selected_at: Arc<Mutex<Option<Instant>>>) {
+/// A selection made in a password manager stays private even after the
+/// user switches to another window.
+async fn watch(selected: Arc<Mutex<Option<Selected>>>) {
     let mut failures = 0u32;
     loop {
         let started = Instant::now();
@@ -181,8 +199,10 @@ async fn watch(selected_at: Arc<Mutex<Option<Instant>>>) {
                 if started.elapsed() < STARTUP_EVENT {
                     continue;
                 }
-                if let Ok(mut at) = selected_at.lock() {
-                    *at = Some(Instant::now());
+                let at = Instant::now();
+                let private = is_private(&focused_class().await);
+                if let Ok(mut selected) = selected.lock() {
+                    *selected = Some(Selected { at, private });
                 }
             }
         }
