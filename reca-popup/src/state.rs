@@ -256,6 +256,8 @@ pub struct PopupState {
     /// The hands-free edge, eased in and out (0–1).
     pub hands_free_edge: f32,
     pub hovered: bool,
+    /// The brighter edge of a hovered reply, eased in and out (0–1).
+    pub hover_edge: f32,
 
     pub level: f32,
     pub smooth_level: f32,
@@ -313,6 +315,7 @@ impl PopupState {
             hands_free: false,
             hands_free_edge: 0.0,
             hovered: false,
+            hover_edge: 0.0,
             level: 0.0,
             smooth_level: 0.0,
             history: [0.0; WAVEFORM_BARS],
@@ -623,6 +626,16 @@ impl PopupState {
                 0.0
             },
             0.08,
+            dt,
+        );
+        moving |= step_exp(
+            &mut self.hover_edge,
+            if self.hovered && self.mode.is_speaking() {
+                1.0
+            } else {
+                0.0
+            },
+            0.05,
             dt,
         );
         moving |= self.voice.tick(self.mode == Mode::Listening, now, dt);

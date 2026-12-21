@@ -132,8 +132,9 @@ fn build_glass_uniforms(s: &PopupState) -> ShaderUniforms {
         let ew = (1.0 + 0.5 * s.hands_free_edge).max(1.0 + 0.5 * s.voice.glow);
         let force = s.hands_free_edge > 0.01 || s.voice.glow > 0.01;
         (edge, ew, if force { 1.0 } else { 0.0 })
-    } else if s.hovered && s.mode.is_speaking() {
-        ([1.0, 1.0, 1.0, 0.32], 1.0, 1.0)
+    } else if s.hover_edge > 0.01 {
+        let hover = [1.0, 1.0, 1.0, 0.32];
+        (mix_rgba(resting_edge, hover, s.hover_edge), 1.0, 1.0)
     } else {
         (resting_edge, 1.0, 0.0)
     };

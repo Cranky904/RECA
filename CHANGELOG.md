@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.7.15 — 2026-12-21
+
+### Changed
+
+- A reply's edge brightens and dims smoothly when the pointer moves over and off it, as in the Qt popup, instead of switching at once.
+
 ## 2.7.14 — 2026-12-21
 
 ### Fixed
