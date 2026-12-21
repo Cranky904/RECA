@@ -795,3 +795,102 @@ fn ease_out_back(t: f32, overshoot: f32) -> f32 {
     let u = t.clamp(0.0, 1.0) - 1.0;
     1.0 + (overshoot + 1.0) * u * u * u + overshoot * u * u
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state(mode: Mode, text: &str) -> Incoming {
+        Incoming::State {
+            mode,
+            text: text.into(),
+            hands_free: false,
+            monitor: None,
+        }
+    }
+
+    /// Ticks at 60 Hz for `seconds`, starting after `from`.
+    fn run(s: &mut PopupState, from: f64, seconds: f64) -> f64 {
+        let mut t = from;
+        while t < from + seconds {
+            t += 1.0 / 60.0;
+            s.tick(t);
+        }
+        t
+    }
+
+    #[test]
+    fn a_hiding_reply_keeps_its_words_shape_and_colour() {
+        let mut s = PopupState::new("classic".into(), "#3B82F6");
+        s.apply(state(Mode::Error, "No microphone"));
+        let t = run(&mut s, 0.0, 1.0);
+        let (w, h) = (s.pill_w, s.pill_h);
+        s.apply(state(Mode::Hidden, ""));
+        run(&mut s, t, 0.05);
+        assert_eq!(s.text, "No microphone");
+        assert!(s.text_is_error);
+        assert_eq!((s.pill_w, s.pill_h), (w, h));
+        assert!(s.glass_opacity > 0.0 && s.glass_opacity < 1.0);
+        // The next state cross-fades out of the old words, still red.
+        s.apply(state(Mode::Listening, ""));
+        assert_eq!(s.text, "No microphone");
+        assert!(s.text_is_error);
+    }
+
+    #[test]
+    fn the_incoming_layer_waits_for_the_outgoing_one() {
+        let mut s = PopupState::new("classic".into(), "#3B82F6");
+        s.apply(state(Mode::Listening, ""));
+        let t = run(&mut s, 0.0, 1.0);
+        s.apply(state(Mode::Working, ""));
+        let t = run(&mut s, t, 1.0 / 60.0);
+        let (listen, work, _) = s.layer_visibility();
+        assert!(listen > 0.4, "the waveform is still fading out");
+        assert!(work < 0.05, "the spark waits for it");
+        run(&mut s, t, 0.6);
+        let (listen, work, _) = s.layer_visibility();
+        assert!(listen < 0.01 && work > 0.99);
+    }
+
+    #[test]
+    fn reply_text_waits_for_the_bubble_to_grow() {
+        let mut s = PopupState::new("classic".into(), "#3B82F6");
+        s.apply(state(Mode::Working, ""));
+        let t = run(&mut s, 0.0, 1.0);
+        s.apply(state(
+            Mode::Reply,
+            "A reply long enough to need a much wider bubble.",
+        ));
+        run(&mut s, t, 1.0 / 60.0);
+        assert!(s.content_fit() < 0.1);
+        assert!(s.layer_visibility().2 < 0.05);
+    }
+
+    #[test]
+    fn springs_overshoot_a_little_and_settle() {
+        let mut s = PopupState::new("classic".into(), "#3B82F6");
+        s.apply(state(Mode::Reply, "Hi"));
+        let mut peak = 0.0f32;
+        let mut t = 0.0;
+        for _ in 0..60 {
+            t += 1.0 / 60.0;
+            s.tick(t);
+            peak = peak.max(s.glass_scale);
+        }
+        // ~5% of the 0.9 → 1.0 travel.
+        assert!(peak > 1.002 && peak < 1.02, "peak {peak}");
+        assert!((s.glass_scale - 1.0).abs() < 0.002);
+        assert_eq!(s.glass_scale_v, 0.0);
+    }
+
+    #[test]
+    fn hidden_and_settled_means_no_more_frames() {
+        let mut s = PopupState::new("classic".into(), "#3B82F6");
+        s.apply(state(Mode::Reply, "Hi"));
+        let t = run(&mut s, 0.0, 1.0);
+        s.apply(state(Mode::Hidden, ""));
+        let t = run(&mut s, t, 1.5);
+        assert!(!s.is_visually_visible());
+        assert!(!s.tick(t + 1.0 / 60.0));
+    }
+}
