@@ -606,6 +606,10 @@ async fn clipboard_get(arguments: &Value) -> Result<Value> {
         .clamp(100, 50_000) as usize;
     Ok(match clipboard::get(max_chars).await? {
         clipboard::Contents::Empty => text("The clipboard is empty."),
+        clipboard::Contents::Secret => text(
+            "The clipboard holds a password copied from a password manager. It stays private, \
+             so it isn't shown; don't try to read it another way.",
+        ),
         clipboard::Contents::Text {
             text: body,
             total_chars,

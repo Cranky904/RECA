@@ -10,10 +10,23 @@ use tokio::{io::AsyncWriteExt, process::Command};
 /// Images larger than this are saved to a file instead of returned inline.
 const INLINE_IMAGE_LIMIT: usize = 3_500_000;
 
+/// Password managers (KeePassXC and others) offer this extra type with what
+/// they copy, so clipboard managers leave it alone. RECA does the same: such
+/// contents never go to the agent.
+const PASSWORD_HINT: &str = "x-kde-passwordManagerHint";
+
 pub enum Contents {
     Empty,
-    Text { text: String, total_chars: usize },
-    Image { mime: String, bytes: Vec<u8> },
+    /// A password manager's copy, kept private.
+    Secret,
+    Text {
+        text: String,
+        total_chars: usize,
+    },
+    Image {
+        mime: String,
+        bytes: Vec<u8>,
+    },
 }
 
 async fn paste(args: &[&str]) -> Result<Vec<u8>> {
@@ -48,6 +61,10 @@ pub async fn types() -> Result<Vec<String>> {
         .collect())
 }
 
+fn is_secret(types: &[String]) -> bool {
+    types.iter().any(|t| t == PASSWORD_HINT)
+}
+
 fn image_type(types: &[String]) -> Option<&String> {
     ["image/png", "image/jpeg", "image/webp", "image/gif"]
         .iter()
@@ -58,6 +75,9 @@ pub async fn get(max_chars: usize) -> Result<Contents> {
     let types = types().await?;
     if types.is_empty() {
         return Ok(Contents::Empty);
+    }
+    if is_secret(&types) {
+        return Ok(Contents::Secret);
     }
     if let Some(mime) = image_type(&types) {
         let bytes = paste(&["--no-newline", "--type", mime]).await?;
@@ -103,6 +123,7 @@ pub async fn primary_text(max_chars: usize) -> Result<Option<(String, usize)>> {
 pub async fn preview() -> Result<String> {
     Ok(match get(160).await? {
         Contents::Empty => "empty".into(),
+        Contents::Secret => "a password from a password manager (kept private)".into(),
         Contents::Image { mime, bytes } => format!("an image ({mime}, {} KiB)", bytes.len() / 1024),
         Contents::Text { text, total_chars } => format!(
             "{total_chars} characters of text: {:?}{}",
@@ -187,5 +208,15 @@ mod tests {
             .collect();
         assert_eq!(image_type(&types).map(String::as_str), Some("image/png"));
         assert_eq!(image_type(&types[..1]), None);
+    }
+
+    #[test]
+    fn password_manager_copies_are_secret() {
+        let copied: Vec<String> = ["text/plain;charset=utf-8", "x-kde-passwordManagerHint"]
+            .iter()
+            .map(|t| t.to_string())
+            .collect();
+        assert!(is_secret(&copied));
+        assert!(!is_secret(&copied[..1]));
     }
 }

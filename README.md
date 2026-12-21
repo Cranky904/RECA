@@ -43,7 +43,7 @@ The first transcription after a build is slow while Vulkan compiles its shaders;
 | Click the bubble | Dismiss the reply |
 | Scroll over the bubble | Read the rest of a long reply |
 
-Spoken requests tell the agent which window was focused, and if you highlighted text in the last two minutes, they carry that too. So you can select a paragraph and say "translate this" or "explain this error" without a screenshot. Selections in password managers are never sent.
+Spoken requests tell the agent which window was focused, and if you highlighted text in the last two minutes, they carry that too. So you can select a paragraph and say "translate this" or "explain this error" without a screenshot. Selections in password managers are never sent, and neither are passwords you copy from one (RECA honours the hint KeePassXC and others put on the clipboard).
 
 While RECA works, a small badge on the circle's edge shows which tool it is using: web, shell, files, screenshot, mouse and keyboard, panels, music and so on.
 

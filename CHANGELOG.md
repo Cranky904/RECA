@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.7.11 — 2026-12-21
+
+### Fixed
+
+- A password copied from a password manager no longer reaches the agent. KeePassXC and others mark such copies with `x-kde-passwordManagerHint` so clipboard tools leave them alone; `clipboard_get` and `desktop_status` (which the agent calls often) used to read them like any other text and send them along.
+
 ## 2.7.10 — 2026-12-21
 
 ### Changed
