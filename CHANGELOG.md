@@ -2,6 +2,17 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.7.7 — 2026-12-21
+
+### Fixed
+
+- When Claude Code couldn't start (or stopped taking input), the spark kept spinning forever and the error never showed. The agent now also reports that it's no longer busy, so the error appears in the bubble.
+- After Claude Code exited or a task was cancelled with a settings change pending, the next turn restarted Claude Code once more for nothing (re-sending the conversation).
+
+### Changed
+
+- The tool badge pops in with a little bounce again, like the Qt popup's.
+
 ## 2.7.6 — 2026-12-21
 
 ### Changed

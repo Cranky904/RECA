@@ -217,6 +217,11 @@ impl Manager {
         }
         if let Err(error) = self.ensure_running(output) {
             let _ = self.events.send(Event::Error(format!("{error:#}")));
+            // The daemon marks itself busy as soon as it sends a request;
+            // without this the spark would spin forever over the error.
+            if self.pending == 0 {
+                let _ = self.events.send(Event::Busy(false));
+            }
             return;
         }
         let message = json!({
@@ -231,7 +236,13 @@ impl Manager {
             let _ = self.events.send(Event::Error(format!(
                 "Could not reach Claude Code: {error:#}"
             )));
+            // Earlier requests went down with the process (its exit is
+            // ignored once stopped), so nothing is pending any more.
             self.stop().await;
+            self.pending = 0;
+            self.reply = None;
+            self.clear_tools();
+            let _ = self.events.send(Event::Busy(false));
             return;
         }
         if self.pending == 0 {
@@ -252,6 +263,7 @@ impl Manager {
         self.stop().await;
         self.pending = 0;
         self.reply = None;
+        self.restart_after_turn = false;
         self.clear_tools();
         let _ = self.events.send(Event::Busy(false));
         if let Err(error) = self.ensure_running(output) {
@@ -318,6 +330,8 @@ impl Manager {
             }
             Output::Exited(generation, detail) if generation == self.generation => {
                 self.child = None;
+                // The next start picks up the current settings anyway.
+                self.restart_after_turn = false;
                 self.clear_tools();
                 if self.pending > 0 {
                     self.pending = 0;
@@ -708,6 +722,33 @@ fn strip_urls(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_request_claude_code_cant_take_ends_the_busy_state() {
+        let (events, mut received) = mpsc::unbounded_channel();
+        let mut manager = Manager {
+            config: AgentConfig {
+                claude_path: "/nonexistent/claude".into(),
+                ..AgentConfig::default()
+            },
+            home: std::env::temp_dir(),
+            events,
+            state: State::default(),
+            child: None,
+            generation: 0,
+            pending: 0,
+            reply: None,
+            restart_after_turn: false,
+            last_spawn_failure: None,
+            fast_notice_shown: false,
+            tools: Vec::new(),
+            activity: None,
+        };
+        let (output, _lines) = mpsc::unbounded_channel();
+        manager.send("hello".into(), &output).await;
+        assert!(matches!(received.try_recv(), Ok(Event::Error(_))));
+        assert_eq!(received.try_recv(), Ok(Event::Busy(false)));
+    }
 
     #[test]
     fn tools_map_to_badges() {

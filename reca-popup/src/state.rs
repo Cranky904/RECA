@@ -141,6 +141,7 @@ pub struct BadgeState {
     pub swap_phase: Option<SwapPhase>,
     pub opacity: f32,
     pub scale: f32,
+    pub scale_v: f32,
     pub glyph_opacity: f32,
 }
 
@@ -227,7 +228,7 @@ impl BadgeState {
         let target_op = if vis { 1.0 } else { 0.0 };
         let target_sc = if vis { 1.0 } else { 0.4 };
         moving |= step_exp(&mut self.opacity, target_op, 0.06, dt);
-        moving |= step_exp(&mut self.scale, target_sc, 0.08, dt);
+        moving |= step_spring_with(BOUNCE, &mut self.scale, &mut self.scale_v, target_sc, dt);
         moving
     }
 }
@@ -692,11 +693,36 @@ fn step_exp(value: &mut f32, target: f32, tau: f32, dt: f32) -> bool {
     }
 }
 
-/// A slightly underdamped spring (about 0.3 s to settle, ~6% overshoot),
-/// stepped in small slices so long frames stay stable.
+/// The glass and spark: about 0.3 s to settle with ~6% overshoot.
+const POP: Spring = Spring {
+    omega: 22.0,
+    zeta: 0.66,
+};
+/// The tool badge: a bouncier pop, like the Qt popup's OutBack.
+const BOUNCE: Spring = Spring {
+    omega: 26.0,
+    zeta: 0.45,
+};
+
+#[derive(Clone, Copy)]
+struct Spring {
+    omega: f32,
+    zeta: f32,
+}
+
+/// Steps an underdamped spring in small slices so long frames stay stable.
 fn step_spring(value: &mut f32, velocity: &mut f32, target: f32, dt: f32) -> bool {
-    const OMEGA: f32 = 22.0;
-    const ZETA: f32 = 0.66;
+    step_spring_with(POP, value, velocity, target, dt)
+}
+
+fn step_spring_with(
+    spring: Spring,
+    value: &mut f32,
+    velocity: &mut f32,
+    target: f32,
+    dt: f32,
+) -> bool {
+    let Spring { omega, zeta } = spring;
     if (target - *value).abs() < 0.0005 && velocity.abs() < 0.005 {
         *value = target;
         *velocity = 0.0;
@@ -705,7 +731,7 @@ fn step_spring(value: &mut f32, velocity: &mut f32, target: f32, dt: f32) -> boo
     let steps = (dt / (1.0 / 240.0)).ceil().max(1.0);
     let h = dt / steps;
     for _ in 0..steps as usize {
-        let accel = OMEGA * OMEGA * (target - *value) - 2.0 * ZETA * OMEGA * *velocity;
+        let accel = omega * omega * (target - *value) - 2.0 * zeta * omega * *velocity;
         *velocity += accel * h;
         *value += *velocity * h;
     }

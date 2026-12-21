@@ -61,7 +61,8 @@ const SCENES: &[Scene] = &[
     ("working", |s| show(s, Mode::Working, "", false)),
     ("working-badge", |s| {
         show(s, Mode::Working, "", false);
-        s.apply(Incoming::Activity("web".into()));
+        let badge = std::env::var("RECA_PREVIEW_BADGE").unwrap_or_else(|_| "web".into());
+        s.apply(Incoming::Activity(badge));
     }),
     ("reply", |s| {
         show(
