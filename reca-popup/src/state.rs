@@ -269,6 +269,7 @@ pub struct PopupState {
     pub now: f64,
     pub last_tick: Option<f64>,
     pub work_started: f64,
+    pub animating: bool,
 }
 
 impl PopupState {
@@ -309,11 +310,12 @@ impl PopupState {
             now: 0.0,
             last_tick: None,
             work_started: 0.0,
+            animating: false,
         }
     }
 
     pub fn apply(&mut self, msg: Incoming) -> bool {
-        match msg {
+        let changed = match msg {
             Incoming::State {
                 mode,
                 text,
@@ -366,7 +368,11 @@ impl PopupState {
                     .set_kind(kind, self.mode == Mode::Working, self.now);
                 true
             }
+        };
+        if changed {
+            self.animating = true;
         }
+        changed
     }
 
     /// Updates reply box size from Rune's measured layout when available, or
@@ -415,6 +421,7 @@ impl PopupState {
             self.reply_h = clamped_h;
             self.overflowing = overflowing;
             self.single_line = single_line;
+            self.animating = true;
         }
         changed
     }
@@ -505,6 +512,7 @@ impl PopupState {
         moving |= self.voice.tick(self.mode == Mode::Listening, now, dt);
         moving |= self.badge.tick(self.mode == Mode::Working, now, dt);
 
+        self.animating = moving;
         moving || self.needs_continuous_frames()
     }
 

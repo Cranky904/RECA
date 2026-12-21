@@ -157,8 +157,8 @@ fn listening_content(s: &PopupState, ink: Color, accent: Color) -> El {
 
     row()
         .key("listening")
-        .w_full()
-        .h_full()
+        .absolute(0.0, 0.0)
+        .size(s.pill_w, s.pill_h)
         .center()
         .gap(12.0)
         .dim(s.listen_opacity)
@@ -193,25 +193,39 @@ fn working_content(s: &PopupState, accent: Color, glow_col: Color) -> El {
         .scale(small_scale)
         .dim(small_op);
 
-    // Soft accent glow behind the stars.
-    let glow_circle = el()
+    // Soft Gaussian star-shaped glow behind the stars (matches Spark.qml's MultiEffect).
+    let glow_big = canvas(glyphs::big_star_shape(glow_col))
+        .key("spark-glow-big")
+        .absolute(big_cx - big_w * 0.5, big_cy - big_w * 0.5)
+        .size(big_w, big_w)
+        .scale(big_scale)
+        .rotate(big_rot);
+    let glow_small = canvas(glyphs::small_star_shape(glow_col))
+        .key("spark-glow-small")
+        .absolute(sm_cx - sm_w * 0.5, sm_cy - sm_w * 0.5)
+        .size(sm_w, sm_w)
+        .scale(small_scale)
+        .dim(small_op);
+    let glow_layer = el()
         .key("spark-glow")
-        .absolute(4.0, 4.0)
-        .size(32.0, 32.0)
-        .radius(16.0)
-        .fill(glow_col.alpha(0.28 * glow_op));
+        .absolute(0.0, 0.0)
+        .size(40.0, 40.0)
+        .dim(0.65 * glow_op)
+        .blur(6.5)
+        .child(glow_big)
+        .child(glow_small);
 
     let spark = el()
         .key("spark")
         .size(40.0, 40.0)
-        .child(glow_circle)
+        .child(glow_layer)
         .child(big)
         .child(small);
 
     row()
         .key("working")
-        .w_full()
-        .h_full()
+        .absolute(0.0, 0.0)
+        .size(s.pill_w, s.pill_h)
         .center()
         .dim(s.work_opacity)
         .scale(0.6 + 0.4 * s.work_opacity)
@@ -248,8 +262,8 @@ fn reply_content(s: &PopupState, ink: Color, warning: Color) -> El {
 
     row()
         .key("reply-box")
-        .w_full()
-        .h_full()
+        .absolute(0.0, 0.0)
+        .size(s.pill_w, s.pill_h)
         .center()
         .dim(s.reply_opacity)
         .child(scroller)
@@ -296,7 +310,9 @@ pub fn view(s: &PopupState, _cx: &mut Cx<PopupState>) -> El {
     let glow_col = srgb_color(light_rgb(s.accent_rgb, 0.2), 1.0);
 
     let pill_x = ((SURFACE_W - s.pill_w) * 0.5).round();
-    let pill_y = SURFACE_H - s.pill_h - 8.0;
+    // Leave HALO_PAD below the pill inside the layer surface so the speaking
+    // halo and soft drop shadow never clip against the bottom window edge.
+    let pill_y = SURFACE_H - s.pill_h - HALO_PAD;
 
     // Glass backdrop + effects + halo + shadow rendered in one WGSL pass.
     let mut shader = ElementShader::new(glass_shader()).uniforms(build_glass_uniforms(s));
@@ -327,6 +343,7 @@ pub fn view(s: &PopupState, _cx: &mut Cx<PopupState>) -> El {
             .cursor(Cursor::Pointer)
             .on_hover_change(|st: &mut PopupState, hovered, _tx| {
                 st.hovered = hovered;
+                st.animating = true;
             })
             .on_press(|_st: &mut PopupState| {
                 emit_dismiss();
@@ -349,8 +366,8 @@ pub fn view(s: &PopupState, _cx: &mut Cx<PopupState>) -> El {
         root = root.child(badge);
     }
 
-    // Keep frames flowing while animations are active.
-    if s.needs_continuous_frames() {
+    // Keep frames flowing while any transition or continuous animation is active.
+    if s.animating || s.needs_continuous_frames() {
         root = root.child(
             el().key("frame-driver")
                 .absolute(0.0, 0.0)
@@ -393,7 +410,7 @@ fn main() {
 
         let spec = OverlaySpec::new(namespace, (SURFACE_W, SURFACE_H), view)
             .edge(ScreenEdge::Bottom)
-            .margin(24.0)
+            .margin(8.0)
             .align(Align::Center)
             .wayland_layer(WaylandLayer::Overlay)
             .exclusive_zone(ExclusiveZone::Ignore)

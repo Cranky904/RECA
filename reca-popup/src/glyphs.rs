@@ -71,7 +71,7 @@ pub fn badge_shape(kind: &str, color: Color) -> Option<Shape> {
     let shape = if filled {
         Shape::new().fill_svg(path, color)
     } else {
-        Shape::new().stroke_svg(path, 2.4, LineCap::Round, color)
+        Shape::new().stroke_svg(path, 1.35, LineCap::Round, color)
     };
     Some(shape.view_box(24.0, 24.0))
 }

@@ -324,9 +324,10 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
     }
 
     // Soft speaking halo around the pill while voice is active.
-    if (voice_glow > 0.004) {
-        let hd = abs(d);
-        let halo = exp(-(hd * hd) / (2.0 * 54.0)) * voice_glow * 0.72;
+    // Keep outer alpha under Hyprland's `ignore_alpha = 0.25` blur threshold
+    // so the compositor never cuts a hard blur ring around the glow.
+    if (voice_glow > 0.004 && d > 0.0) {
+        let halo = exp(-(d * d) / (2.0 * 64.0)) * voice_glow * 0.24;
         out = over_srgb(out, light_rgb(accent, 0.2), halo);
     }
 

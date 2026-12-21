@@ -2,6 +2,16 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.7.2 — 2026-12-21
+
+### Fixed
+
+- Stacked listening, working, and reply layers with absolute positioning so the spark and waveform stay centered during cross-fades instead of shifting side by side.
+- Replaced the flat circular spark backdrop with a Gaussian-blurred star glow (`El::blur`).
+- Kept the animation frame driver active for the full duration of state transitions (pill morphs, fade-ins/outs, voice glow, waveform bars, badge linger/swap) so transitions stay smooth and never stall mid-frame.
+- Added `fontconfig` and `icu` to `RECA_POPUP_LD_LIBRARY_PATH` so system fallback fonts render Unicode/CJK/kaomoji glyphs instead of tofu boxes.
+- Added bottom padding inside the layer surface and kept the speaking halo's outer alpha below Hyprland's `ignore_alpha = 0.25` threshold so the glow never clips at the bottom edge or forms a hard blur ring.
+
 ## 2.7.1 — 2026-12-21
 
 ### Fixed

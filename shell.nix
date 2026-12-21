@@ -38,7 +38,7 @@ pkgs.mkShell {
   RECA_WEBENGINE_LOCALES = "${pkgs.qt6.qtwebengine}/qtwebengine_locales";
 
   # Runtime libraries that Rune's `reca-popup` loads via dlopen outside nix-shell.
-  RECA_POPUP_LD_LIBRARY_PATH = "${pkgs.wayland}/lib:${pkgs.libxkbcommon}/lib:${pkgs.vulkan-loader}/lib:/run/opengl-driver/lib";
+  RECA_POPUP_LD_LIBRARY_PATH = "${pkgs.wayland}/lib:${pkgs.libxkbcommon}/lib:${pkgs.vulkan-loader}/lib:${pkgs.fontconfig.lib}/lib:${pkgs.icu}/lib:/run/opengl-driver/lib";
 
   # Music: FluidSynth renders General MIDI with this soundfont.
   RECA_FLUIDSYNTH = "${pkgs.fluidsynth}/bin/fluidsynth";
