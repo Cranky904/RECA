@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.7.1 — 2026-12-21
+
+### Fixed
+
+- Fixed `reca-popup` failing to start under `systemd --user` on NixOS (`libwayland-client.so.0 could not be loaded`) by embedding the Wayland, `libxkbcommon`, and Vulkan library paths in `reca-popup`'s `RUNPATH` and passing `RECA_POPUP_LD_LIBRARY_PATH` when spawning it.
+
 ## 2.7 — 2026-12-21
 
 ### Changed

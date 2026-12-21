@@ -12,12 +12,14 @@ pkgs.mkShell {
     shaderc # glslc, for whisper.cpp's Vulkan shaders
     rustPlatform.bindgenHook # libclang for whisper-rs-sys bindgen
     qt6.wrapQtAppsHook
+    patchelf
   ];
 
   buildInputs = with pkgs; [
     alsa-lib
     vulkan-headers
     vulkan-loader
+    libxkbcommon
     qt6.qtbase
     qt6.qtdeclarative
     qt6.qtwayland
@@ -34,6 +36,9 @@ pkgs.mkShell {
   RECA_WEBENGINE_PROCESS = "${pkgs.qt6.qtwebengine}/libexec/QtWebEngineProcess";
   RECA_WEBENGINE_RESOURCES = "${pkgs.qt6.qtwebengine}/resources";
   RECA_WEBENGINE_LOCALES = "${pkgs.qt6.qtwebengine}/qtwebengine_locales";
+
+  # Runtime libraries that Rune's `reca-popup` loads via dlopen outside nix-shell.
+  RECA_POPUP_LD_LIBRARY_PATH = "${pkgs.wayland}/lib:${pkgs.libxkbcommon}/lib:${pkgs.vulkan-loader}/lib:/run/opengl-driver/lib";
 
   # Music: FluidSynth renders General MIDI with this soundfont.
   RECA_FLUIDSYNTH = "${pkgs.fluidsynth}/bin/fluidsynth";

@@ -18,6 +18,9 @@ if [[ "${RECA_DEV_SHELL:-}" != 1 ]]; then
 fi
 
 cargo build --release --workspace
+if [[ -n "${RECA_POPUP_LD_LIBRARY_PATH:-}" ]] && command -v patchelf >/dev/null 2>&1; then
+    patchelf --add-rpath "$RECA_POPUP_LD_LIBRARY_PATH" target/release/reca-popup
+fi
 if [[ ! -f build/popup/build.ninja ]]; then
     cmake -S popup -B build/popup -G Ninja -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_RUNTIME_OUTPUT_DIRECTORY="$project_dir/target/release"

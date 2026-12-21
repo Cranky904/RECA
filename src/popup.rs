@@ -165,6 +165,13 @@ async fn run(
     let mut failures = 0u32;
     loop {
         let mut command = Command::new(&binary);
+        if let Some(libs) = option_env!("RECA_POPUP_LD_LIBRARY_PATH") {
+            let value = match std::env::var("LD_LIBRARY_PATH") {
+                Ok(existing) if !existing.is_empty() => format!("{libs}:{existing}"),
+                _ => libs.to_owned(),
+            };
+            command.env("LD_LIBRARY_PATH", value);
+        }
         command
             .args([
                 "--surface",
