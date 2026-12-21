@@ -15,10 +15,10 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use rune::{
-    Align, App, AppSpec, Color, Cursor, Cx, DisplayTarget, El, ElementShader, ExclusiveZone,
-    Family, KeyPolicy, LoopSpec, NativeDisplayId, OverlayHandle, OverlayInput, OverlayOptions,
-    OverlaySpec, RunOptions, ScreenEdge, ScrollPos, ScrollSpec, ShaderSpec, ShaderStatus,
-    ShaderUniforms, TextStyle, Tx, WaylandLayer, WindowSpec, canvas, col, el, row, text,
+    Align, Anim, App, AppSpec, Color, Cursor, Cx, DisplayTarget, El, ElementShader, ExclusiveZone,
+    Family, KeyPolicy, NativeDisplayId, OverlayHandle, OverlayInput, OverlayOptions, OverlaySpec,
+    RunOptions, ScreenEdge, ScrollPos, ScrollSpec, ShaderSpec, ShaderStatus, ShaderUniforms,
+    TextStyle, Tx, WaylandLayer, WindowSpec, canvas, col, el, row, text,
 };
 
 use state::{Incoming, MAX_TEXT_W, Mode, PopupState, SURFACE_H, SURFACE_W, WAVEFORM_BARS};
@@ -70,11 +70,28 @@ fn parse_args() -> CliArgs {
     CliArgs { surface, accent }
 }
 
-fn poll(s: &mut PopupState, now: f64, _tx: &mut Tx) -> bool {
+/// Animation pace: the popup's motion is soft and slow, so 60 frames a
+/// second look the same as the monitor's full rate (often 100–165 Hz) for
+/// a fraction of the work.
+const FRAME: Duration = Duration::from_micros(16_667);
+
+fn poll(s: &mut PopupState, now: f64, tx: &mut Tx) -> bool {
+    // A frame that comes early (the monitor refreshes faster than FRAME)
+    // changes nothing and asks to be woken on time instead.
+    if let Some(last) = s.last_tick {
+        let early = FRAME.as_secs_f64() - (now - last);
+        if (s.animating || s.needs_continuous_frames()) && early > 0.002 {
+            tx.wake_after(Duration::from_secs_f64(early));
+            return false;
+        }
+    }
     let keep_going = s.tick(now);
     // Unmapped once the fade-out ends.
     if let Some(handle) = OVERLAY_HANDLE.get() {
         sync_surface(s, handle);
+    }
+    if keep_going {
+        tx.wake_after(FRAME);
     }
     keep_going
 }
@@ -187,45 +204,104 @@ fn listening_content(s: &PopupState, ink: Color, accent: Color, visibility: f32)
         .dim(visibility)
 }
 
+/// RECA's star shapes in the current accent, parsed once instead of every
+/// frame the spark animates.
+struct SparkShapes {
+    accent: [f32; 3],
+    big: rune::Shape,
+    small: rune::Shape,
+    glow_big: rune::Shape,
+    glow_small: rune::Shape,
+}
+
+thread_local! {
+    static SPARK_SHAPES: std::cell::RefCell<Option<SparkShapes>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn spark_shapes(
+    s: &PopupState,
+    accent: Color,
+    glow_col: Color,
+) -> (rune::Shape, rune::Shape, rune::Shape, rune::Shape) {
+    SPARK_SHAPES.with(|cell| {
+        let mut cached = cell.borrow_mut();
+        if cached
+            .as_ref()
+            .is_none_or(|shapes| shapes.accent != s.accent_rgb)
+        {
+            let small_col = srgb_color(lighter_rgb(s.accent_rgb, 1.25), 1.0);
+            *cached = Some(SparkShapes {
+                accent: s.accent_rgb,
+                big: glyphs::big_star_shape(accent),
+                small: glyphs::small_star_shape(small_col),
+                glow_big: glyphs::big_star_shape(glow_col),
+                glow_small: glyphs::small_star_shape(glow_col),
+            });
+        }
+        let shapes = cached.as_ref().expect("just filled");
+        (
+            shapes.big.clone(),
+            shapes.small.clone(),
+            shapes.glow_big.clone(),
+            shapes.glow_small.clone(),
+        )
+    })
+}
+
 fn working_content(s: &PopupState, accent: Color, glow_col: Color, visibility: f32) -> El {
     let (big_scale, big_rot, small_scale, small_op, glow_op) = s.spark_frame();
+    let (big_shape, small_shape, glow_big_shape, glow_small_shape) =
+        spark_shapes(s, accent, glow_col);
     let unit = 40.0 / 330.0;
+
+    // The spark moves every frame on its own keyframes. Rune would ease each
+    // transform change on a spring of its own, lagging behind and drawing
+    // at the monitor's full rate, so they land at once (`Anim::INSTANT`).
+    // Alpha goes through `dim`, which is static and cheap; new shape colours
+    // every frame would be re-tessellated.
 
     // Big star: centered around (240, 272) in 512x512 artwork → offset in 40x40 box.
     let big_w = 280.0 * unit;
     let big_cx = 20.0 + (240.0 - 258.0) * unit;
     let big_cy = 20.0 + (272.0 - 254.0) * unit;
-    let big = canvas(glyphs::big_star_shape(accent))
+    let big = canvas(big_shape)
         .key("spark-big")
         .absolute(big_cx - big_w * 0.5, big_cy - big_w * 0.5)
         .size(big_w, big_w)
         .scale(big_scale)
-        .rotate(big_rot);
+        .scale_motion(Anim::INSTANT)
+        .rotate(big_rot)
+        .rotate_motion(Anim::INSTANT);
 
     // Small star: centered around (372, 140) in 512x512 artwork.
     let sm_w = 88.0 * unit;
     let sm_cx = 20.0 + (372.0 - 258.0) * unit;
     let sm_cy = 20.0 + (140.0 - 254.0) * unit;
-    let small_col = srgb_color(lighter_rgb(s.accent_rgb, 1.25), 1.0);
-    let small = canvas(glyphs::small_star_shape(small_col))
+    let small = canvas(small_shape)
         .key("spark-small")
         .absolute(sm_cx - sm_w * 0.5, sm_cy - sm_w * 0.5)
         .size(sm_w, sm_w)
         .scale(small_scale)
+        .scale_motion(Anim::INSTANT)
         .dim(small_op);
 
-    // Soft Gaussian star-shaped glow behind the stars (matches Spark.qml's MultiEffect).
-    let glow_big = canvas(glyphs::big_star_shape(glow_col))
+    // Soft Gaussian star-shaped glow behind the stars, breathing with the
+    // big star like the Qt glow (shadowOpacity 0.45–1).
+    let glow_big = canvas(glow_big_shape)
         .key("spark-glow-big")
         .absolute(big_cx - big_w * 0.5, big_cy - big_w * 0.5)
         .size(big_w, big_w)
         .scale(big_scale)
-        .rotate(big_rot);
-    let glow_small = canvas(glyphs::small_star_shape(glow_col))
+        .scale_motion(Anim::INSTANT)
+        .rotate(big_rot)
+        .rotate_motion(Anim::INSTANT);
+    let glow_small = canvas(glow_small_shape)
         .key("spark-glow-small")
         .absolute(sm_cx - sm_w * 0.5, sm_cy - sm_w * 0.5)
         .size(sm_w, sm_w)
         .scale(small_scale)
+        .scale_motion(Anim::INSTANT)
         .dim(small_op);
     let glow_layer = el()
         .key("spark-glow")
@@ -234,7 +310,6 @@ fn working_content(s: &PopupState, accent: Color, glow_col: Color, visibility: f
         .blur(6.5)
         .child(glow_big)
         .child(glow_small)
-        // Breathes with the big star, like the Qt glow (shadowOpacity 0.45–1).
         .dim(glow_op);
 
     let spark = el()
@@ -250,6 +325,7 @@ fn working_content(s: &PopupState, accent: Color, glow_col: Color, visibility: f
         .size(s.pill_w, s.pill_h)
         .center()
         .scale(s.spark_scale)
+        .scale_motion(Anim::INSTANT)
         .child(spark)
         .dim(visibility)
 }
@@ -349,6 +425,7 @@ fn badge_view(s: &PopupState, pill_x: f32, pill_y: f32) -> Option<El> {
             .fill(srgb_color([0.07, 0.08, 0.11], 0.90))
             .border(1.0, Color::WHITE.alpha(0.18))
             .scale(s.badge.scale)
+            .scale_motion(Anim::INSTANT)
             .child(
                 canvas(shape)
                     .key("tool-badge-glyph")
@@ -360,7 +437,10 @@ fn badge_view(s: &PopupState, pill_x: f32, pill_y: f32) -> Option<El> {
 }
 
 pub fn view(s: &PopupState, cx: &mut Cx<PopupState>) -> El {
-    let mut root = el().key("root").w_full().h_full();
+    // Every value here is already animated by `PopupState::tick`; Rune's own
+    // springs on top would lag behind it and keep drawing at the monitor's
+    // full rate.
+    let mut root = el().key("root").w_full().h_full().instant_changes();
     if !s.is_visually_visible() {
         return root;
     }
@@ -387,6 +467,7 @@ pub fn view(s: &PopupState, cx: &mut Cx<PopupState>) -> El {
         // Grows from the pill's bottom edge, not the middle of its halo.
         .origin(0.5, (HALO_PAD + s.pill_h) / (s.pill_h + HALO_PAD * 2.0))
         .scale(s.glass_scale)
+        .scale_motion(Anim::INSTANT)
         .shader(shader);
 
     // Interactive pill content layer (only `.hit()` when showing a reply/error).
@@ -397,7 +478,8 @@ pub fn view(s: &PopupState, cx: &mut Cx<PopupState>) -> El {
         .radius(s.pill_r)
         .clip_rounded(s.pill_r)
         .origin(0.5, 1.0)
-        .scale(s.glass_scale);
+        .scale(s.glass_scale)
+        .scale_motion(Anim::INSTANT);
 
     if s.mode.is_speaking() && s.mode.is_shown() {
         pill = pill
@@ -444,15 +526,7 @@ pub fn view(s: &PopupState, cx: &mut Cx<PopupState>) -> El {
         root = root.child(badge);
     }
 
-    // Keep frames flowing while any transition or continuous animation is active.
-    if s.animating || s.needs_continuous_frames() {
-        root = root.child(
-            el().key("frame-driver")
-                .absolute(0.0, 0.0)
-                .size(1.0, 1.0)
-                .looping(LoopSpec::rotation(1.0)),
-        );
-    }
+    // Frames keep coming from `poll`'s wake-ups while anything moves.
 
     root
 }
@@ -500,7 +574,24 @@ fn main() {
             .options(opts)
             .srgb_blend(true)
             .prewarm_shaders([glass_shader().clone()])
-            .poll(poll);
+            .poll(poll)
+            .on_frame_drawn({
+                // RECA_POPUP_FPS=1 prints the frame rate, for tuning.
+                let report = std::env::var_os("RECA_POPUP_FPS").is_some();
+                let mut frames = 0u32;
+                let mut since = std::time::Instant::now();
+                move |_| {
+                    if !report {
+                        return;
+                    }
+                    frames += 1;
+                    if since.elapsed() >= Duration::from_secs(1) {
+                        eprintln!("reca-popup: {frames} frames/s");
+                        frames = 0;
+                        since = std::time::Instant::now();
+                    }
+                }
+            });
 
         let overlay = app.overlay(
             spec,
@@ -537,6 +628,17 @@ fn main() {
                             } => outputs::global_for(name),
                             _ => None,
                         };
+                        if matches!(msg, Incoming::Level(_)) {
+                            // Levels only feed the waveform's targets; the
+                            // paced animation tick draws them, so 25 updates
+                            // a second don't each force a frame of their own.
+                            overlay.update_if(move |s, tx| {
+                                s.apply(msg);
+                                tx.wake_after(Duration::from_millis(1));
+                                false
+                            });
+                            continue;
+                        }
                         let handle = overlay.clone();
                         // Showing and hiding happen on the event thread, in
                         // order with `poll`'s hide after a fade-out; deciding

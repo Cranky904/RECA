@@ -2,6 +2,17 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.7.12 — 2026-12-21
+
+### Changed
+
+- The popup uses noticeably less CPU while it's on screen: about 22% of a core instead of 31% while RECA works, and 13% instead of 21% while you speak (on a 100 Hz monitor).
+  - Animation is paced at 60 frames a second instead of following the monitor's refresh rate; the motion is soft enough that it looks the same.
+  - Microphone levels (25 a second) update the waveform's targets without forcing a frame each.
+  - Rune no longer eases the popup's hand-animated values a second time on its own springs, so transitions follow their intended curves exactly.
+  - RECA's star shapes are parsed once per accent colour instead of every frame.
+- `RECA_POPUP_FPS=1` makes `reca-popup` print its frame rate, for tuning.
+
 ## 2.7.11 — 2026-12-21
 
 ### Fixed
