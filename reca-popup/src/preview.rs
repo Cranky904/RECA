@@ -82,6 +82,20 @@ const SCENES: &[Scene] = &[
         )
     }),
     ("reply-long", |s| show(s, Mode::Reply, LONG_REPLY, false)),
+    ("reply-wide", |s| {
+        show(s, Mode::Reply, "WOW, MAXIMUM WARMTH MODE ON (◕ω◕)", false)
+    }),
+    ("reply-narrow", |s| {
+        show(s, Mode::Reply, "fill it in, it's still all lit", false)
+    }),
+    ("reply-lines", |s| {
+        show(
+            s,
+            Mode::Reply,
+            "Three things:\n1. Milk\n2. Eggs\n3. Bread",
+            false,
+        )
+    }),
     ("error", |s| {
         show(s, Mode::Error, "Microphone: no default microphone", false)
     }),

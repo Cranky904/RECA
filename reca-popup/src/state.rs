@@ -426,7 +426,9 @@ impl PopupState {
         if !self.mode.is_speaking() || measured_w <= 1.0 || measured_h <= 1.0 {
             return false;
         }
-        let clamped_w = measured_w.clamp(40.0, MAX_TEXT_W);
+        // A hair of slack so the visible copy, laid out at exactly this
+        // width, never wraps a line the measurement kept whole.
+        let clamped_w = (measured_w + 1.0).clamp(40.0, MAX_TEXT_W);
         let overflowing = measured_h > MAX_TEXT_H + 0.5;
         let clamped_h = measured_h.min(MAX_TEXT_H);
         let single_line = measured_h <= 26.0 && measured_w < MAX_TEXT_W - 2.0;
@@ -468,7 +470,7 @@ impl PopupState {
         }
         let (tw, th, _) = self.target_pill();
         let short = (tw - self.pill_w).max(th - self.pill_h).max(0.0);
-        let k = (1.0 - short / 56.0).clamp(0.0, 1.0);
+        let k = (1.0 - short / 32.0).clamp(0.0, 1.0);
         k * k * (3.0 - 2.0 * k)
     }
 

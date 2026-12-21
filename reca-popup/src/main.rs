@@ -20,10 +20,13 @@ use rune::{
     WaylandLayer, WindowSpec, canvas, col, el, row, text,
 };
 
-use state::{Incoming, Mode, PopupState, SURFACE_H, SURFACE_W, WAVEFORM_BARS};
+use state::{Incoming, MAX_TEXT_W, Mode, PopupState, SURFACE_H, SURFACE_W, WAVEFORM_BARS};
 use styles::{light_rgb, lighter_rgb, mix_rgba, srgb_color};
 
 const GLASS_WGSL: &str = include_str!("glass.wgsl");
+const REPLY_FONT: TextStyle = TextStyle::new(14.0, 500.0).family(Family::Named(
+    "Inter, DejaVu Sans, Noto Sans Symbols 2, Noto Sans CJK JP, Unifont",
+));
 /// Padding around the pill in the shader element for outer shadow and speaking halo.
 const HALO_PAD: f32 = 24.0;
 
@@ -240,19 +243,13 @@ fn reply_content(s: &PopupState, ink: Color, warning: Color, visibility: f32) ->
     } else {
         Align::Start
     };
-    const REPLY_FONT: TextStyle = TextStyle::new(14.0, 500.0).family(Family::Named(
-        "Inter, DejaVu Sans, Noto Sans Symbols 2, Noto Sans CJK JP, Unifont",
-    ));
     let reply_text = text(s.text.clone())
         .key(format!("reply-text-{}", s.text_generation))
         .w(s.reply_w)
         .wrap()
         .align(align)
         .font(REPLY_FONT)
-        .color(text_color)
-        .on_layout(|st: &mut PopupState, rect| {
-            st.sync_measured_reply(rect[2], rect[3]);
-        });
+        .color(text_color);
 
     let mut scroller = col()
         .key(format!("reply-scroll-{}", s.text_generation))
@@ -271,6 +268,22 @@ fn reply_content(s: &PopupState, ink: Color, warning: Color, visibility: f32) ->
         .center()
         .child(scroller)
         .dim(visibility)
+}
+
+/// An invisible copy of the reply laid out at its natural width (up to the
+/// bubble's maximum), which sizes the bubble. The visible text has a fixed
+/// width, so measuring it would only echo the estimate back.
+fn reply_measure(s: &PopupState) -> El {
+    text(s.text.clone())
+        .key(format!("reply-measure-{}", s.text_generation))
+        .absolute(0.0, 0.0)
+        .max_w(MAX_TEXT_W)
+        .wrap()
+        .font(REPLY_FONT)
+        .color(Color::TRANSPARENT)
+        .on_layout(|st: &mut PopupState, rect| {
+            st.sync_measured_reply(rect[2], rect[3]);
+        })
 }
 
 fn badge_view(s: &PopupState, pill_x: f32, pill_y: f32) -> Option<El> {
@@ -372,6 +385,9 @@ pub fn view(s: &PopupState, cx: &mut Cx<PopupState>) -> El {
         pill = pill.child(reply_content(s, ink, warning, reply));
     }
 
+    if s.mode.is_speaking() && !s.text.is_empty() {
+        root = root.child(reply_measure(s));
+    }
     root = root.child(glass_bg).child(pill.dim(s.glass_opacity));
 
     if let Some(badge) = badge_view(s, pill_x, pill_y) {

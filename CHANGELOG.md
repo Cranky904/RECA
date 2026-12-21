@@ -2,6 +2,13 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.7.5 — 2026-12-21
+
+### Fixed
+
+- The reply bubble fits its words. It measured the text at the width it had guessed, so narrow letters got a bubble with wide empty ends and wide text (capitals, kaomoji) wrapped onto a second line it didn't need. An invisible copy of the reply now finds its natural width.
+- Reply text waits a little longer for the bubble to grow, so it never fades in clipped at the edges.
+
 ## 2.7.4 — 2026-12-21
 
 ### Fixed
