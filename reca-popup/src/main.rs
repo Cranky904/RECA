@@ -16,8 +16,8 @@ use std::time::Duration;
 use rune::{
     Align, App, AppSpec, Color, Cursor, Cx, DisplayTarget, El, ElementShader, ExclusiveZone,
     Family, KeyPolicy, LoopSpec, OverlayHandle, OverlayInput, OverlayOptions, OverlaySpec,
-    RunOptions, ScreenEdge, ScrollSpec, ShaderSpec, ShaderStatus, ShaderUniforms, TextStyle, Tx,
-    WaylandLayer, WindowSpec, canvas, col, el, row, text,
+    RunOptions, ScreenEdge, ScrollPos, ScrollSpec, ShaderSpec, ShaderStatus, ShaderUniforms,
+    TextStyle, Tx, WaylandLayer, WindowSpec, canvas, col, el, row, text,
 };
 
 use state::{Incoming, MAX_TEXT_W, Mode, PopupState, SURFACE_H, SURFACE_W, WAVEFORM_BARS};
@@ -231,7 +231,7 @@ fn working_content(s: &PopupState, accent: Color, glow_col: Color, visibility: f
         .absolute(0.0, 0.0)
         .size(s.pill_w, s.pill_h)
         .center()
-        .scale(0.6 + 0.4 * s.work_opacity)
+        .scale(s.spark_scale)
         .child(spark)
         .dim(visibility)
 }
@@ -255,6 +255,10 @@ fn reply_content(s: &PopupState, ink: Color, warning: Color, visibility: f32) ->
         .key(format!("reply-scroll-{}", s.text_generation))
         .size(s.reply_w, s.reply_h)
         .scroll(ScrollSpec::default())
+        .on_scroll_offset_state(|st: &mut PopupState, pos: ScrollPos, _tx| {
+            st.scroll_offset = pos.offset[1];
+            st.scroll_max = pos.max[1];
+        })
         .child(reply_text);
 
     if s.overflowing {
@@ -268,6 +272,28 @@ fn reply_content(s: &PopupState, ink: Color, warning: Color, visibility: f32) ->
         .center()
         .child(scroller)
         .dim(visibility)
+}
+
+/// A slim thumb on a long reply's right edge showing where in it you are;
+/// brighter while the pointer is over the bubble.
+fn scroll_thumb(s: &PopupState, visibility: f32) -> Option<El> {
+    if !s.overflowing || s.scroll_max <= 1.0 {
+        return None;
+    }
+    let view_h = s.reply_h;
+    let track = view_h - 4.0;
+    let thumb_h = (track * view_h / (view_h + s.scroll_max)).max(18.0);
+    let progress = (s.scroll_offset / s.scroll_max).clamp(0.0, 1.0);
+    let top = (s.pill_h - view_h) * 0.5 + 2.0 + (track - thumb_h) * progress;
+    let alpha = if s.hovered { 0.42 } else { 0.22 };
+    Some(
+        el().key("reply-thumb")
+            .absolute(s.pill_w - 11.0, top)
+            .size(3.0, thumb_h)
+            .radius(1.5)
+            .fill(Color::WHITE.alpha(alpha))
+            .dim(visibility),
+    )
 }
 
 /// An invisible copy of the reply laid out at its natural width (up to the
@@ -340,6 +366,8 @@ pub fn view(s: &PopupState, cx: &mut Cx<PopupState>) -> El {
         .key("glass-shader")
         .absolute(pill_x - HALO_PAD, pill_y - HALO_PAD)
         .size(s.pill_w + HALO_PAD * 2.0, s.pill_h + HALO_PAD * 2.0)
+        // Grows from the pill's bottom edge, not the middle of its halo.
+        .origin(0.5, (HALO_PAD + s.pill_h) / (s.pill_h + HALO_PAD * 2.0))
         .scale(s.glass_scale)
         .shader(shader);
 
@@ -350,6 +378,7 @@ pub fn view(s: &PopupState, cx: &mut Cx<PopupState>) -> El {
         .size(s.pill_w, s.pill_h)
         .radius(s.pill_r)
         .clip_rounded(s.pill_r)
+        .origin(0.5, 1.0)
         .scale(s.glass_scale);
 
     if s.mode.is_speaking() && s.mode.is_shown() {
@@ -383,6 +412,9 @@ pub fn view(s: &PopupState, cx: &mut Cx<PopupState>) -> El {
     }
     if s.reply_opacity > 0.01 {
         pill = pill.child(reply_content(s, ink, warning, reply));
+        if let Some(thumb) = scroll_thumb(s, reply) {
+            pill = pill.child(thumb);
+        }
     }
 
     if s.mode.is_speaking() && !s.text.is_empty() {

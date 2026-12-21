@@ -82,6 +82,10 @@ const SCENES: &[Scene] = &[
         )
     }),
     ("reply-long", |s| show(s, Mode::Reply, LONG_REPLY, false)),
+    ("reply-overflow", |s| {
+        let text = format!("{LONG_REPLY}\n\n{LONG_REPLY}");
+        show(s, Mode::Reply, &text, false)
+    }),
     ("reply-wide", |s| {
         show(s, Mode::Reply, "WOW, MAXIMUM WARMTH MODE ON (◕ω◕)", false)
     }),

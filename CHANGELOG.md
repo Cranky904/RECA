@@ -2,6 +2,16 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.7.6 — 2026-12-21
+
+### Changed
+
+- Brought back two touches the Qt popup had: the glass pops up from its bottom edge with a slight overshoot instead of growing from the middle of its halo, and the spark springs in the same way when RECA starts working.
+
+### Added
+
+- Long replies show a slim scroll thumb on the bubble's right edge again, brighter while the pointer is over it.
+
 ## 2.7.5 — 2026-12-21
 
 ### Fixed

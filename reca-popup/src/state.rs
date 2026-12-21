@@ -267,6 +267,13 @@ pub struct PopupState {
     pub pill_r: f32,
     pub glass_opacity: f32,
     pub glass_scale: f32,
+    pub glass_scale_v: f32,
+    /// The spark's pop-in scale (springs past 1 a little, like the glass).
+    pub spark_scale: f32,
+    pub spark_scale_v: f32,
+    /// Where a long reply is scrolled to, and how far it can go.
+    pub scroll_offset: f32,
+    pub scroll_max: f32,
     pub listen_opacity: f32,
     pub work_opacity: f32,
     pub reply_opacity: f32,
@@ -311,6 +318,11 @@ impl PopupState {
             pill_r: 32.0,
             glass_opacity: 0.0,
             glass_scale: 0.9,
+            glass_scale_v: 0.0,
+            spark_scale: 0.6,
+            spark_scale_v: 0.0,
+            scroll_offset: 0.0,
+            scroll_max: 0.0,
             listen_opacity: 0.0,
             work_opacity: 0.0,
             reply_opacity: 0.0,
@@ -335,6 +347,8 @@ impl PopupState {
                 self.mode = mode;
                 if text_changed {
                     self.text = text;
+                    self.scroll_offset = 0.0;
+                    self.scroll_max = 0.0;
                 }
                 if mode.is_speaking() {
                     self.text_is_error = mode == Mode::Error;
@@ -351,6 +365,10 @@ impl PopupState {
                 }
                 if mode == Mode::Working && prev_mode != Mode::Working {
                     self.work_started = self.now;
+                    if self.work_opacity < 0.02 {
+                        self.spark_scale = 0.6;
+                        self.spark_scale_v = 0.0;
+                    }
                 }
                 if !mode.is_speaking() {
                     self.hovered = false;
@@ -364,6 +382,8 @@ impl PopupState {
                     self.pill_h = th;
                     self.pill_r = tr;
                     // What faded out with the glass last time stays gone.
+                    self.glass_scale = 0.9;
+                    self.glass_scale_v = 0.0;
                     self.listen_opacity = 0.0;
                     self.work_opacity = 0.0;
                     self.reply_opacity = 0.0;
@@ -524,10 +544,17 @@ impl PopupState {
             0.055,
             dt,
         );
-        moving |= step_exp(
+        // Pops up from the bottom edge with a little overshoot.
+        moving |= step_spring(
             &mut self.glass_scale,
+            &mut self.glass_scale_v,
             if shown { 1.0 } else { 0.9 },
-            0.075,
+            dt,
+        );
+        moving |= step_spring(
+            &mut self.spark_scale,
+            &mut self.spark_scale_v,
+            if self.mode == Mode::Working { 1.0 } else { 0.6 },
             dt,
         );
 
@@ -663,6 +690,26 @@ fn step_exp(value: &mut f32, target: f32, tau: f32, dt: f32) -> bool {
         *value += diff * factor;
         true
     }
+}
+
+/// A slightly underdamped spring (about 0.3 s to settle, ~6% overshoot),
+/// stepped in small slices so long frames stay stable.
+fn step_spring(value: &mut f32, velocity: &mut f32, target: f32, dt: f32) -> bool {
+    const OMEGA: f32 = 22.0;
+    const ZETA: f32 = 0.66;
+    if (target - *value).abs() < 0.0005 && velocity.abs() < 0.005 {
+        *value = target;
+        *velocity = 0.0;
+        return false;
+    }
+    let steps = (dt / (1.0 / 240.0)).ceil().max(1.0);
+    let h = dt / steps;
+    for _ in 0..steps as usize {
+        let accel = OMEGA * OMEGA * (target - *value) - 2.0 * ZETA * OMEGA * *velocity;
+        *velocity += accel * h;
+        *value += *velocity * h;
+    }
+    true
 }
 
 fn ease_out_cubic(t: f32) -> f32 {
