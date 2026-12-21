@@ -52,6 +52,10 @@ pub enum Incoming {
     },
     Level(f32),
     Activity(String),
+    Style {
+        style: Option<String>,
+        accent: Option<String>,
+    },
 }
 
 impl Incoming {
@@ -63,6 +67,16 @@ impl Incoming {
         }
         if let Some(activity) = obj.get("activity").and_then(|v| v.as_str()) {
             return Some(Self::Activity(activity.to_owned()));
+        }
+        if obj.contains_key("style") || obj.contains_key("accent") {
+            let style = obj.get("style").and_then(|v| v.as_str()).map(str::to_owned);
+            let accent = obj
+                .get("accent")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+            if style.is_some() || accent.is_some() {
+                return Some(Self::Style { style, accent });
+            }
         }
         if let Some(state) = obj.get("state").and_then(|v| v.as_str()) {
             let text = obj
@@ -290,7 +304,8 @@ pub struct PopupState {
     pub reply_opacity: f32,
 
     /// Whether the layer surface is mapped (tracked on the event thread).
-    pub surface_shown: bool,
+    /// `None` until the first sync with the overlay.
+    pub surface_shown: Option<bool>,
     /// The Wayland output (registry-global name) to map on next time.
     pub output: Option<u32>,
 
@@ -343,8 +358,8 @@ impl PopupState {
             listen_opacity: 0.0,
             work_opacity: 0.0,
             reply_opacity: 0.0,
-            // Unknown at startup: the first sync unmaps it explicitly.
-            surface_shown: true,
+            // Unknown at startup: the first sync maps or unmaps it explicitly.
+            surface_shown: None,
             output: None,
             now: 0.0,
             last_tick: None,
@@ -426,6 +441,21 @@ impl PopupState {
                 self.badge
                     .set_kind(kind, self.mode == Mode::Working, self.now);
                 true
+            }
+            Incoming::Style { style, accent } => {
+                let mut updated = false;
+                if let Some(name) = style {
+                    self.style = StyleSpec::by_name(&name);
+                    self.style_name = name;
+                    updated = true;
+                }
+                if let Some(hex) = accent
+                    && let Some(rgb) = parse_hex_rgb(&hex)
+                {
+                    self.accent_rgb = rgb;
+                    updated = true;
+                }
+                updated
             }
         };
         if changed {
@@ -892,5 +922,23 @@ mod tests {
         let t = run(&mut s, t, 1.5);
         assert!(!s.is_visually_visible());
         assert!(!s.tick(t + 1.0 / 60.0));
+    }
+
+    #[test]
+    fn live_style_and_accent_updates_apply_in_place() {
+        let mut s = PopupState::new("classic".into(), "#3B82F6");
+        assert_eq!(s.surface_shown, None);
+        assert!(!s.style.is_animated());
+
+        s.apply(state(Mode::Reply, "Hi"));
+        assert!(s.apply(Incoming::Style {
+            style: Some("aurora".into()),
+            accent: Some("#22C55E".into()),
+        }));
+        assert_eq!(s.style_name, "aurora");
+        assert!(s.style.is_animated());
+        assert!(s.needs_continuous_frames());
+        let expected = parse_hex_rgb("#22C55E").unwrap();
+        assert_eq!(s.accent_rgb, expected);
     }
 }

@@ -100,8 +100,8 @@ fn poll(s: &mut PopupState, now: f64, tx: &mut Tx) -> bool {
 /// once the glass has faded out. Runs on the event thread only.
 fn sync_surface(s: &mut PopupState, handle: &OverlayHandle<PopupState>) {
     let want = s.mode.is_shown() || s.is_visually_visible();
-    if want != s.surface_shown {
-        s.surface_shown = want;
+    if s.surface_shown != Some(want) {
+        s.surface_shown = Some(want);
         if want {
             // Each show maps a fresh surface on Wayland, so it can land on
             // the monitor the user is working on.
@@ -644,7 +644,7 @@ fn main() {
                         // Showing and hiding happen on the event thread, in
                         // order with `poll`'s hide after a fade-out; deciding
                         // here could let a late hide win over a new state.
-                        overlay.update(move |s, _tx| {
+                        overlay.update(move |s, tx| {
                             s.apply(msg);
                             if let Some(global) = output
                                 && s.output != Some(global)
@@ -652,7 +652,7 @@ fn main() {
                                 s.output = Some(global);
                                 // Already on screen elsewhere (a reply waits
                                 // there until clicked): follow the user over.
-                                if s.surface_shown {
+                                if s.surface_shown == Some(true) {
                                     handle.set_display(DisplayTarget::Native(
                                         NativeDisplayId::Wayland(global),
                                     ));
@@ -660,6 +660,9 @@ fn main() {
                             }
                             if is_state {
                                 sync_surface(s, &handle);
+                            }
+                            if s.needs_continuous_frames() {
+                                tx.wake_after(Duration::from_millis(1));
                             }
                         });
                     }
@@ -698,6 +701,14 @@ mod tests {
         assert!(matches!(l, Incoming::Level(v) if (v - 0.75).abs() < 0.001));
         let a = Incoming::parse_line(r#"{"activity":"web"}"#).unwrap();
         assert!(matches!(a, Incoming::Activity(ref k) if k == "web"));
+        let st = Incoming::parse_line(r##"{"style":"aurora","accent":"#22C55E"}"##).unwrap();
+        assert!(matches!(
+            st,
+            Incoming::Style {
+                style: Some(ref s),
+                accent: Some(ref c),
+            } if s == "aurora" && c == "#22C55E"
+        ));
     }
 
     #[test]

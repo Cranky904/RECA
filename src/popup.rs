@@ -72,8 +72,8 @@ impl Popup {
         Ok(Self { messages })
     }
 
-    /// A new style or accent: the popup restarts with it (what it shows is
-    /// restored), since the clear style needs a different layer namespace.
+    /// A new style or accent: applied live over stdin, restarting only when
+    /// switching to or from `clear` (which needs a different layer namespace).
     pub fn restyle(&self, appearance: config::Popup) {
         let _ = self.messages.send(Message::Restyle(appearance));
     }
@@ -219,9 +219,21 @@ async fn run(
                                     send_line(&mut stdin, &json!({"activity": icon})).await
                                 }
                                 Message::Restyle(new) => {
+                                    let needs_restart =
+                                        (appearance.style == "clear") != (new.style == "clear");
                                     appearance = new;
-                                    restyled = true;
-                                    break;
+                                    if needs_restart {
+                                        restyled = true;
+                                        break;
+                                    }
+                                    send_line(
+                                        &mut stdin,
+                                        &json!({
+                                            "style": appearance.style,
+                                            "accent": appearance.accent,
+                                        }),
+                                    )
+                                    .await
                                 }
                             };
                             if written.is_err() {

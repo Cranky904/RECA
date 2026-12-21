@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.7.17 — 2026-12-21
+
+### Fixed
+
+- Changing the popup's style or accent colour (including via the agent) now takes effect live without making the popup disappear until RECA restarts. Switching to or from `clear` (which still restarts for a different Wayland layer namespace) also maps the restarted popup immediately when a state is already active.
+
 ## 2.7.16 — 2026-12-21
 
 ### Changed
