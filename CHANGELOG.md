@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.7.10 — 2026-12-21
+
+### Changed
+
+- The spark's glow keeps the strength it had since 2.7.2 and breathes with the big star (between 45% and full), like the Qt popup's glow. With the 2.7.4 dim fix it had become noticeably fainter.
+
 ## 2.7.9 — 2026-12-21
 
 ### Fixed

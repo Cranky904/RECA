@@ -88,6 +88,14 @@ const SCENES: &[Scene] = &[
         let text = format!("{LONG_REPLY}\n\n{LONG_REPLY}");
         show(s, Mode::Reply, &text, false)
     }),
+    ("reply-emoji", |s| {
+        show(
+            s,
+            Mode::Reply,
+            "Playing lofi beats 🎵 — enjoy! ✨ ★ → ✓ ½ °C ąčęėįšųū 日本語",
+            false,
+        )
+    }),
     ("reply-wide", |s| {
         show(s, Mode::Reply, "WOW, MAXIMUM WARMTH MODE ON (◕ω◕)", false)
     }),

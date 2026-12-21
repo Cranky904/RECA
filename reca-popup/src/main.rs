@@ -234,7 +234,8 @@ fn working_content(s: &PopupState, accent: Color, glow_col: Color, visibility: f
         .blur(6.5)
         .child(glow_big)
         .child(glow_small)
-        .dim(0.65 * glow_op);
+        // Breathes with the big star, like the Qt glow (shadowOpacity 0.45–1).
+        .dim(glow_op);
 
     let spark = el()
         .key("spark")
