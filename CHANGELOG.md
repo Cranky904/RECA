@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.7.14 — 2026-12-21
+
+### Fixed
+
+- RECA never gives up on the popup for good. After five quick failures (or if the popup binary couldn't be started at all, as can happen for a moment while a rebuild replaces it) it used to run without a popup until RECA restarted; now it keeps trying once a minute and restores what should be on screen when the popup is back. A style change retries at once.
+
 ## 2.7.13 — 2026-12-21
 
 ### Changed

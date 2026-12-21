@@ -164,96 +164,74 @@ async fn run(
     let mut activity = "";
     let mut failures = 0u32;
     loop {
-        let mut command = Command::new(&binary);
-        if let Some(libs) = option_env!("RECA_POPUP_LD_LIBRARY_PATH") {
-            let value = match std::env::var("LD_LIBRARY_PATH") {
-                Ok(existing) if !existing.is_empty() => format!("{libs}:{existing}"),
-                _ => libs.to_owned(),
-            };
-            command.env("LD_LIBRARY_PATH", value);
-        }
-        command
-            .args([
-                "--surface",
-                &appearance.style,
-                "--accent",
-                &appearance.accent,
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .kill_on_drop(true);
-        let mut child: Child = match command.spawn() {
-            Ok(child) => child,
-            Err(error) => {
-                eprintln!("reca: could not start the popup: {error}");
-                return;
-            }
-        };
-        let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            return;
-        };
-        let dismissed_tx = dismissed.clone();
-        let mut clicks = tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if line.contains("\"dismiss\"") {
-                    let _ = dismissed_tx.send(());
-                }
-            }
-        });
-        // Restore what was on screen before a restart.
-        let monitor = if current.mode == Mode::Hidden {
-            None
-        } else {
-            focused_monitor().await
-        };
-        let _ = send_view(&mut stdin, &current, monitor).await;
-        let _ = send_line(&mut stdin, &json!({"activity": activity})).await;
         let started = tokio::time::Instant::now();
         let mut restyled = false;
+        match spawn_popup(&binary, &appearance) {
+            Ok((mut child, mut stdin, stdout)) => {
+                let dismissed_tx = dismissed.clone();
+                let mut clicks = tokio::spawn(async move {
+                    let mut lines = BufReader::new(stdout).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        if line.contains("\"dismiss\"") {
+                            let _ = dismissed_tx.send(());
+                        }
+                    }
+                });
+                // Restore what was on screen before a restart.
+                let monitor = if current.mode == Mode::Hidden {
+                    None
+                } else {
+                    focused_monitor().await
+                };
+                let _ = send_view(&mut stdin, &current, monitor).await;
+                let _ = send_line(&mut stdin, &json!({"activity": activity})).await;
 
-        loop {
-            tokio::select! {
-                message = messages.recv() => {
-                    let Some(message) = message else {
-                        let _ = child.kill().await;
-                        return;
-                    };
-                    let written = match message {
-                        Message::View(view) => {
-                            // Appearing: on the monitor the user is working on.
-                            let monitor = if current.mode == Mode::Hidden && view.mode != Mode::Hidden {
-                                focused_monitor().await
-                            } else {
-                                None
+                loop {
+                    tokio::select! {
+                        message = messages.recv() => {
+                            let Some(message) = message else {
+                                let _ = child.kill().await;
+                                return;
                             };
-                            current = view;
-                            send_view(&mut stdin, &current, monitor).await
+                            let written = match message {
+                                Message::View(view) => {
+                                    // Appearing: on the monitor the user is working on.
+                                    let monitor = if current.mode == Mode::Hidden
+                                        && view.mode != Mode::Hidden
+                                    {
+                                        focused_monitor().await
+                                    } else {
+                                        None
+                                    };
+                                    current = view;
+                                    send_view(&mut stdin, &current, monitor).await
+                                }
+                                Message::Level(level) if current.mode == Mode::Listening => {
+                                    send_line(&mut stdin, &json!({"level": level})).await
+                                }
+                                Message::Level(_) => Ok(()),
+                                Message::Activity(icon) => {
+                                    activity = icon;
+                                    send_line(&mut stdin, &json!({"activity": icon})).await
+                                }
+                                Message::Restyle(new) => {
+                                    appearance = new;
+                                    restyled = true;
+                                    break;
+                                }
+                            };
+                            if written.is_err() {
+                                break;
+                            }
                         }
-                        Message::Level(level) if current.mode == Mode::Listening => {
-                            send_line(&mut stdin, &json!({"level": level})).await
-                        }
-                        Message::Level(_) => Ok(()),
-                        Message::Activity(icon) => {
-                            activity = icon;
-                            send_line(&mut stdin, &json!({"activity": icon})).await
-                        }
-                        Message::Restyle(new) => {
-                            appearance = new;
-                            restyled = true;
-                            break;
-                        }
-                    };
-                    if written.is_err() {
-                        break;
+                        _ = &mut clicks => break,
                     }
                 }
-                _ = &mut clicks => break,
+                let _ = child.kill().await;
             }
+            // Also while a rebuild replaces the binary: try again shortly.
+            Err(error) => eprintln!("reca: could not start the popup: {error:#}"),
         }
-
-        let _ = child.kill().await;
         if restyled {
             continue;
         }
@@ -261,15 +239,68 @@ async fn run(
             failures = 0;
         }
         failures += 1;
-        if failures > 5 {
-            eprintln!("reca: the popup keeps crashing; running without it");
-            // Drain messages so senders never block or error.
-            while messages.recv().await.is_some() {}
-            return;
+        // Never give up for good (a GPU hiccup at login shouldn't cost the
+        // popup until RECA restarts), but stop hammering after a few tries.
+        let delay = if failures > 5 {
+            if failures == 6 {
+                eprintln!("reca: the popup keeps stopping; trying again every minute");
+            }
+            Duration::from_secs(60)
+        } else {
+            eprintln!("reca: the popup stopped; restarting it");
+            Duration::from_millis(500 * failures as u64)
+        };
+        // Meanwhile keep track of what it should show when it's back.
+        let deadline = tokio::time::Instant::now() + delay;
+        loop {
+            tokio::select! {
+                message = messages.recv() => match message {
+                    None => return,
+                    Some(Message::View(view)) => current = view,
+                    Some(Message::Activity(icon)) => activity = icon,
+                    Some(Message::Level(_)) => {}
+                    Some(Message::Restyle(new)) => {
+                        // A new look is worth trying right away.
+                        appearance = new;
+                        failures = 0;
+                        break;
+                    }
+                },
+                _ = tokio::time::sleep_until(deadline) => break,
+            }
         }
-        eprintln!("reca: the popup stopped; restarting it");
-        tokio::time::sleep(Duration::from_millis(500 * failures as u64)).await;
     }
+}
+
+fn spawn_popup(
+    binary: &PathBuf,
+    appearance: &config::Popup,
+) -> Result<(Child, ChildStdin, tokio::process::ChildStdout)> {
+    let mut command = Command::new(binary);
+    if let Some(libs) = option_env!("RECA_POPUP_LD_LIBRARY_PATH") {
+        let value = match std::env::var("LD_LIBRARY_PATH") {
+            Ok(existing) if !existing.is_empty() => format!("{libs}:{existing}"),
+            _ => libs.to_owned(),
+        };
+        command.env("LD_LIBRARY_PATH", value);
+    }
+    command
+        .args([
+            "--surface",
+            &appearance.style,
+            "--accent",
+            &appearance.accent,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true);
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("running {}", binary.display()))?;
+    let stdin = child.stdin.take().context("the popup has no stdin")?;
+    let stdout = child.stdout.take().context("the popup has no stdout")?;
+    Ok((child, stdin, stdout))
 }
 
 async fn send_view(
