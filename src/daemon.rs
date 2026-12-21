@@ -122,7 +122,11 @@ pub async fn run() -> Result<()> {
     } else {
         None
     };
-    let desktop = Desktop::new(config.sound.clone(), ipc_tx.clone());
+    let desktop = Desktop::new(
+        config.sound.clone(),
+        config.popup.accent.clone(),
+        ipc_tx.clone(),
+    );
     let context = Watcher::spawn(config.context.clone());
     let services = ipc::Services {
         computer: computer.clone(),
@@ -444,6 +448,7 @@ impl Daemon {
         }
         if config.popup != self.config.popup {
             self.popup.restyle(config.popup.clone());
+            self.desktop.set_accent(config.popup.accent.clone());
         }
         if config.context != self.config.context {
             self.context.set_settings(config.context.clone());

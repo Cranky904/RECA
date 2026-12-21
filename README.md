@@ -122,7 +122,7 @@ selection_seconds = 120        # attach text highlighted this recently; 0 never 
 style = "classic"              # classic smoked midnight frost solid graphite obsidian slate mist
                                # liquid clear holo aurora grain starlight tide bubble shimmer
                                # ember retro lava prism fireflies
-accent = "#3B82F6"             # spark, speaking glow, hands-free edge, badges
+accent = "#3B82F6"             # spark, speaking glow, hands-free edge, badges, panel buttons
 ```
 
 Logs go to stderr (or `journalctl --user -u reca -f` for the service). Set `RECA_DEBUG=1` for timings, Whisper/Vulkan details and per-turn cost.

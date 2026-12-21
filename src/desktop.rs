@@ -23,12 +23,20 @@ pub struct Desktop {
 }
 
 impl Desktop {
-    pub fn new(sound: config::Sound, commands: mpsc::UnboundedSender<ipc::Command>) -> Self {
+    pub fn new(
+        sound: config::Sound,
+        accent: String,
+        commands: mpsc::UnboundedSender<ipc::Command>,
+    ) -> Self {
         Self {
             sound: Arc::new(Mutex::new(sound)),
             music: Arc::new(tokio::sync::Mutex::new(None)),
-            panels: Panels::new(commands),
+            panels: Panels::new(commands, accent),
         }
+    }
+
+    pub fn set_accent(&self, accent: String) {
+        self.panels.set_accent(accent);
     }
 
     pub fn set_sound(&self, settings: config::Sound) {

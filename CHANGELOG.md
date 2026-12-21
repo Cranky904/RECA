@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.7.13 — 2026-12-21
+
+### Changed
+
+- Floating panels follow `[popup] accent`: primary buttons (the approval panel's Allow too) and focus rings use your accent colour instead of always RECA blue. Panels the agent styles as whole documents keep their own look.
+
 ## 2.7.12 — 2026-12-21
 
 ### Changed

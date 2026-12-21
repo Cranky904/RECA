@@ -102,16 +102,33 @@ struct State {
 pub struct Panels {
     inner: Arc<Mutex<State>>,
     commands: mpsc::UnboundedSender<ipc::Command>,
+    /// `[popup] accent`, for buttons and focus rings in RECA's panel style.
+    accent: Arc<std::sync::Mutex<String>>,
 }
 
 impl Panels {
     /// `commands` receives requests and listening toggles from panel buttons.
-    pub fn new(commands: mpsc::UnboundedSender<ipc::Command>) -> Self {
+    pub fn new(commands: mpsc::UnboundedSender<ipc::Command>, accent: String) -> Self {
         apply_window_rule();
         Self {
             inner: Arc::new(Mutex::new(State::default())),
             commands,
+            accent: Arc::new(std::sync::Mutex::new(accent)),
         }
+    }
+
+    /// New panels (and updated ones) use this accent colour.
+    pub fn set_accent(&self, accent: String) {
+        if let Ok(mut current) = self.accent.lock() {
+            *current = accent;
+        }
+    }
+
+    fn accent(&self) -> String {
+        self.accent
+            .lock()
+            .map(|accent| accent.clone())
+            .unwrap_or_default()
     }
 
     pub async fn count(&self) -> usize {
@@ -274,7 +291,7 @@ impl Panels {
                         "op": "show",
                         "id": id,
                         "title": format!("{TITLE_PREFIX}{id}"),
-                        "html": html.map(wrap_html),
+                        "html": html.map(|html| wrap_html(html, &self.accent())),
                         "width": panel.width,
                         "height": panel.height,
                     }),
@@ -775,16 +792,29 @@ const BRIDGE: &str = r#"<script>
 })();
 </script>"#;
 
+/// RECA's panel style in another accent colour than the default blue.
+/// (`accent` is validated as `#RRGGBB` when the settings load.)
+fn accent_style(accent: &str) -> String {
+    if accent.is_empty() || accent.eq_ignore_ascii_case("#3B82F6") {
+        return String::new();
+    }
+    format!(
+        "<style>:root {{ --blue: {accent}; }} \
+         button.primary:hover {{ background: color-mix(in srgb, {accent} 85%, black); }}</style>"
+    )
+}
+
 /// Fragments get RECA's style; whole documents keep their own. Either way
 /// the bridge script goes first in the head.
-pub fn wrap_html(html: &str) -> String {
+pub fn wrap_html(html: &str, accent: &str) -> String {
     // ASCII lowercasing keeps byte offsets valid for slicing `html`.
     let lower = html.to_ascii_lowercase();
     let is_document =
         lower.contains("<html") || lower.contains("<body") || lower.contains("<!doctype");
     if !is_document {
         return format!(
-            "<!doctype html><html><head><meta charset=\"utf-8\">{BRIDGE}{BASE_STYLE}</head><body>{html}</body></html>"
+            "<!doctype html><html><head><meta charset=\"utf-8\">{BRIDGE}{BASE_STYLE}{}</head><body>{html}</body></html>",
+            accent_style(accent)
         );
     }
     // Just after the opening tag `<name …>` (not `<header>` for `<head`).
@@ -810,16 +840,21 @@ mod tests {
 
     #[test]
     fn fragments_get_the_style_and_documents_keep_theirs() {
-        let fragment = wrap_html("<h1>Hi</h1>");
+        let fragment = wrap_html("<h1>Hi</h1>", "#3B82F6");
         assert!(fragment.contains(BASE_STYLE) && fragment.contains(BRIDGE));
-        assert!(fragment.ends_with("<body><h1>Hi</h1></body></html>"));
-        let document =
-            wrap_html("<!DOCTYPE html><html><head><title>x</title></head><body>y</body></html>");
+        assert!(fragment.ends_with("</style></head><body><h1>Hi</h1></body></html>"));
+        assert!(!fragment.contains("color-mix"));
+        let green = wrap_html("<h1>Hi</h1>", "#22C55E");
+        assert!(green.contains("--blue: #22C55E;"));
+        let document = wrap_html(
+            "<!DOCTYPE html><html><head><title>x</title></head><body>y</body></html>",
+            "#22C55E",
+        );
         assert!(!document.contains(BASE_STYLE));
         assert!(document.starts_with("<!DOCTYPE html><html><head><script>"));
-        let body_only = wrap_html("<!doctype html><body><header>y</header></body>");
+        let body_only = wrap_html("<!doctype html><body><header>y</header></body>", "");
         assert!(body_only.starts_with("<!doctype html><script>"));
-        let accented = wrap_html("<body>İstanbul</body>");
+        let accented = wrap_html("<body>İstanbul</body>", "");
         assert!(accented.starts_with("<script>"));
     }
 
