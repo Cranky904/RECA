@@ -131,6 +131,16 @@ Logs go to stderr (or `journalctl --user -u reca -f` for the service). Set `RECA
 
 `./run.sh build` builds everything: the Rust daemon (`src/`), the Rune GPU popup (`reca-popup/`), and the QtWebEngine panel helper (`popup/`). The daemon drives both helpers over stdin and stdout. Then run `nix-shell --run 'cargo test --workspace'`.
 
+To look at the popup without putting it on screen, build its preview mode into a separate target directory and render a scene to a PNG (software Vulkan works, so the GPU stays out of it):
+
+```sh
+nix-shell --run 'cargo build --release -p reca-popup --features preview --target-dir target/preview'
+nix-shell --run 'RECA_POPUP_PREVIEW=1 RECA_PREVIEW_STYLE=liquid LD_LIBRARY_PATH=$RECA_POPUP_LD_LIBRARY_PATH \
+  target/preview/release/reca-popup --scene reply --at 1.5 --snap reply.png'
+```
+
+`--list-scenes` lists the states; `--scene tour --frames 285 --fps 30 --out frames/` steps through every transition. `RECA_POPUP_FPS=1` makes a running popup print its frame rate.
+
 | Module | Role |
 | --- | --- |
 | `hotkey.rs` | evdev push-to-talk (hold, tap-to-latch, modifier cancel, double tap) |
