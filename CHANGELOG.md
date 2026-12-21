@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.7.3 — 2026-12-21
+
+### Fixed
+
+- Added an explicit CSS font fallback chain (`Inter, DejaVu Sans, Noto Sans Symbols 2, Noto Sans CJK JP, Unifont`) on reply text so kaomoji, symbols, and CJK punctuation (`(･ω･)`, `(◕ω◕)`, `★`, etc.) render cleanly instead of tofu boxes.
+
 ## 2.7.2 — 2026-12-21
 
 ### Fixed

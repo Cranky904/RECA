@@ -13,9 +13,9 @@ use std::time::Duration;
 
 use rune::{
     Align, App, AppSpec, Color, Cursor, Cx, DisplayTarget, El, ElementShader, ExclusiveZone,
-    KeyPolicy, LoopSpec, OverlayHandle, OverlayInput, OverlayOptions, OverlaySpec, RunOptions,
-    ScreenEdge, ScrollSpec, ShaderSpec, ShaderUniforms, TextStyle, Tx, WaylandLayer, WindowSpec,
-    canvas, col, el, row, text,
+    Family, KeyPolicy, LoopSpec, OverlayHandle, OverlayInput, OverlayOptions, OverlaySpec,
+    RunOptions, ScreenEdge, ScrollSpec, ShaderSpec, ShaderUniforms, TextStyle, Tx, WaylandLayer,
+    WindowSpec, canvas, col, el, row, text,
 };
 
 use state::{Incoming, Mode, PopupState, SURFACE_H, SURFACE_W, WAVEFORM_BARS};
@@ -239,12 +239,15 @@ fn reply_content(s: &PopupState, ink: Color, warning: Color) -> El {
     } else {
         Align::Start
     };
+    const REPLY_FONT: TextStyle = TextStyle::new(14.0, 500.0).family(Family::Named(
+        "Inter, DejaVu Sans, Noto Sans Symbols 2, Noto Sans CJK JP, Unifont",
+    ));
     let reply_text = text(s.text.clone())
         .key(format!("reply-text-{}", s.text_generation))
         .w(s.reply_w)
         .wrap()
         .align(align)
-        .font(TextStyle::new(14.0, 500.0))
+        .font(REPLY_FONT)
         .color(text_color)
         .on_layout(|st: &mut PopupState, rect| {
             st.sync_measured_reply(rect[2], rect[3]);
