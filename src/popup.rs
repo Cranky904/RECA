@@ -341,3 +341,38 @@ async fn send_line(stdin: &mut ChildStdin, value: &serde_json::Value) -> std::io
     stdin.write_all(&line).await?;
     stdin.flush().await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_popup_that_cant_start_is_retried_not_abandoned() {
+        let (messages, receiver) = mpsc::unbounded_channel();
+        let (dismissed, _clicks) = mpsc::unbounded_channel();
+        let task = tokio::spawn(run(
+            PathBuf::from("/nonexistent/reca-popup"),
+            receiver,
+            dismissed,
+            config::Popup::default(),
+        ));
+        // Still running, waiting to retry, and taking messages meanwhile.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!task.is_finished());
+        messages
+            .send(Message::View(View {
+                mode: Mode::Reply,
+                text: "hi".into(),
+                hands_free: false,
+            }))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!task.is_finished());
+        // It ends only with RECA.
+        drop(messages);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("the supervisor stops when RECA does")
+            .unwrap();
+    }
+}
