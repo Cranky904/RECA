@@ -2,6 +2,16 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.7.18 — 2026-12-21
+
+### Added
+
+- You can pick a model's version: say "switch to Sonnet 5.6", or write `model = "sonnet 5.6"` in the config. `sonnet` alone still means the version your installed Claude Code defaults to, which can trail the newest one.
+
+### Changed
+
+- RECA tries a model before switching to it by voice. One that doesn't work is reported and the old model stays, instead of leaving RECA unable to answer. The confirmation names the exact version.
+
 ## 2.7.17 — 2026-12-21
 
 ### Fixed

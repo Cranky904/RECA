@@ -75,7 +75,7 @@ RECA runs one long-lived `claude -p` process in stream-json mode with:
   - `key`, `type_text` and `mouse` for **computer use**: chords, holds, any Unicode text, clicks, scrolling and drags through Wayland virtual input devices. Mouse coordinates are pixels of the latest screenshot, and `screenshot_after` checks the result in the same step. While the agent is in control, your cursor's outline turns blue, using a recoloured copy of your XCursor theme.
   - `set_trigger`, `list_triggers` and `delete_trigger` for **Intuition**: the agent wakes itself up at a time (once, daily, every N minutes) or on an event. Events can be a window opening, closing, gaining focus or changing title; a process starting or exiting; a shell command finishing or failing; a file or folder changing; a desktop notification; or an area of the screen changing or settling down after a change. Screen areas are watched locally from tiny frames every 2 seconds, so watching costs no Claude usage. Ask "remind me at 6", "when Steam opens, mute Discord" or "if a cargo build fails, look at why". Each trigger has a cooldown and there's an hourly cap, so a noisy trigger can't eat your limits. `reca triggers` lists them. Command triggers need the shell hook (`reca install-shell-hook` for fish).
   - `usage`: your Claude usage limits (5-hour and weekly windows, reset times, extra usage), from the report Claude Code sends with every request. The agent checks it only when you ask.
-  - `get_settings`, `set_hotkey` and `set_model`, so you can just ask it to change the talk key or its model.
+  - `get_settings`, `set_hotkey` and `set_model`, so you can just ask it to change the talk key or its model, down to the version ("switch to Sonnet 5.6"). A model is tried before it's saved, so a version your account or Claude Code can't use leaves the old one in place.
 - **Its own home** at `~/.local/share/reca/home`, with a personal memory in `memory/` (indexed by `MEMORY.md`), separate from your other Claude Code projects. It can still reach your whole home directory.
 - **Low usage of your Claude limits.** By default it runs Sonnet at low effort, and its toolset and persona are deliberately small. Replies are one short sentence, and a soft chime plays when one arrives. After an hour without requests the next one starts a fresh conversation, and memory carries over. Bigger jobs can go to a subagent on another model.
 
@@ -95,7 +95,7 @@ model = "large-v3-turbo-q8_0"  # looked up in ~/.local/share/reca/models and NoK
 languages = ["en"]             # add more to auto-detect among them; [] means any language
 
 [agent]
-model = "sonnet"
+model = "sonnet"               # Claude Code's default version; or "sonnet 5.6", "opus 5.6", a full model ID
 effort = "low"
 fast_mode = false              # quicker replies, billed as extra usage on your Claude account
 permission_mode = "bypassPermissions"

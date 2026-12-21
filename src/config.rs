@@ -119,7 +119,8 @@ impl Default for Audio {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Agent {
-    /// Claude Code model alias (`sonnet`, `opus`, `haiku`) or full model ID.
+    /// Claude Code model alias (`sonnet`, `opus`, `haiku`), a specific version
+    /// (`sonnet 5.6`) or a full model ID; see [`model_id`].
     pub model: String,
     /// Claude Code effort level (`low`, `medium`, `high`, `xhigh`, `max`). Empty: CLI default.
     pub effort: String,
@@ -401,6 +402,30 @@ pub fn parse_key(key: &str) -> Result<evdev::KeyCode> {
     evdev::KeyCode::from_str(&name).map_err(|_| anyhow::anyhow!("unknown key name {key:?}"))
 }
 
+/// The name Claude Code's `--model` takes for a model setting. A bare alias
+/// (`sonnet`) means whatever version the installed Claude Code maps it to,
+/// which trails new releases, so `sonnet 5.6` is spelled out as
+/// `claude-sonnet-5-6`. Anything else (full IDs included) is passed through.
+pub fn model_id(model: &str) -> String {
+    let model = model.trim();
+    let lower = model.to_lowercase();
+    let mut parts = lower
+        .split(|c: char| c.is_whitespace() || matches!(c, '-' | '.' | '_'))
+        .filter(|part| !part.is_empty() && *part != "claude");
+    let family = parts.next().unwrap_or_default();
+    let version: Vec<&str> = parts.collect();
+    let is_family = !family.is_empty() && family.chars().all(|c| c.is_ascii_alphabetic());
+    let is_version = !version.is_empty()
+        && version
+            .iter()
+            .all(|part| part.chars().all(|c| c.is_ascii_digit()));
+    if is_family && is_version {
+        format!("claude-{family}-{}", version.join("-"))
+    } else {
+        model.to_owned()
+    }
+}
+
 /// Updates one value in the config file, keeping the rest of the file
 /// (including comments) intact, and validates the result before writing.
 pub fn set_value(section: &str, key: &str, value: toml_edit::Item) -> Result<()> {
@@ -478,7 +503,8 @@ min_duration_ms = 250
 max_duration_s = 300
 
 [agent]
-# Claude Code model: sonnet, opus, haiku, or a full model ID.
+# Claude Code model: sonnet, opus or haiku for the version your Claude Code
+# defaults to, a specific version like "sonnet 5.6", or a full model ID.
 model = "sonnet"
 # low, medium, high, xhigh or max. Lower uses less of your Claude limits.
 effort = "low"
@@ -575,6 +601,25 @@ mod tests {
         config.popup.style = "lava".into();
         config.popup.accent = "green".into();
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn model_versions_become_full_ids() {
+        for (setting, id) in [
+            ("sonnet 5.6", "claude-sonnet-5-6"),
+            ("Claude Opus 5.6", "claude-opus-5-6"),
+            ("sonnet-5.6", "claude-sonnet-5-6"),
+            ("opus 5", "claude-opus-5"),
+            ("claude-sonnet-5-6", "claude-sonnet-5-6"),
+            ("claude-haiku-4-5-20251001", "claude-haiku-4-5-20251001"),
+            // Aliases and other IDs are Claude Code's to interpret.
+            (" sonnet ", "sonnet"),
+            ("sonnet[1m]", "sonnet[1m]"),
+            ("claude-sonnet-5-6[1m]", "claude-sonnet-5-6[1m]"),
+            ("claude-3-5-sonnet-20241022", "claude-3-5-sonnet-20241022"),
+        ] {
+            assert_eq!(model_id(setting), id, "{setting:?}");
+        }
     }
 
     #[test]

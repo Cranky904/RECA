@@ -333,11 +333,11 @@ fn tools() -> Value {
         },
         {
             "name": "set_model",
-            "description": "Permanently change the Claude model RECA runs on (and optionally its effort level). Use only when the user asks. Takes effect right after the current reply; the conversation continues.",
+            "description": "Permanently change the Claude model RECA runs on or its version (and optionally its effort level). Use only when the user asks. The model is tried first and an error means nothing changed. Takes effect right after the current reply; the conversation continues.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "model": {"type": "string", "description": "sonnet, opus, haiku, or a full Claude model ID."},
+                    "model": {"type": "string", "description": "A family alone (sonnet, opus, haiku) for the version Claude Code defaults to, which can be older than the newest; a specific version like \"sonnet 5.6\" when the user names one; or a full Claude model ID."},
                     "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"]}
                 },
                 "required": ["model"]
@@ -392,7 +392,7 @@ async fn call(params: &Value) -> Value {
         "usage" => usage::report().map(text),
         "get_settings" => get_settings().map(text),
         "set_hotkey" => set_hotkey(arguments).map(text),
-        "set_model" => set_model(arguments).map(text),
+        "set_model" => set_model(arguments).await.map(text),
         "set_appearance" => set_appearance(arguments).map(text),
         _ => Err(anyhow!("unknown tool {name}")),
     };
@@ -791,25 +791,79 @@ fn set_hotkey(arguments: &Value) -> Result<String> {
     Ok(format!("Push-to-talk is now {}.", names.join(" + ")))
 }
 
-fn set_model(arguments: &Value) -> Result<String> {
+/// Checks the model with Claude Code before saving it: RECA couldn't answer
+/// at all (not even to change it back) on a model that doesn't work.
+async fn set_model(arguments: &Value) -> Result<String> {
     let model = arguments["model"]
         .as_str()
-        .map(str::trim)
+        .map(config::model_id)
         .filter(|model| !model.is_empty())
         .context("model is required")?;
     if model.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        bail!("model names contain no spaces");
+        bail!("unknown model {model:?}; use a name like sonnet, \"sonnet 5.6\" or a full model ID");
     }
+    let effort = arguments["effort"].as_str();
+    if let Some(effort) = effort
+        && !["low", "medium", "high", "xhigh", "max"].contains(&effort)
+    {
+        bail!("effort must be low, medium, high, xhigh or max");
+    }
+    let agent = Config::load()?.agent;
+    let used = try_model(&agent.claude_path, &model)
+        .await
+        .with_context(|| format!("{model} doesn't work, so the model was not changed"))?;
     config::set_value("agent", "model", toml_edit::value(model))?;
-    let mut message = format!("RECA will run on {model} from the next reply on.");
-    if let Some(effort) = arguments["effort"].as_str() {
-        if !["low", "medium", "high", "xhigh", "max"].contains(&effort) {
-            bail!("effort must be low, medium, high, xhigh or max");
-        }
+    let mut message = format!("RECA will run on {used}");
+    if let Some(effort) = effort {
         config::set_value("agent", "effort", toml_edit::value(effort))?;
-        message = format!("RECA will run on {model} with {effort} effort from the next reply on.");
+        message.push_str(&format!(" with {effort} effort"));
     }
+    message.push_str(" from the next reply on.");
     Ok(message)
+}
+
+/// Sends a minimal request to `model` and returns the ID that answered (an
+/// alias like `sonnet` resolves to a specific version).
+async fn try_model(claude_path: &str, model: &str) -> Result<String> {
+    let request = tokio::process::Command::new(claude_path)
+        .args(["-p", "--model", model, "--output-format", "json"])
+        .args(["--effort", "low"])
+        .args(["--setting-sources", "", "--tools", ""])
+        .args(["--strict-mcp-config", "--no-session-persistence"])
+        .args(["--system-prompt", "Reply with ok."])
+        .arg("ok")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(std::time::Duration::from_secs(60), request)
+        .await
+        .context("Claude Code didn't answer within a minute")?
+        .with_context(|| format!("could not start Claude Code ({claude_path})"))?;
+    model_used(&String::from_utf8_lossy(&output.stdout), model).with_context(|| {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim().lines().last().unwrap_or("no details");
+        format!("Claude Code reported: {detail}")
+    })?
+}
+
+/// Reads `claude -p --output-format json`: the model that answered, the
+/// request's error, or `None` when there is no result at all.
+fn model_used(stdout: &str, requested: &str) -> Option<Result<String>> {
+    let result = stdout
+        .lines()
+        .rev()
+        .find_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|value| value["type"] == "result")?;
+    if result["is_error"] != false {
+        let reason = result["result"].as_str().unwrap_or("the request failed");
+        return Some(Err(anyhow!("{}", reason.trim())));
+    }
+    let used = result["modelUsage"]
+        .as_object()
+        .filter(|models| !models.contains_key(requested))
+        .and_then(|models| models.keys().next())
+        .map_or(requested, String::as_str);
+    Some(Ok(used.to_owned()))
 }
 
 fn set_appearance(arguments: &Value) -> Result<String> {
@@ -890,6 +944,20 @@ mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    #[test]
+    fn model_checks_report_the_version_or_the_error() {
+        let ok = r#"{"type":"result","is_error":false,"result":"ok","modelUsage":{"claude-sonnet-5-5":{}}}"#;
+        assert_eq!(
+            model_used(ok, "sonnet").unwrap().unwrap(),
+            "claude-sonnet-5-5"
+        );
+        let failed =
+            r#"{"type":"result","is_error":true,"result":"No such model.","modelUsage":{}}"#;
+        let error = model_used(failed, "claude-haiku-9").unwrap().unwrap_err();
+        assert_eq!(error.to_string(), "No such model.");
+        assert!(model_used("", "sonnet").is_none());
     }
 
     #[tokio::test]

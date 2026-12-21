@@ -467,7 +467,7 @@ impl Manager {
                 "stream-json",
             ])
             .arg("--verbose")
-            .args(["--model", &self.config.model])
+            .args(["--model", &config::model_id(&self.config.model)])
             .args(["--permission-mode", &self.config.permission_mode])
             .args(["--setting-sources", "project"])
             .arg("--strict-mcp-config")
