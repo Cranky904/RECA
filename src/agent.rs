@@ -16,7 +16,10 @@ use std::{
     collections::VecDeque,
     path::PathBuf,
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU16, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -89,7 +92,8 @@ impl Agent {
             state: State::load(),
             child: None,
             generation: 0,
-            pending: 0,
+            pending: Vec::new(),
+            tracks_messages: false,
             origin: Origin::Desktop,
             current,
             queue: VecDeque::new(),
@@ -179,6 +183,24 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
+/// A UUID for a message, by which Claude Code reports what became of it. It
+/// ends up in the saved conversation, so it's unique across restarts too.
+fn message_id() -> String {
+    static COUNT: AtomicU16 = AtomicU16::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as u64)
+        .unwrap_or(0);
+    format!(
+        "{:08x}-{:04x}-4{:03x}-8000-{:08x}{:04x}",
+        nanos >> 32,
+        (nanos >> 16) & 0xffff,
+        (nanos >> 4) & 0xfff,
+        std::process::id(),
+        COUNT.fetch_add(1, Ordering::Relaxed),
+    )
+}
+
 struct Running {
     child: Child,
     stdin: ChildStdin,
@@ -189,6 +211,13 @@ enum Output {
     Exited(u64, String),
 }
 
+/// A message Claude Code hasn't answered yet.
+struct Pending {
+    id: String,
+    /// Whether a turn has taken it up, so that turn's result answers it.
+    started: bool,
+}
+
 struct Manager {
     config: AgentConfig,
     home: PathBuf,
@@ -196,7 +225,13 @@ struct Manager {
     state: State,
     child: Option<Running>,
     generation: u64,
-    pending: usize,
+    /// Messages sent and not answered yet, oldest first. Claude Code folds
+    /// messages that arrive during a turn into it, so one result can answer
+    /// several of them.
+    pending: Vec<Pending>,
+    /// Whether the running Claude Code reports which messages a turn took up
+    /// (`command_lifecycle`); older versions don't.
+    tracks_messages: bool,
     /// Where the pending requests came from.
     origin: Origin,
     current: Current,
@@ -233,7 +268,7 @@ impl Manager {
                 }
                 Some(line) = output.recv() => self.output(line, &output_tx).await,
             }
-            while self.pending == 0
+            while self.pending.is_empty()
                 && let Some((origin, text)) = self.queue.pop_front()
             {
                 self.deliver(origin, text, &output_tx).await;
@@ -252,7 +287,7 @@ impl Manager {
     /// Follow-ups from the same place join the running task; a request from
     /// elsewhere waits for its turn.
     async fn send(&mut self, origin: Origin, text: String, output: &mpsc::UnboundedSender<Output>) {
-        if self.pending > 0 && origin != self.origin {
+        if !self.pending.is_empty() && origin != self.origin {
             self.queue.push_back((origin, text));
             self.report_busy();
         } else {
@@ -261,7 +296,7 @@ impl Manager {
     }
 
     fn report_busy(&self) {
-        let working = self.pending > 0;
+        let working = !self.pending.is_empty();
         let here = (working && self.origin == Origin::Desktop)
             || self.queue.iter().any(|(from, _)| *from == Origin::Desktop);
         let any = working || !self.queue.is_empty();
@@ -282,7 +317,7 @@ impl Manager {
         output: &mpsc::UnboundedSender<Output>,
     ) {
         self.set_origin(origin);
-        if self.pending == 0 && self.idle_expired() {
+        if self.pending.is_empty() && self.idle_expired() {
             // Starting over keeps old context from being re-sent on every turn.
             self.stop().await;
             self.state.session_id = None;
@@ -291,14 +326,16 @@ impl Manager {
             let _ = self.events.send(Event::Error(origin, format!("{error:#}")));
             // The daemon marks itself busy as soon as it sends a request;
             // without this the spark would spin forever over the error.
-            if self.pending == 0 {
+            if self.pending.is_empty() {
                 self.set_origin(Origin::Desktop);
                 self.report_busy();
             }
             return;
         }
+        let id = message_id();
         let message = json!({
             "type": "user",
+            "uuid": id,
             "message": {"role": "user", "content": [{"type": "text", "text": text}]},
         });
         let written = match self.child.as_mut() {
@@ -313,17 +350,17 @@ impl Manager {
             // Earlier requests went down with the process (its exit is
             // ignored once stopped), so nothing is pending any more.
             self.stop().await;
-            self.pending = 0;
+            self.pending.clear();
             self.reply = None;
             self.clear_tools();
             self.set_origin(Origin::Desktop);
             self.report_busy();
             return;
         }
-        if self.pending == 0 {
+        if self.pending.is_empty() {
             self.reply = None;
         }
-        self.pending += 1;
+        self.pending.push(Pending { id, started: false });
         self.report_busy();
         self.state.last_activity = now();
         self.state.save();
@@ -338,7 +375,7 @@ impl Manager {
             }
             !matches(*origin)
         });
-        let stop = self.pending > 0 && matches(self.origin);
+        let stop = !self.pending.is_empty() && matches(self.origin);
         if stop {
             dropped.push(self.origin);
         }
@@ -353,7 +390,7 @@ impl Manager {
         // Killing and resuming is deterministic, unlike interrupting a turn
         // that may have more queued messages behind it.
         self.stop().await;
-        self.pending = 0;
+        self.pending.clear();
         self.reply = None;
         self.restart_after_turn = false;
         self.clear_tools();
@@ -382,7 +419,7 @@ impl Manager {
             return;
         }
         eprintln!("reca: agent model is now {}", self.config.model);
-        if self.pending > 0 {
+        if !self.pending.is_empty() {
             self.restart_after_turn = true;
         } else {
             self.stop().await;
@@ -426,8 +463,8 @@ impl Manager {
                 // The next start picks up the current settings anyway.
                 self.restart_after_turn = false;
                 self.clear_tools();
-                if self.pending > 0 {
-                    self.pending = 0;
+                if !self.pending.is_empty() {
+                    self.pending.clear();
                     let message = if detail.is_empty() {
                         "Claude Code stopped unexpectedly".into()
                     } else {
@@ -452,6 +489,15 @@ impl Manager {
                     self.state.save();
                 }
                 self.check_fast_mode(&value);
+            }
+            Some("command_lifecycle") => {
+                self.tracks_messages = true;
+                if value["state"] != "queued"
+                    && let Some(id) = value["command_uuid"].as_str()
+                    && let Some(message) = self.pending.iter_mut().find(|sent| sent.id == id)
+                {
+                    message.started = true;
+                }
             }
             Some("rate_limit_event") => usage::save(&value["rate_limit_info"]),
             Some("assistant") => {
@@ -478,7 +524,7 @@ impl Manager {
                 self.update_activity();
             }
             Some("result") => {
-                self.pending = self.pending.saturating_sub(1);
+                self.settle_answered();
                 let text = value["result"].as_str().unwrap_or_default();
                 if value["is_error"].as_bool() == Some(true) {
                     let message = if text.trim().is_empty() {
@@ -503,7 +549,7 @@ impl Manager {
                         value["total_cost_usd"].as_f64().unwrap_or(0.0)
                     );
                 }
-                if self.pending == 0 {
+                if self.pending.is_empty() {
                     self.clear_tools();
                     let _ = self
                         .events
@@ -521,6 +567,16 @@ impl Manager {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// A turn ended: every message it took up is answered, however many that
+    /// is. Messages that came too late for it get a turn of their own.
+    fn settle_answered(&mut self) {
+        if self.tracks_messages {
+            self.pending.retain(|message| !message.started);
+        } else if !self.pending.is_empty() {
+            self.pending.remove(0);
         }
     }
 
@@ -622,6 +678,7 @@ impl Manager {
             }
         };
         self.generation += 1;
+        self.tracks_messages = false;
         let generation = self.generation;
         let stdin = child.stdin.take().context("Claude Code has no stdin")?;
         let stdout = child.stdout.take().context("Claude Code has no stdout")?;
@@ -859,7 +916,8 @@ mod tests {
             state: State::default(),
             child: None,
             generation: 0,
-            pending: 0,
+            pending: Vec::new(),
+            tracks_messages: false,
             origin: Origin::Desktop,
             current: Arc::new(Mutex::new(Origin::Desktop)),
             queue: VecDeque::new(),
@@ -871,6 +929,13 @@ mod tests {
             activity: None,
         };
         (manager, received)
+    }
+
+    fn sent(id: &str) -> Pending {
+        Pending {
+            id: id.into(),
+            started: false,
+        }
     }
 
     #[tokio::test]
@@ -899,7 +964,7 @@ mod tests {
         let (mut manager, mut received) = manager("/nonexistent/claude");
         let (output, _lines) = mpsc::unbounded_channel();
         // A Discord task is running when the user speaks.
-        manager.pending = 1;
+        manager.pending = vec![sent("1")];
         manager.set_origin(Origin::Discord(7));
         manager.send(Origin::Desktop, "hi".into(), &output).await;
         assert_eq!(manager.queue.len(), 1);
@@ -920,14 +985,14 @@ mod tests {
                 here: false
             })
         );
-        assert_eq!((manager.pending, manager.queue.len()), (1, 0));
+        assert_eq!((manager.pending.len(), manager.queue.len()), (1, 0));
         // `reca cancel` stops everything.
         manager.cancel(None, &output).await;
         assert_eq!(
             received.try_recv(),
             Ok(Event::Cancelled(Origin::Discord(7)))
         );
-        assert_eq!(manager.pending, 0);
+        assert!(manager.pending.is_empty());
     }
 
     /// A finished turn answers whoever asked, and its tools show no badge
@@ -936,7 +1001,7 @@ mod tests {
     async fn replies_go_back_to_where_the_request_came_from() {
         let (mut manager, mut received) = manager("/nonexistent/claude");
         let (output, _lines) = mpsc::unbounded_channel();
-        manager.pending = 1;
+        manager.pending = vec![sent("1")];
         manager.set_origin(Origin::Discord(7));
         let tool = json!({"type": "assistant", "message": {"content": [
             {"type": "tool_use", "id": "1", "name": "Bash"}
@@ -954,6 +1019,53 @@ mod tests {
             ))
         );
         assert_eq!(*manager.current.lock().unwrap(), Origin::Desktop);
+    }
+
+    /// Speaking while RECA works adds to the running turn, which then ends
+    /// with a single result for all of it.
+    #[tokio::test]
+    async fn one_result_answers_every_message_its_turn_took_up() {
+        let (mut manager, mut received) = manager("/nonexistent/claude");
+        let (output, _lines) = mpsc::unbounded_channel();
+        let lifecycle = |id: &str, state: &str| json!({"type": "command_lifecycle", "command_uuid": id, "state": state});
+        let result = |text: &str| json!({"type": "result", "is_error": false, "result": text});
+        manager.pending = vec![sent("1"), sent("2"), sent("3")];
+        for (id, state) in [
+            ("1", "queued"),
+            ("1", "started"),
+            ("2", "queued"),
+            ("2", "started"),
+            ("2", "completed"),
+            ("3", "queued"),
+        ] {
+            manager.handle(lifecycle(id, state), &output).await;
+        }
+        // The third came too late for this turn, so RECA is still busy.
+        manager.handle(result("first"), &output).await;
+        assert_eq!(manager.pending.len(), 1);
+        assert!(received.try_recv().is_err());
+        manager.handle(lifecycle("1", "completed"), &output).await;
+        manager.handle(lifecycle("3", "started"), &output).await;
+        manager.handle(result("second"), &output).await;
+        assert_eq!(
+            received.try_recv(),
+            Ok(Event::Reply(Origin::Desktop, Some("second".into())))
+        );
+        assert_eq!(
+            received.try_recv(),
+            Ok(Event::Busy {
+                any: false,
+                here: false
+            })
+        );
+    }
+
+    #[test]
+    fn message_ids_are_unique_uuids() {
+        let (first, second) = (message_id(), message_id());
+        assert_ne!(first, second);
+        let groups: Vec<usize> = first.split('-').map(str::len).collect();
+        assert_eq!(groups, [8, 4, 4, 4, 12]);
     }
 
     #[test]

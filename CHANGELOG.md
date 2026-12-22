@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.1 — 2026-12-22
+
+### Fixed
+
+- Talking to RECA while it was working could leave it on the working spark for good, with no more replies shown until the task was cancelled. Claude Code answers messages that arrive during a task together, and RECA kept waiting for one answer to each.
+
 ## 2.9.0 — 2026-12-22
 
 ### Added
