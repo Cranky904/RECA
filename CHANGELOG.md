@@ -2,6 +2,13 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.8.2 — 2026-12-22
+
+### Changed
+
+- People listed as `"ignore"` under `[discord.users]` can be sent messages, files and pictures when you ask, while anything they write is still dropped unread.
+- The README and the default settings warn that giving other people access to RECA breaks Anthropic's terms, since it runs on your Claude account.
+
 ## 2.8.1 — 2026-12-22
 
 ### Fixed

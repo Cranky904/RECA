@@ -345,14 +345,15 @@ impl Discord {
             .unwrap_or_default()
     }
 
-    /// Everyone RECA may talk to.
+    /// Everyone RECA may send messages to when you ask: you and all listed
+    /// users. Those set to `ignore` can receive but not write.
     pub fn people(&self) -> Vec<u64> {
         let owner = self.owner();
         let listed = self
             .users
             .keys()
             .filter_map(|id| id.parse().ok())
-            .filter(|user| Some(*user) != owner && self.access(*user) != Access::Ignore);
+            .filter(|user| Some(*user) != owner);
         owner.into_iter().chain(listed).collect()
     }
 
@@ -699,6 +700,11 @@ friend_messages_per_day = 15
 
 [discord.users]
 # Everyone else is ignored unless listed here by user ID:
+#   "ignore": their messages are dropped unread, but you can have RECA
+#             message them.
+# Careful: Anthropic's terms don't allow making your Claude account available
+# to anyone else, so "friend" and "admin" for other people can cost you the
+# account. Your own alts are fine.
 #   "friend": their own separate chat with web browsing, nothing on this PC.
 #             They use your Claude limits; needs `reca friends-token` once.
 #   "admin":  everything you can do, files and shell included.
@@ -775,7 +781,7 @@ mod tests {
         assert_eq!(discord.access(333), Access::Admin);
         assert_eq!(discord.access(444), Access::Ignore);
         assert_eq!(discord.access(555), Access::Ignore);
-        assert_eq!(discord.people(), [111, 222, 333]);
+        assert_eq!(discord.people(), [111, 222, 333, 444]);
         assert_eq!(discord.friend_messages_per_day, 15);
         assert_eq!(Discord::default().access(0), Access::Ignore);
 

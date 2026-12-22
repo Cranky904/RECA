@@ -1047,7 +1047,9 @@ mod tests {
         assert_eq!(discord.recipient(Some("bob b")).unwrap(), 2);
         assert_eq!(discord.recipient(Some("@Bob")).unwrap(), 2);
         assert_eq!(discord.recipient(Some("4")).unwrap(), 4);
-        assert!(discord.recipient(Some("3")).is_err());
+        // Ignored people can't write, but you can still message them.
+        assert_eq!(discord.recipient(Some("3")).unwrap(), 3);
+        assert_eq!(discord.access(3), Access::Ignore);
         assert!(discord.recipient(Some("99")).is_err());
         // Working for someone on Discord, "send me" means them.
         assert!(!discord.is_remote());
