@@ -229,6 +229,9 @@ fn command(
         .arg(mcp.to_string())
         .arg("--settings")
         .arg(settings.to_string())
+        // Conversations otherwise keep the prompt they started with, even
+        // after an update changes it.
+        .args(["--system-prompt-snapshot", "off"])
         .arg("--system-prompt")
         .arg(PERSONA.replace("{name}", &plain_name(name)));
     if !config.effort.trim().is_empty() {

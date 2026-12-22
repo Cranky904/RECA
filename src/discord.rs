@@ -345,7 +345,9 @@ impl Discord {
         match self.0.friends.admit(user, limit) {
             Admission::Welcome => {}
             Admission::LimitReached => {
-                let text = format!("That's all {limit} messages for today. Talk to you tomorrow!");
+                let text = format!(
+                    "That's all {limit} messages for today. Talk to you tomorrow! (´・ω・)ﾉ"
+                );
                 return self.say(user, &text).await;
             }
             Admission::Silent => return Ok(()),
@@ -367,7 +369,7 @@ impl Discord {
             Err(error) => {
                 // The details may say things about this computer.
                 self.0.friends.refund(user);
-                self.say(user, "⚠️ I can't answer right now. Try again later.")
+                self.say(user, "I can't answer right now, try again later (｡•́︿•̀｡)")
                     .await?;
                 Err(error)
             }

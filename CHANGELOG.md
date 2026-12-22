@@ -2,6 +2,14 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.8.1 — 2026-12-22
+
+### Fixed
+
+- Friends' Discord chats have RECA's kaomoji too. They came from RECA's personal memory, which friends' chats can't see, so friends got plain emoji.
+- RECA picks kaomoji that Markdown doesn't mangle, in the popup and on Discord.
+- Friends' running conversations pick up personality changes from updates right away.
+
 ## 2.8.0 — 2026-12-22
 
 ### Added
