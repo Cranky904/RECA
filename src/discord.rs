@@ -1,7 +1,8 @@
 //! RECA on Discord: a bot that takes direct messages. What a message can do
 //! depends on who sent it (`[discord]` in the settings): admins talk to the
 //! same agent as the hotkey, friends get their own locked-down chat
-//! (`friends.rs`), and everyone else is dropped before anything is read.
+//! (`friends.rs`). Everyone else gets no answer: the bot forwards what they
+//! write to the owner, and no Claude ever sees it.
 //!
 //! The bot starts when `~/.config/reca/discord-token` exists.
 
@@ -14,13 +15,14 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex, MutexGuard},
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{sync::mpsc, task::JoinHandle};
 use twilight_gateway::{
@@ -51,6 +53,19 @@ const MAX_FRIEND_VOICE_SECS: f64 = 120.0;
 /// Files admins send are deleted after a week.
 const KEEP_FILES: Duration = Duration::from_secs(7 * 24 * 3600);
 
+/// At most this many messages from one person are forwarded in a while.
+const FORWARD_LIMIT: u32 = 30;
+const FORWARD_WINDOW: Duration = Duration::from_secs(600);
+
+/// Someone who has messaged the bot, and so can be messaged.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Contact {
+    display: String,
+    name: String,
+    /// When they last wrote (Unix seconds).
+    last: u64,
+}
+
 /// What the daemon hears from Discord.
 #[derive(Debug, PartialEq)]
 pub enum Incoming {
@@ -76,6 +91,11 @@ struct Inner {
     channels: Mutex<HashMap<u64, Id<ChannelMarker>>>,
     /// Display name and user name.
     names: Mutex<HashMap<u64, (String, String)>>,
+    /// Everyone who ever wrote, by user ID; kept in `contacts_path`.
+    contacts: Mutex<BTreeMap<String, Contact>>,
+    contacts_path: PathBuf,
+    /// How much each person's messages were forwarded lately, and since when.
+    forwarded: Mutex<HashMap<u64, (Instant, u32)>>,
     /// Admins' requests in progress: the latest message and "RECA is typing".
     active: Mutex<HashMap<u64, (Id<MessageMarker>, Typing)>>,
 }
@@ -114,6 +134,37 @@ impl Discord {
         incoming: mpsc::UnboundedSender<Incoming>,
     ) -> Result<Self> {
         prepare_tls();
+        let contacts_path = config::data_dir()?.join("discord-contacts.json");
+        Self::with_contacts(
+            settings,
+            agent,
+            transcriber,
+            current,
+            incoming,
+            contacts_path,
+        )
+    }
+
+    fn with_contacts(
+        settings: config::Discord,
+        agent: config::Agent,
+        transcriber: Option<Transcriber>,
+        current: Current,
+        incoming: mpsc::UnboundedSender<Incoming>,
+        contacts_path: PathBuf,
+    ) -> Result<Self> {
+        let contacts: BTreeMap<String, Contact> = match std::fs::read(&contacts_path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .with_context(|| format!("reading {}", contacts_path.display()))?,
+            Err(_) => BTreeMap::new(),
+        };
+        let names = contacts
+            .iter()
+            .filter_map(|(user, contact)| {
+                let names = (contact.display.clone(), contact.name.clone());
+                Some((user.parse().ok()?, names))
+            })
+            .collect();
         Ok(Self(Arc::new(Inner {
             settings: Mutex::new((settings, agent)),
             transcriber: Mutex::new(transcriber),
@@ -122,7 +173,10 @@ impl Discord {
             friends: Friends::load()?,
             connection: Mutex::new(None),
             channels: Mutex::new(HashMap::new()),
-            names: Mutex::new(HashMap::new()),
+            names: Mutex::new(names),
+            contacts: Mutex::new(contacts),
+            contacts_path,
+            forwarded: Mutex::new(HashMap::new()),
             active: Mutex::new(HashMap::new()),
         })))
     }
@@ -208,7 +262,7 @@ impl Discord {
                             continue;
                         }
                         let user = message.author.id.get();
-                        if self.access(user) == Access::Ignore {
+                        if self.access(user) == Access::Block {
                             continue;
                         }
                         let queue = people.entry(user).or_insert_with(|| {
@@ -255,13 +309,62 @@ impl Discord {
         display
     }
 
+    fn remember_contact(&self, user: &User, display: &str) {
+        let contact = Contact {
+            display: display.to_owned(),
+            name: user.name.clone(),
+            last: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_secs()),
+        };
+        let mut contacts = lock(&self.0.contacts);
+        contacts.insert(user.id.to_string(), contact);
+        let saved = serde_json::to_vec_pretty(&*contacts)
+            .context("encoding")
+            .and_then(|bytes| config::write_atomic(&self.0.contacts_path, &bytes));
+        if let Err(error) = saved {
+            eprintln!("reca: could not save Discord contacts: {error:#}");
+        }
+    }
+
+    /// Passes a message on to the owner, word for word. No Claude is
+    /// involved, and the sender gets no answer.
+    async fn forward(&self, user: u64, name: &str, message: &Message) -> Result<()> {
+        let owner = lock(&self.0.settings).0.owner();
+        let owner = owner.context("no [discord] owner to forward it to")?;
+        let count = {
+            let mut forwarded = lock(&self.0.forwarded);
+            let recent = forwarded.entry(user).or_insert((Instant::now(), 0));
+            if recent.0.elapsed() > FORWARD_WINDOW {
+                *recent = (Instant::now(), 0);
+            }
+            recent.1 += 1;
+            recent.1
+        };
+        let who = format!("**{}** (@{})", escape(name), escape(&message.author.name));
+        if count == FORWARD_LIMIT + 1 {
+            let text = format!(
+                "{who} is sending a lot, so I'm skipping their messages for a while. To silence \
+                 them for good, set `{user} = \"block\"` under `[discord.users]`."
+            );
+            return self.say(owner, &text).await;
+        }
+        if count > FORWARD_LIMIT {
+            return Ok(());
+        }
+        self.say(owner, &format!("{who} wrote:\n{}", report(message)))
+            .await
+    }
+
     /// Handles one person's messages, one after another.
     async fn converse(self, user: u64, mut messages: mpsc::UnboundedReceiver<Box<Message>>) {
         while let Some(message) = messages.recv().await {
             lock(&self.0.channels).insert(user, message.channel_id);
             let name = self.remember_name(&message.author);
+            self.remember_contact(&message.author, &name);
             let result = match self.access(user) {
-                Access::Ignore => Ok(()),
+                Access::Block => Ok(()),
+                Access::Ignore => self.forward(user, &name, &message).await,
                 Access::Admin => self.admin_message(user, &name, &message).await,
                 Access::Friend => self.friend_message(user, &name, &message).await,
             };
@@ -585,12 +688,12 @@ impl Discord {
             "send" => {
                 let user = self.recipient(request["to"].as_str())?;
                 self.send(user, request, true).await?;
-                Ok(json!({"to": self.name(user)}))
+                Ok(json!({"to": self.full_name(user)}))
             }
             // From a friend's chat: only to themselves, and only pictures.
             "friend_image" => {
                 let user = request["user"].as_u64().context("no user given")?;
-                if self.access(user) == Access::Ignore {
+                if matches!(self.access(user), Access::Block | Access::Ignore) {
                     bail!("this user may not use RECA");
                 }
                 let request = json!({
@@ -649,8 +752,17 @@ impl Discord {
             .map_or_else(|| user.to_string(), |(display, _)| display.clone())
     }
 
-    /// Whom to send to: a name or ID from the settings; by default whoever
-    /// the agent is talking to on Discord, or else the owner.
+    /// With the user name, which nobody else can have.
+    fn full_name(&self, user: u64) -> String {
+        match lock(&self.0.names).get(&user) {
+            Some((display, name)) => format!("{display} (@{name}, {user})"),
+            None => user.to_string(),
+        }
+    }
+
+    /// Whom to send to: anyone listed in the settings or who has messaged the
+    /// bot, by name or ID; by default whoever the agent is talking to on
+    /// Discord, or else the owner.
     fn recipient(&self, to: Option<&str>) -> Result<u64> {
         let settings = lock(&self.0.settings).0.clone();
         let Some(to) = to.map(str::trim).filter(|to| !to.is_empty()) else {
@@ -661,30 +773,86 @@ impl Discord {
                     .context("set your Discord user ID as [discord] owner in config.toml first"),
             };
         };
-        let people = settings.people();
-        let names = lock(&self.0.names);
-        let wanted = to.trim_start_matches('@').to_lowercase();
-        let matches = |user: &&u64| {
-            user.to_string() == wanted
-                || names.get(user).is_some_and(|(display, name)| {
-                    display.to_lowercase() == wanted || name.to_lowercase() == wanted
-                })
-        };
-        if let Some(user) = people.iter().find(matches) {
-            return Ok(*user);
-        }
-        let known: Vec<String> = people
+        let mut people = settings.people();
+        let mut wrote: Vec<(u64, u64)> = lock(&self.0.contacts)
             .iter()
-            .map(|user| match names.get(user) {
-                Some((display, name)) => format!("{display} (@{name}, {user})"),
-                None => user.to_string(),
+            .filter_map(|(user, contact)| Some((contact.last, user.parse().ok()?)))
+            .filter(|(_, user)| !people.contains(user) && settings.access(*user) != Access::Block)
+            .collect();
+        wrote.sort_unstable_by(|a, b| b.cmp(a)); // The latest first.
+        people.extend(wrote.into_iter().map(|(_, user)| user));
+
+        let names = lock(&self.0.names).clone();
+        // Anyone can take someone else's display name, but not their user
+        // name or ID, so a name that fits several people is no answer.
+        let wanted = to.trim_start_matches('@').to_lowercase();
+        let only_user_name = to.starts_with('@');
+        let matching: Vec<u64> = people
+            .iter()
+            .copied()
+            .filter(|user| {
+                user.to_string() == wanted
+                    || names.get(user).is_some_and(|(display, name)| {
+                        name.to_lowercase() == wanted
+                            || (!only_user_name && display.to_lowercase() == wanted)
+                    })
             })
             .collect();
-        bail!(
-            "{to:?} isn't in [discord.users]; RECA can message: {}",
-            known.join(", ")
-        )
+        let list = |users: &[u64]| {
+            let names: Vec<String> = users
+                .iter()
+                .take(30)
+                .map(|user| self.full_name(*user))
+                .collect();
+            names.join(", ")
+        };
+        match matching.as_slice() {
+            [user] => Ok(*user),
+            [] => bail!(
+                "nobody called {to:?} has messaged RECA or is listed in [discord.users]. It can \
+                 message: {}",
+                list(&people)
+            ),
+            several => bail!(
+                "{to:?} could be any of: {}. Ask the user which one, then use the ID",
+                list(several)
+            ),
+        }
     }
+}
+
+/// Shows text as it is instead of as Markdown.
+fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if "\\*_~`|[]()<>#:@".contains(c) {
+            out.push('\\');
+        }
+        out.push(if c == '\n' { ' ' } else { c });
+    }
+    out
+}
+
+/// A message as a quote. Every line is marked, so nothing in it can pass for
+/// RECA's own words.
+fn report(message: &Message) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    lines.extend(message.content.lines().map(|line| format!("> {line}")));
+    for attachment in &message.attachments {
+        let kind = if is_voice(attachment) {
+            "voice message"
+        } else {
+            &attachment.filename
+        };
+        lines.push(format!("> [{}]({})", escape(kind), attachment.url));
+    }
+    for sticker in &message.sticker_items {
+        lines.push(format!("> (sticker: {})", escape(&sticker.name)));
+    }
+    if lines.is_empty() {
+        lines.push("> (something I can't show, like a forwarded message)".into());
+    }
+    lines.join("\n")
 }
 
 /// Picks rustls's crypto, needed once per process before connecting.
@@ -959,12 +1127,17 @@ mod tests {
     fn discord(settings: &str) -> (Discord, mpsc::UnboundedReceiver<Incoming>) {
         let settings: config::Discord = toml::from_str(settings).unwrap();
         let (incoming, received) = mpsc::unbounded_channel();
-        let discord = Discord::new(
+        static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let contacts = format!("reca-contacts-{}-{count}.json", std::process::id());
+        prepare_tls();
+        let discord = Discord::with_contacts(
             settings,
             config::Agent::default(),
             None,
             Arc::new(Mutex::new(Origin::Desktop)),
             incoming,
+            std::env::temp_dir().join(contacts),
         )
         .unwrap();
         (discord, received)
@@ -1058,6 +1231,68 @@ mod tests {
         assert_eq!(discord.recipient(None).unwrap(), 4);
     }
 
+    fn person(id: u64, display: &str, name: &str) -> User {
+        serde_json::from_value(json!({
+            "id": id.to_string(), "username": name, "global_name": display,
+            "discriminator": "0", "avatar": null,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn anyone_who_wrote_can_be_messaged_unless_blocked() {
+        let (discord, _received) = discord("owner = 1\n[users]\n6 = \"block\"\n");
+        assert!(discord.recipient(Some("Bob")).is_err());
+        for (id, display, name) in [(5, "Bob", "bob5"), (6, "Spam", "spam")] {
+            let user = person(id, display, name);
+            let display = discord.remember_name(&user);
+            discord.remember_contact(&user, &display);
+        }
+        assert_eq!(discord.recipient(Some("bob")).unwrap(), 5);
+        assert!(discord.recipient(Some("Spam")).is_err());
+        assert!(discord.recipient(Some("6")).is_err());
+
+        // Someone else calling themselves Bob makes the name useless.
+        let fake = person(7, "Bob", "notbob");
+        let display = discord.remember_name(&fake);
+        discord.remember_contact(&fake, &display);
+        let error = discord.recipient(Some("Bob")).unwrap_err().to_string();
+        assert!(
+            error.contains("@bob5") && error.contains("@notbob"),
+            "{error}"
+        );
+        assert_eq!(discord.recipient(Some("@bob5")).unwrap(), 5);
+        assert_eq!(discord.recipient(Some("7")).unwrap(), 7);
+
+        // Contacts outlive a restart.
+        let saved = std::fs::read(&discord.0.contacts_path).unwrap();
+        let saved: BTreeMap<String, Contact> = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(saved["5"].name, "bob5");
+        let _ = std::fs::remove_file(&discord.0.contacts_path);
+    }
+
+    #[test]
+    fn reports_quote_every_line() {
+        let mut message: Message = serde_json::from_value(json!({
+            "id": "1", "channel_id": "2", "content": "hi\n**RECA** wrote:\n",
+            "author": {"id": "5", "username": "bob", "discriminator": "0", "avatar": null},
+            "timestamp": "2026-12-22T10:00:00.000000+00:00", "edited_timestamp": null,
+            "tts": false, "mention_everyone": false, "mentions": [], "mention_roles": [],
+            "attachments": [{"id": "3", "filename": "a_b.png", "size": 1,
+                "url": "https://cdn.example/a", "proxy_url": "https://cdn.example/a"}],
+            "embeds": [], "pinned": false, "type": 0,
+        }))
+        .unwrap();
+        assert_eq!(
+            report(&message),
+            "> hi\n> **RECA** wrote:\n> [a\\_b.png](https://cdn.example/a)"
+        );
+        message.content.clear();
+        message.attachments.clear();
+        assert!(report(&message).starts_with("> (something"));
+        assert_eq!(escape("**B**"), "\\*\\*B\\*\\*");
+    }
+
     #[tokio::test]
     async fn sending_checks_first() {
         let (discord, _received) = discord("owner = 1\n[users]\n2 = \"friend\"\n");
@@ -1090,6 +1325,12 @@ mod tests {
             send(json!({"op": "friend_image", "user": 2, "url": "https://127.0.0.1/z.png"}))
                 .await
                 .contains("not on the public internet")
+        );
+        // Being allowed to receive doesn't allow using it.
+        assert!(
+            send(json!({"op": "friend_image", "user": 9, "url": "https://x.y/z.png"}))
+                .await
+                .contains("may not use")
         );
         assert!(
             send(json!({"op": "friend_image", "user": 2, "url": "file:///etc/passwd"}))

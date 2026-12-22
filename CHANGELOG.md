@@ -2,6 +2,14 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.0 — 2026-12-22
+
+### Added
+
+- What other people write to the Discord bot is forwarded to your DMs, with attachments. They get no reply, and Claude never sees it.
+- RECA can message anyone who has written to the bot, by display name, @username or user ID. When a name fits several people it asks which one, so nobody can get your messages by copying a friend's name.
+- `"block"` under `[discord.users]` drops someone's messages unread. `"ignore"`, like not being listed, now means forwarded but not answered.
+
 ## 2.8.2 — 2026-12-22
 
 ### Changed

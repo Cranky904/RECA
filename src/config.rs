@@ -295,11 +295,14 @@ impl Default for Popup {
     }
 }
 
-/// What a Discord user may do. Anyone not listed is ignored.
+/// What a Discord user may do. Anyone not listed is `Ignore`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Access {
     /// Their messages are dropped unread.
+    Block,
+    /// RECA never answers; their messages are forwarded to you, without
+    /// Claude seeing them.
     #[default]
     Ignore,
     /// Their own separate chat with web browsing: nothing on this computer.
@@ -345,15 +348,14 @@ impl Discord {
             .unwrap_or_default()
     }
 
-    /// Everyone RECA may send messages to when you ask: you and all listed
-    /// users. Those set to `ignore` can receive but not write.
+    /// You and everyone listed, except the blocked.
     pub fn people(&self) -> Vec<u64> {
         let owner = self.owner();
         let listed = self
             .users
             .keys()
             .filter_map(|id| id.parse().ok())
-            .filter(|user| Some(*user) != owner);
+            .filter(|user| Some(*user) != owner && self.access(*user) != Access::Block);
         owner.into_iter().chain(listed).collect()
     }
 
@@ -699,9 +701,10 @@ owner = ""
 friend_messages_per_day = 15
 
 [discord.users]
-# Everyone else is ignored unless listed here by user ID:
-#   "ignore": their messages are dropped unread, but you can have RECA
-#             message them.
+# RECA never answers anyone not listed here, but forwards what they write to
+# you (Claude doesn't see it), and you can have it message them. By user ID:
+#   "block":  their messages are dropped unread.
+#   "ignore": like everyone not listed.
 # Careful: Anthropic's terms don't allow making your Claude account available
 # to anyone else, so "friend" and "admin" for other people can cost you the
 # account. Your own alts are fine.
@@ -771,7 +774,7 @@ mod tests {
     #[test]
     fn discord_ignores_everyone_not_listed() {
         let parsed: Config = toml::from_str(
-            "[discord]\nowner = 111\n[discord.users]\n222 = \"friend\"\n333 = \"admin\"\n444 = \"ignore\"\n",
+            "[discord]\nowner = 111\n[discord.users]\n222 = \"friend\"\n333 = \"admin\"\n444 = \"ignore\"\n666 = \"block\"\n",
         )
         .unwrap();
         assert!(parsed.validate().is_ok());
@@ -780,6 +783,7 @@ mod tests {
         assert_eq!(discord.access(222), Access::Friend);
         assert_eq!(discord.access(333), Access::Admin);
         assert_eq!(discord.access(444), Access::Ignore);
+        assert_eq!(discord.access(666), Access::Block);
         assert_eq!(discord.access(555), Access::Ignore);
         assert_eq!(discord.people(), [111, 222, 333, 444]);
         assert_eq!(discord.friend_messages_per_day, 15);

@@ -75,13 +75,13 @@ friend_messages_per_day = 15
 [discord.users]
 234567890123456789 = "friend"
 345678901234567890 = "admin"   # an alt of yours
-456789012345678901 = "ignore"  # you can message them through RECA; they can't write to it
+456789012345678901 = "block"   # not even forwarded
 ```
 
 | Access | What they get |
 | --- | --- |
-| not listed | Nothing: the message is dropped unread, without a reply |
-| `"ignore"` | The same, but you can ask RECA to send them messages, files and pictures |
+| not listed, or `"ignore"` | No reply. What they write is forwarded to your DMs, word for word; Claude never sees it |
+| `"block"` | Nothing: the message is dropped unread |
 | `"friend"` | Their own chat with web browsing and pictures. No shell, files, desktop, memory or other conversations, and no pages on your home network |
 | `"admin"` | Everything you can do, in your conversation |
 
@@ -91,6 +91,8 @@ An admin runs commands as you, so whoever gets into that Discord account gets in
 > [Anthropic's consumer terms](https://www.anthropic.com/legal/consumer-terms) forbid making your Claude account available to anyone else, and `"friend"` or `"admin"` access for another person does that. It can get your account suspended. Sending people things yourself through RECA is different: you are the one using it.
 
 **Friends** use your Claude limits, and pages they open are fetched from your internet connection. Claude Code tells the model your account's email address, so friends' chats run separately on a token that doesn't carry it: run `claude setup-token`, then `reca friends-token` and paste the result.
+
+You can have RECA message **anyone who has written to it** ("send Bob a picture of a red panda", "tell @bob I'm on my way"), or answer by using Discord's Reply on a forwarded message. If a display name fits several people, RECA asks which one. Someone who floods the bot is skipped after 30 messages in 10 minutes. It's fair to tell people that a person reads what they send, for example in the bot's description.
 
 DM "stop" to cancel your request. Files you send are kept in `~/.local/share/reca/discord-files` for a week.
 

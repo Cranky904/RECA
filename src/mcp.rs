@@ -268,7 +268,7 @@ fn tools() -> Value {
                     "text": {"type": "string"},
                     "files": {"type": "array", "items": {"type": "string"}, "description": "Local paths (~/ allowed)."},
                     "image_urls": {"type": "array", "items": {"type": "string"}, "description": "Direct https links to picture files; they are downloaded and attached."},
-                    "to": {"type": "string", "description": "Another person from [discord.users] in the settings, by name or user ID."}
+                    "to": {"type": "string", "description": "Someone else: anyone who has messaged the bot or is listed in the settings, by display name, @username or user ID."}
                 }
             }
         },
