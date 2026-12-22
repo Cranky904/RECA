@@ -44,6 +44,9 @@ pkgs.mkShell {
   RECA_FLUIDSYNTH = "${pkgs.fluidsynth}/bin/fluidsynth";
   RECA_SOUNDFONT = "${pkgs.soundfont-generaluser-gs}/share/soundfonts/GeneralUser-GS.sf2";
 
+  # Decodes Discord voice messages.
+  RECA_FFMPEG = "${pkgs.ffmpeg-headless}/bin/ffmpeg";
+
   RECA_DEV_SHELL = "1";
 
   shellHook = ''

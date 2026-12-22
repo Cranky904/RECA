@@ -2,7 +2,7 @@
 //! (which also keeps a second daemon from starting), and for the JSON
 //! requests the agent's tools send to the daemon's services.
 
-use crate::{computer::Computer, config, desktop::Desktop, intuition::Intuition};
+use crate::{computer::Computer, config, desktop::Desktop, discord::Discord, intuition::Intuition};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc};
@@ -69,6 +69,7 @@ pub struct Services {
     pub computer: Option<Arc<Computer>>,
     pub intuition: Option<Intuition>,
     pub desktop: Option<Desktop>,
+    pub discord: Option<Discord>,
 }
 
 pub async fn serve(
@@ -83,14 +84,13 @@ pub async fn serve(
             let (read, mut write) = stream.into_split();
             let mut lines = BufReader::new(read).lines();
             if let Ok(Some(line)) = lines.next_line().await {
-                let json_request =
-                    ["computer", "intuition", "desktop"]
-                        .into_iter()
-                        .find_map(|service| {
-                            line.strip_prefix(service)
-                                .and_then(|rest| rest.strip_prefix(' '))
-                                .map(|request| (service, request))
-                        });
+                let json_request = ["computer", "intuition", "desktop", "discord"]
+                    .into_iter()
+                    .find_map(|service| {
+                        line.strip_prefix(service)
+                            .and_then(|rest| rest.strip_prefix(' '))
+                            .map(|request| (service, request))
+                    });
                 if let Some((service, request)) = json_request {
                     let reply = json_reply(&services, service, request).await;
                     let _ = write.write_all(format!("{reply}\n").as_bytes()).await;
@@ -124,6 +124,10 @@ async fn json_reply(services: &Services, service: &str, request: &str) -> Value 
         "desktop" => match &services.desktop {
             Some(desktop) => desktop.handle(&request).await,
             None => Err(anyhow::anyhow!("RECA's desktop services aren't running")),
+        },
+        "discord" => match &services.discord {
+            Some(discord) => discord.handle(&request).await,
+            None => Err(anyhow::anyhow!("RECA's Discord service isn't running")),
         },
         _ => match &services.intuition {
             Some(intuition) => intuition.manage(request).await,
@@ -166,6 +170,11 @@ pub async fn computer(request: &Value) -> Result<Value> {
 /// Clipboard writes, music and panels (used by `reca mcp`).
 pub async fn desktop(request: &Value) -> Result<Value> {
     json_request("desktop", request).await
+}
+
+/// Messages to Discord, and whether the current request came from there.
+pub async fn discord(request: &Value) -> Result<Value> {
+    json_request("discord", request).await
 }
 
 /// Manages triggers or reports an event to Intuition.

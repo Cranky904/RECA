@@ -2,6 +2,7 @@
 //! badge linger/swap state machine, and smooth animations.
 
 use crate::glyphs;
+use crate::markdown::Rich;
 use crate::styles::{StyleSpec, parse_hex_rgb};
 
 pub const SURFACE_W: f32 = 560.0;
@@ -262,6 +263,8 @@ pub struct PopupState {
 
     pub mode: Mode,
     pub text: String,
+    /// `text` as drawn: a reply's Markdown rendered, an error as it is.
+    pub rich: Rich,
     /// The words on show are an error (drawn in the warning colour), kept
     /// while they fade out into another state.
     pub text_is_error: bool,
@@ -325,6 +328,7 @@ impl PopupState {
             accent_rgb,
             mode: Mode::Hidden,
             text: String::new(),
+            rich: Rich::default(),
             text_is_error: false,
             text_generation: 0,
             hands_free: false,
@@ -379,15 +383,22 @@ impl PopupState {
                 let prev_mode = self.mode;
                 // Words only change for a new reply; the old ones fade out
                 // with the glass or cross-fade into the next state.
-                let text_changed = mode.is_speaking() && self.text != text;
+                let is_error = mode == Mode::Error;
+                let text_changed =
+                    mode.is_speaking() && (self.text != text || self.text_is_error != is_error);
                 self.mode = mode;
                 if text_changed {
+                    self.rich = if is_error {
+                        Rich::plain(&text)
+                    } else {
+                        Rich::parse(&text)
+                    };
                     self.text = text;
                     self.scroll_offset = 0.0;
                     self.scroll_max = 0.0;
                 }
                 if mode.is_speaking() {
-                    self.text_is_error = mode == Mode::Error;
+                    self.text_is_error = is_error;
                 }
                 self.hands_free = hands_free;
                 if text_changed {
@@ -479,7 +490,7 @@ impl PopupState {
         let line_h = 20.0_f32;
         let mut max_line_w = 0.0_f32;
         let mut total_lines = 0usize;
-        for para in self.text.split('\n') {
+        for para in self.rich.text.split('\n') {
             let w = (para.chars().count() as f32) * char_w;
             max_line_w = max_line_w.max(w);
             let wrapped = ((w / MAX_TEXT_W).ceil() as usize).max(1);
@@ -865,6 +876,15 @@ mod tests {
         s.apply(state(Mode::Listening, ""));
         assert_eq!(s.text, "No microphone");
         assert!(s.text_is_error);
+    }
+
+    #[test]
+    fn replies_render_markdown_and_errors_dont() {
+        let mut s = PopupState::new("classic".into(), "#3B82F6");
+        s.apply(state(Mode::Reply, "**Hi** there"));
+        assert_eq!(s.rich.text, "Hi there");
+        s.apply(state(Mode::Error, "**Hi** there"));
+        assert_eq!(s.rich.text, "**Hi** there");
     }
 
     #[test]

@@ -3,7 +3,7 @@ members = [".", "reca-popup"]
 
 [package]
 name = "reca"
-version = "2.7.18"
+version = "2.8.0"
 description = "A voice-summoned personal computer assistant"
 license = "MIT"
 edition = "2024"
@@ -20,8 +20,12 @@ libc = "0.2.191"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "process", "io-util", "sync", "time", "signal", "net", "fs", "io-std"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 toml = "1.2.3"
 toml_edit = "0.25.22"
+twilight-gateway = { version = "0.18.0", default-features = false, features = ["rustls-webpki-roots"] }
+twilight-http = { version = "0.18.0", default-features = false, features = ["rustls-webpki-roots"] }
+twilight-model = "0.18.0"
 wayland-client = "0.31.15"
 wayland-protocols-misc = { version = "0.3.12", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }

@@ -12,7 +12,7 @@ Release notes are in [`CHANGELOG.md`](CHANGELOG.md). RECA 1.x (the terminal chat
 - Your user in the `input` group (RECA reads the hotkey from `/dev/input`, like NoKeyboard).
 - `claude` (Claude Code) on `PATH` and signed in with `claude` once. No API key is needed.
 - `grim` for screenshots, and a microphone.
-- For the desktop tools: `wl-clipboard` (clipboard), `playerctl` (media), PipeWire's `wpctl`, `pw-dump` and `pw-play` (volume and sounds), and `busctl` (notifications). FluidSynth, a General MIDI soundfont and QtWebEngine (panels) come with the Nix build.
+- For the desktop tools: `wl-clipboard` (clipboard), `playerctl` (media), PipeWire's `wpctl`, `pw-dump` and `pw-play` (volume and sounds), and `busctl` (notifications). FluidSynth, a General MIDI soundfont, FFmpeg (Discord voice messages) and QtWebEngine (panels) come with the Nix build.
 - A Vulkan GPU is strongly recommended for transcription (it falls back to the CPU otherwise).
 
 ## Build and run
@@ -58,6 +58,37 @@ reca triggers                       # what the agent has set itself to react to
 reca quit
 ```
 
+## Discord
+
+RECA can take direct messages through your own Discord bot. It's online while RECA runs.
+
+1. In the [Discord Developer Portal](https://discord.com/developers/applications), create an application. Under **Installation**, set **Install Link** to **None**; under **Bot**, turn **Public Bot** off. It needs none of the privileged intents.
+2. Under **OAuth2 → URL Generator**, tick `bot`, then **Send Messages**, **Attach Files** and **Read Message History**. Open the link and add the bot to a private server. Everyone who should DM it must share a server with it.
+3. Under **Bot**, reset the token, run `reca discord-token` and paste it. RECA connects right away.
+4. Put your user ID in `~/.config/reca/config.toml` (Discord: **Settings → Advanced → Developer Mode**, then right-click your name → **Copy User ID**):
+
+```toml
+[discord]
+owner = 123456789012345678     # you: full access, and where "send me …" goes
+friend_messages_per_day = 15
+
+[discord.users]
+234567890123456789 = "friend"
+345678901234567890 = "admin"   # an alt, or someone you'd hand your unlocked computer
+```
+
+| Access | What they get |
+| --- | --- |
+| not listed | Nothing: the message is dropped unread, without a reply |
+| `"friend"` | Their own chat with web browsing and pictures. No shell, files, desktop, memory or other conversations, and no pages on your home network |
+| `"admin"` | Everything you can do, in your conversation |
+
+An admin runs commands as you, so whoever gets into that Discord account gets into your computer. Turn on two-factor authentication for it. Risky shell commands can't be approved from Discord: they are refused there, unless you set `agent.ask_before_risky = false`, which lets them through everywhere.
+
+**Friends** use your Claude limits, and pages they open are fetched from your internet connection. Claude Code tells the model your account's email address, so friends' chats run separately on a token that doesn't carry it: run `claude setup-token`, then `reca friends-token` and paste the result.
+
+DM "stop" to cancel your request. Files you send are kept in `~/.local/share/reca/discord-files` for a week.
+
 ## The agent
 
 RECA runs one long-lived `claude -p` process in stream-json mode with:
@@ -69,6 +100,7 @@ RECA runs one long-lived `claude -p` process in stream-json mode with:
   - `windows` and `window` for **window control** without screenshots: list, focus, close, float, tile, pin, fullscreen, move, resize, center, send to a workspace, switch workspace.
   - `media` and `volume`: play, pause, skip and "what's playing" for any MPRIS player, plus master, microphone and per-app volume ("set my master volume to 75%", "pause the video").
   - `clipboard_get` and `clipboard_set`: read text or images from the clipboard, put text or files (images too) on it.
+  - `discord_send`: text, files and pictures to your Discord DMs, or to someone you listed.
   - `notify`: desktop notifications that stay in the notification center, handy for reminders.
   - `play_music` and `stop_sound`: the agent writes a small score (instruments, chords, drums, General MIDI sound effects), FluidSynth renders it, and it plays. It can also be saved as `.mid` or `.wav`.
   - `panel`, `close_panel` and `list_panels` for **floating panels**: windows the agent fills with its own HTML (notes, timers, checklists, images with arrows drawn over them, small dashboards). Several can be open at once. They always float, don't steal focus, can be pinned to every workspace, and get RECA's frosted look unless the agent styles them itself. Buttons can run a command the agent declared, send RECA a request, start listening, or answer a question the agent is waiting on.
@@ -118,6 +150,10 @@ soundfont = ""                 # empty: the GeneralUser GS soundfont RECA was bu
 window = true                  # tell the agent which window was focused when you spoke
 selection_seconds = 120        # attach text highlighted this recently; 0 never does
 
+[discord]
+owner = ""                     # your Discord user ID; see "Discord" above
+friend_messages_per_day = 15
+
 [popup]
 style = "classic"              # classic smoked midnight frost solid graphite obsidian slate mist
                                # liquid clear holo aurora grain starlight tide bubble shimmer
@@ -149,8 +185,9 @@ nix-shell --run 'RECA_POPUP_PREVIEW=1 RECA_PREVIEW_STYLE=liquid LD_LIBRARY_PATH=
 | `agent.rs` | The Claude Code process, sessions, cancel/resume, idle rotation |
 | `mcp.rs`, `screenshot.rs` | RECA's MCP tools |
 | `computer.rs`, `input.rs`, `cursor.rs` | Computer use: virtual keyboard/pointer, hand-back, blue cursor |
+| `discord.rs`, `friends.rs`, `web.rs` | The Discord bot, friends' locked-down chats, downloads that stay off the home network |
 | `intuition.rs` | Triggers: clock, Hyprland events, /proc, shell hook, file polling, dbus-monitor |
-| `popup.rs`, `reca-popup/` | The frosted-glass overlay (Rune, Wayland layer-shell, WGSL) |
+| `popup.rs`, `reca-popup/` | The frosted-glass overlay (Rune, Wayland layer-shell, WGSL) and its Markdown |
 | `daemon.rs`, `ipc.rs`, `config.rs` | State machine, `reca toggle/ask/…`, settings |
 
 Hotkey behaviour and speech cleanup follow phrolova's NoKeyboard, reimplemented in Rust.

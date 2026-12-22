@@ -13,8 +13,10 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     path::PathBuf,
     process::Stdio,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -26,14 +28,33 @@ use tokio::{
 const PERSONA: &str = include_str!("persona.md");
 const TOOLS: &str = "Bash,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,Agent";
 
+/// Where a request came from, and so where its reply goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// Spoken, `reca ask`, a panel or a trigger: answered in the popup.
+    Desktop,
+    /// A Discord DM from this user (an admin).
+    Discord(u64),
+}
+
+/// The origin of the request the agent is working on (`Desktop` when idle),
+/// shared with the services that act on its behalf.
+pub type Current = Arc<Mutex<Origin>>;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
-    /// Whether any request is being worked on.
-    Busy(bool),
+    /// Whether any request is being worked on, and whether one of them came
+    /// from this computer (only those show in the popup).
+    Busy {
+        any: bool,
+        here: bool,
+    },
     /// The agent's final words for the latest request; `None` when it chose
     /// to stay silent.
-    Reply(Option<String>),
-    Error(String),
+    Reply(Origin, Option<String>),
+    Error(Origin, String),
+    /// A request was dropped before it finished.
+    Cancelled(Origin),
     /// Something the user should know that doesn't end their request.
     Notice(String),
     /// The icon for the tool the agent is using right now (see
@@ -42,8 +63,9 @@ pub enum Event {
 }
 
 enum Request {
-    Send(String),
-    Cancel,
+    Send(Origin, String),
+    /// Requests from one place, or all of them.
+    Cancel(Option<Origin>),
     Reload(AgentConfig),
 }
 
@@ -53,7 +75,11 @@ pub struct Agent {
 }
 
 impl Agent {
-    pub fn spawn(config: AgentConfig, events: mpsc::UnboundedSender<Event>) -> Result<Self> {
+    pub fn spawn(
+        config: AgentConfig,
+        events: mpsc::UnboundedSender<Event>,
+        current: Current,
+    ) -> Result<Self> {
         let home = prepare_home()?;
         let (commands, receiver) = mpsc::unbounded_channel();
         let manager = Manager {
@@ -64,6 +90,9 @@ impl Agent {
             child: None,
             generation: 0,
             pending: 0,
+            origin: Origin::Desktop,
+            current,
+            queue: VecDeque::new(),
             reply: None,
             restart_after_turn: false,
             last_spawn_failure: None,
@@ -75,12 +104,13 @@ impl Agent {
         Ok(Self { commands })
     }
 
-    pub fn send(&self, text: String) {
-        let _ = self.commands.send(Request::Send(text));
+    pub fn send(&self, origin: Origin, text: String) {
+        let _ = self.commands.send(Request::Send(origin, text));
     }
 
-    pub fn cancel(&self) {
-        let _ = self.commands.send(Request::Cancel);
+    /// Stops the requests from one place, or everything.
+    pub fn cancel(&self, origin: Option<Origin>) {
+        let _ = self.commands.send(Request::Cancel(origin));
     }
 
     pub fn reload(&self, config: AgentConfig) {
@@ -167,6 +197,11 @@ struct Manager {
     child: Option<Running>,
     generation: u64,
     pending: usize,
+    /// Where the pending requests came from.
+    origin: Origin,
+    current: Current,
+    /// Requests from elsewhere, waiting so replies don't get mixed up.
+    queue: VecDeque<(Origin, String)>,
     reply: Option<String>,
     restart_after_turn: bool,
     last_spawn_failure: Option<std::time::Instant>,
@@ -191,12 +226,17 @@ impl Manager {
                 command = commands.recv() => {
                     let Some(command) = command else { break };
                     match command {
-                        Request::Send(text) => self.send(text, &output_tx).await,
-                        Request::Cancel => self.cancel(&output_tx).await,
+                        Request::Send(origin, text) => self.send(origin, text, &output_tx).await,
+                        Request::Cancel(origin) => self.cancel(origin, &output_tx).await,
                         Request::Reload(config) => self.reload(config, &output_tx).await,
                     }
                 }
                 Some(line) = output.recv() => self.output(line, &output_tx).await,
+            }
+            while self.pending == 0
+                && let Some((origin, text)) = self.queue.pop_front()
+            {
+                self.deliver(origin, text, &output_tx).await;
             }
         }
         self.stop().await;
@@ -209,18 +249,51 @@ impl Manager {
             && now().saturating_sub(self.state.last_activity) > limit * 60
     }
 
-    async fn send(&mut self, text: String, output: &mpsc::UnboundedSender<Output>) {
+    /// Follow-ups from the same place join the running task; a request from
+    /// elsewhere waits for its turn.
+    async fn send(&mut self, origin: Origin, text: String, output: &mpsc::UnboundedSender<Output>) {
+        if self.pending > 0 && origin != self.origin {
+            self.queue.push_back((origin, text));
+            self.report_busy();
+        } else {
+            self.deliver(origin, text, output).await;
+        }
+    }
+
+    fn report_busy(&self) {
+        let working = self.pending > 0;
+        let here = (working && self.origin == Origin::Desktop)
+            || self.queue.iter().any(|(from, _)| *from == Origin::Desktop);
+        let any = working || !self.queue.is_empty();
+        let _ = self.events.send(Event::Busy { any, here });
+    }
+
+    fn set_origin(&mut self, origin: Origin) {
+        self.origin = origin;
+        if let Ok(mut current) = self.current.lock() {
+            *current = origin;
+        }
+    }
+
+    async fn deliver(
+        &mut self,
+        origin: Origin,
+        text: String,
+        output: &mpsc::UnboundedSender<Output>,
+    ) {
+        self.set_origin(origin);
         if self.pending == 0 && self.idle_expired() {
             // Starting over keeps old context from being re-sent on every turn.
             self.stop().await;
             self.state.session_id = None;
         }
         if let Err(error) = self.ensure_running(output) {
-            let _ = self.events.send(Event::Error(format!("{error:#}")));
+            let _ = self.events.send(Event::Error(origin, format!("{error:#}")));
             // The daemon marks itself busy as soon as it sends a request;
             // without this the spark would spin forever over the error.
             if self.pending == 0 {
-                let _ = self.events.send(Event::Busy(false));
+                self.set_origin(Origin::Desktop);
+                self.report_busy();
             }
             return;
         }
@@ -233,29 +306,48 @@ impl Manager {
             None => Err(anyhow::anyhow!("Claude Code is not running")),
         };
         if let Err(error) = written {
-            let _ = self.events.send(Event::Error(format!(
-                "Could not reach Claude Code: {error:#}"
-            )));
+            let _ = self.events.send(Event::Error(
+                origin,
+                format!("Could not reach Claude Code: {error:#}"),
+            ));
             // Earlier requests went down with the process (its exit is
             // ignored once stopped), so nothing is pending any more.
             self.stop().await;
             self.pending = 0;
             self.reply = None;
             self.clear_tools();
-            let _ = self.events.send(Event::Busy(false));
+            self.set_origin(Origin::Desktop);
+            self.report_busy();
             return;
         }
         if self.pending == 0 {
             self.reply = None;
-            let _ = self.events.send(Event::Busy(true));
         }
         self.pending += 1;
+        self.report_busy();
         self.state.last_activity = now();
         self.state.save();
     }
 
-    async fn cancel(&mut self, output: &mpsc::UnboundedSender<Output>) {
-        if self.pending == 0 {
+    async fn cancel(&mut self, only: Option<Origin>, output: &mpsc::UnboundedSender<Output>) {
+        let matches = |origin: Origin| only.is_none_or(|only| only == origin);
+        let mut dropped: Vec<Origin> = Vec::new();
+        self.queue.retain(|(origin, _)| {
+            if matches(*origin) {
+                dropped.push(*origin);
+            }
+            !matches(*origin)
+        });
+        let stop = self.pending > 0 && matches(self.origin);
+        if stop {
+            dropped.push(self.origin);
+        }
+        while let Some(origin) = dropped.pop() {
+            dropped.retain(|other| *other != origin);
+            let _ = self.events.send(Event::Cancelled(origin));
+        }
+        if !stop {
+            self.report_busy();
             return;
         }
         // Killing and resuming is deterministic, unlike interrupting a turn
@@ -265,7 +357,8 @@ impl Manager {
         self.reply = None;
         self.restart_after_turn = false;
         self.clear_tools();
-        let _ = self.events.send(Event::Busy(false));
+        self.set_origin(Origin::Desktop);
+        self.report_busy();
         if let Err(error) = self.ensure_running(output) {
             eprintln!("reca: {error:#}");
         }
@@ -335,12 +428,14 @@ impl Manager {
                 self.clear_tools();
                 if self.pending > 0 {
                     self.pending = 0;
-                    let _ = self.events.send(Event::Error(if detail.is_empty() {
+                    let message = if detail.is_empty() {
                         "Claude Code stopped unexpectedly".into()
                     } else {
                         format!("Claude Code stopped: {detail}")
-                    }));
-                    let _ = self.events.send(Event::Busy(false));
+                    };
+                    let _ = self.events.send(Event::Error(self.origin, message));
+                    self.set_origin(Origin::Desktop);
+                    self.report_busy();
                 }
             }
             _ => {} // From a process we already replaced.
@@ -394,8 +489,11 @@ impl Manager {
                     } else {
                         text.trim().to_owned()
                     };
-                    let _ = self.events.send(Event::Error(message));
-                } else if let Some(reply) = clean_reply(text) {
+                    let _ = self.events.send(Event::Error(self.origin, message));
+                } else if let Some(reply) = match self.origin {
+                    Origin::Desktop => clean_reply(text),
+                    Origin::Discord(_) => spoken_reply(text).map(str::to_owned),
+                } {
                     self.reply = Some(reply);
                 }
                 if std::env::var_os("RECA_DEBUG").is_some() {
@@ -407,8 +505,11 @@ impl Manager {
                 }
                 if self.pending == 0 {
                     self.clear_tools();
-                    let _ = self.events.send(Event::Reply(self.reply.take()));
-                    let _ = self.events.send(Event::Busy(false));
+                    let _ = self
+                        .events
+                        .send(Event::Reply(self.origin, self.reply.take()));
+                    self.set_origin(Origin::Desktop);
+                    self.report_busy();
                     self.state.last_activity = now();
                     self.state.save();
                     if std::mem::take(&mut self.restart_after_turn) {
@@ -425,7 +526,10 @@ impl Manager {
 
     /// Tells the popup which tool is running, when that changes.
     fn update_activity(&mut self) {
-        let current = self.tools.last().map(|(_, icon)| *icon);
+        let current = match self.origin {
+            Origin::Desktop => self.tools.last().map(|(_, icon)| *icon),
+            Origin::Discord(_) => None,
+        };
         if current != self.activity {
             self.activity = current;
             let _ = self.events.send(Event::Activity(current));
@@ -618,6 +722,7 @@ fn tool_icon(name: &str) -> Option<&'static str> {
         "media" | "volume" => "sound",
         "clipboard_get" | "clipboard_set" => "clipboard",
         "notify" => "bell",
+        "discord_send" => "web",
         "set_trigger" | "list_triggers" | "delete_trigger" => "clock",
         "usage" => "gauge",
         "get_settings" | "set_hotkey" | "set_model" | "set_appearance" => "gear",
@@ -634,32 +739,51 @@ async fn write_line(stdin: &mut ChildStdin, value: &Value) -> Result<()> {
     Ok(())
 }
 
-/// The bubble shows plain text: no Markdown, links or source lists.
-/// `[silent]` (or nothing) means no reply.
-fn clean_reply(text: &str) -> Option<String> {
+/// What the agent said, unless it chose silence (`[silent]` or nothing).
+pub fn spoken_reply(text: &str) -> Option<&str> {
     let text = text.trim();
-    if text.is_empty() || text.eq_ignore_ascii_case("[silent]") {
+    if text.eq_ignore_ascii_case("[silent]") {
         return None;
     }
-    let text = text.strip_suffix("[silent]").unwrap_or(text);
-    // Source lists trail the answer: drop everything from their heading on.
-    let kept: Vec<String> = text
-        .lines()
-        .take_while(|line| !is_source_line(line))
-        .map(|line| strip_urls(&strip_links(line)))
-        .collect();
-    let text = kept
-        .join("\n")
-        .replace("**", "")
-        .replace('`', "")
-        .replace("()", "")
-        .replace("[]", "");
-    let text = text
-        .lines()
-        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let text = text.strip_suffix("[silent]").unwrap_or(text).trim_end();
+    (!text.is_empty()).then_some(text)
+}
+
+/// The bubble renders Markdown, but nothing in it can be opened: links keep
+/// only their words, and URLs and source lists go.
+fn clean_reply(text: &str) -> Option<String> {
+    let text = spoken_reply(text)?;
+    let mut kept: Vec<String> = Vec::new();
+    let mut in_code = false;
+    for line in text.lines() {
+        let fence = line.trim_start().starts_with("```");
+        if in_code || fence {
+            in_code ^= fence;
+            kept.push(line.trim_end().to_owned());
+            continue;
+        }
+        // Source lists trail the answer: drop everything from their heading on.
+        if is_source_line(line) {
+            break;
+        }
+        let mut words = strip_urls(&strip_links(line));
+        if words != line.split_whitespace().collect::<Vec<_>>().join(" ") {
+            // What a removed link leaves behind.
+            words = words.replace("()", "").replace("[]", "");
+            words = words.split_whitespace().collect::<Vec<_>>().join(" ");
+        }
+        if words.is_empty() {
+            // Blank lines separate paragraphs and lists; one is enough.
+            if kept.last().is_some_and(|last| !last.is_empty()) {
+                kept.push(words);
+            }
+        } else {
+            // Indentation nests lists.
+            let indent = line.len() - line.trim_start().len();
+            kept.push(format!("{}{words}", &line[..indent]));
+        }
+    }
+    let text = kept.join("\n");
     let text = text.trim();
     (!text.is_empty()).then(|| text.to_owned())
 }
@@ -723,12 +847,11 @@ fn strip_urls(line: &str) -> String {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn a_request_claude_code_cant_take_ends_the_busy_state() {
-        let (events, mut received) = mpsc::unbounded_channel();
-        let mut manager = Manager {
+    fn manager(claude_path: &str) -> (Manager, mpsc::UnboundedReceiver<Event>) {
+        let (events, received) = mpsc::unbounded_channel();
+        let manager = Manager {
             config: AgentConfig {
-                claude_path: "/nonexistent/claude".into(),
+                claude_path: claude_path.into(),
                 ..AgentConfig::default()
             },
             home: std::env::temp_dir(),
@@ -737,6 +860,9 @@ mod tests {
             child: None,
             generation: 0,
             pending: 0,
+            origin: Origin::Desktop,
+            current: Arc::new(Mutex::new(Origin::Desktop)),
+            queue: VecDeque::new(),
             reply: None,
             restart_after_turn: false,
             last_spawn_failure: None,
@@ -744,10 +870,90 @@ mod tests {
             tools: Vec::new(),
             activity: None,
         };
+        (manager, received)
+    }
+
+    #[tokio::test]
+    async fn a_request_claude_code_cant_take_ends_the_busy_state() {
+        let (mut manager, mut received) = manager("/nonexistent/claude");
         let (output, _lines) = mpsc::unbounded_channel();
-        manager.send("hello".into(), &output).await;
-        assert!(matches!(received.try_recv(), Ok(Event::Error(_))));
-        assert_eq!(received.try_recv(), Ok(Event::Busy(false)));
+        manager
+            .send(Origin::Discord(7), "hello".into(), &output)
+            .await;
+        assert!(matches!(
+            received.try_recv(),
+            Ok(Event::Error(Origin::Discord(7), _))
+        ));
+        assert_eq!(
+            received.try_recv(),
+            Ok(Event::Busy {
+                any: false,
+                here: false
+            })
+        );
+        assert_eq!(*manager.current.lock().unwrap(), Origin::Desktop);
+    }
+
+    #[tokio::test]
+    async fn requests_from_elsewhere_wait_and_cancel_separately() {
+        let (mut manager, mut received) = manager("/nonexistent/claude");
+        let (output, _lines) = mpsc::unbounded_channel();
+        // A Discord task is running when the user speaks.
+        manager.pending = 1;
+        manager.set_origin(Origin::Discord(7));
+        manager.send(Origin::Desktop, "hi".into(), &output).await;
+        assert_eq!(manager.queue.len(), 1);
+        assert_eq!(
+            received.try_recv(),
+            Ok(Event::Busy {
+                any: true,
+                here: true
+            })
+        );
+        // Cancelling here drops only what was asked here.
+        manager.cancel(Some(Origin::Desktop), &output).await;
+        assert_eq!(received.try_recv(), Ok(Event::Cancelled(Origin::Desktop)));
+        assert_eq!(
+            received.try_recv(),
+            Ok(Event::Busy {
+                any: true,
+                here: false
+            })
+        );
+        assert_eq!((manager.pending, manager.queue.len()), (1, 0));
+        // `reca cancel` stops everything.
+        manager.cancel(None, &output).await;
+        assert_eq!(
+            received.try_recv(),
+            Ok(Event::Cancelled(Origin::Discord(7)))
+        );
+        assert_eq!(manager.pending, 0);
+    }
+
+    /// A finished turn answers whoever asked, and its tools show no badge
+    /// on the desktop when that was Discord.
+    #[tokio::test]
+    async fn replies_go_back_to_where_the_request_came_from() {
+        let (mut manager, mut received) = manager("/nonexistent/claude");
+        let (output, _lines) = mpsc::unbounded_channel();
+        manager.pending = 1;
+        manager.set_origin(Origin::Discord(7));
+        let tool = json!({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "1", "name": "Bash"}
+        ]}});
+        manager.handle(tool, &output).await;
+        assert!(received.try_recv().is_err());
+        let result = json!({"type": "result", "is_error": false,
+            "result": "Here: https://example.com [silent]"});
+        manager.handle(result, &output).await;
+        assert_eq!(
+            received.try_recv(),
+            Ok(Event::Reply(
+                Origin::Discord(7),
+                Some("Here: https://example.com".into())
+            ))
+        );
+        assert_eq!(*manager.current.lock().unwrap(), Origin::Desktop);
     }
 
     #[test]
@@ -764,7 +970,11 @@ mod tests {
         assert_eq!(clean_reply(""), None);
         assert_eq!(
             clean_reply("**Done.** Opened `firefox`."),
-            Some("Done. Opened firefox.".into())
+            Some("**Done.** Opened `firefox`.".into())
+        );
+        assert_eq!(
+            clean_reply("Two  things:\n\n\n- one\n  - `main()`\n```sh\nls   -l https://x.y\n```"),
+            Some("Two things:\n\n- one\n  - `main()`\n```sh\nls   -l https://x.y\n```".into())
         );
     }
 

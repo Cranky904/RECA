@@ -4,6 +4,7 @@
 //! writes `{"event":"dismiss"}\n` to stdout when the user clicks a reply.
 
 mod glyphs;
+mod markdown;
 mod outputs;
 #[cfg(feature = "preview")]
 mod preview;
@@ -18,7 +19,7 @@ use rune::{
     Align, Anim, App, AppSpec, Color, Cursor, Cx, DisplayTarget, El, ElementShader, ExclusiveZone,
     Family, KeyPolicy, NativeDisplayId, OverlayHandle, OverlayInput, OverlayOptions, OverlaySpec,
     RunOptions, ScreenEdge, ScrollPos, ScrollSpec, ShaderSpec, ShaderStatus, ShaderUniforms,
-    TextStyle, Tx, WaylandLayer, WindowSpec, canvas, col, el, row, text,
+    TextStyle, Tx, WaylandLayer, WindowSpec, canvas, col, el, row,
 };
 
 use state::{Incoming, MAX_TEXT_W, Mode, PopupState, SURFACE_H, SURFACE_W, WAVEFORM_BARS};
@@ -338,7 +339,9 @@ fn reply_content(s: &PopupState, ink: Color, warning: Color, visibility: f32) ->
     } else {
         Align::Start
     };
-    let reply_text = text(s.text.clone())
+    let reply_text = s
+        .rich
+        .element()
         .key(format!("reply-text-{}", s.text_generation))
         .w(s.reply_w)
         .wrap()
@@ -395,13 +398,13 @@ fn scroll_thumb(s: &PopupState, visibility: f32) -> Option<El> {
 /// bubble's maximum), which sizes the bubble. The visible text has a fixed
 /// width, so measuring it would only echo the estimate back.
 fn reply_measure(s: &PopupState) -> El {
-    text(s.text.clone())
+    s.rich
+        .invisible()
         .key(format!("reply-measure-{}", s.text_generation))
         .absolute(0.0, 0.0)
         .max_w(MAX_TEXT_W)
         .wrap()
         .font(REPLY_FONT)
-        .color(Color::TRANSPARENT)
         .on_layout(|st: &mut PopupState, rect| {
             st.sync_measured_reply(rect[2], rect[3]);
         })

@@ -15,6 +15,8 @@ use tokio::io::AsyncReadExt;
 
 const WAIT: Duration = Duration::from_secs(120);
 const MAX_DEPTH: usize = 8;
+const REMOTE: &str =
+    "it was asked for on Discord, where risky actions can't be approved (only at the computer)";
 
 const DELETE: &str = "permanently deletes files";
 const DISK: &str = "erases a disk or partition";
@@ -72,7 +74,16 @@ pub async fn hook() -> Result<()> {
         .as_str()
         .unwrap_or_default();
     let id = panel_id(request["tool_use_id"].as_str().unwrap_or_default());
-    let decision = ask(&id, command, description, &reasons).await;
+    // Someone on Discord can't see the panel. (If that can't be told, the
+    // panel asks, and no answer is a no.)
+    let remote = ipc::discord(&json!({"op": "remote"}))
+        .await
+        .is_ok_and(|result| result["remote"] == true);
+    let decision = if remote {
+        Decision::Deny(REMOTE)
+    } else {
+        ask(&id, command, description, &reasons).await
+    };
     println!("{}", decision_json(&decision, &reasons));
     Ok(())
 }

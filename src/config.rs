@@ -3,8 +3,11 @@
 //! (by hand or by the agent's settings tools) apply without a restart.
 
 use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::{
+    collections::BTreeMap,
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     str::FromStr,
     time::SystemTime,
@@ -22,6 +25,7 @@ pub struct Config {
     pub sound: Sound,
     pub context: RequestContext,
     pub popup: Popup,
+    pub discord: Discord,
 }
 
 impl Default for Config {
@@ -36,6 +40,7 @@ impl Default for Config {
             sound: Sound::default(),
             context: RequestContext::default(),
             popup: Popup::default(),
+            discord: Discord::default(),
         }
     }
 }
@@ -290,6 +295,126 @@ impl Default for Popup {
     }
 }
 
+/// What a Discord user may do. Anyone not listed is ignored.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Access {
+    /// Their messages are dropped unread.
+    #[default]
+    Ignore,
+    /// Their own separate chat with web browsing: nothing on this computer.
+    Friend,
+    /// Everything you can do yourself, in your own conversation.
+    Admin,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Discord {
+    /// Your own user ID: an admin, and where "send me …" goes.
+    #[serde(deserialize_with = "user_id")]
+    pub owner: String,
+    /// How many messages each friend may send a day.
+    pub friend_messages_per_day: u32,
+    /// User ID → access.
+    pub users: BTreeMap<String, Access>,
+}
+
+impl Default for Discord {
+    fn default() -> Self {
+        Self {
+            owner: String::new(),
+            friend_messages_per_day: 15,
+            users: BTreeMap::new(),
+        }
+    }
+}
+
+impl Discord {
+    pub fn owner(&self) -> Option<u64> {
+        self.owner.trim().parse().ok()
+    }
+
+    pub fn access(&self, user: u64) -> Access {
+        if self.owner() == Some(user) {
+            return Access::Admin;
+        }
+        self.users
+            .get(&user.to_string())
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Everyone RECA may talk to.
+    pub fn people(&self) -> Vec<u64> {
+        let owner = self.owner();
+        let listed = self
+            .users
+            .keys()
+            .filter_map(|id| id.parse().ok())
+            .filter(|user| Some(*user) != owner && self.access(*user) != Access::Ignore);
+        owner.into_iter().chain(listed).collect()
+    }
+
+    fn validate(&self) -> Result<()> {
+        let valid = |id: &str| id.parse::<u64>().is_ok_and(|id| id != 0);
+        if !self.owner.trim().is_empty() && !valid(self.owner.trim()) {
+            bail!("discord.owner must be a Discord user ID (a long number)");
+        }
+        if let Some(id) = self.users.keys().find(|id| !valid(id)) {
+            bail!("discord.users: {id:?} is not a Discord user ID (a long number)");
+        }
+        Ok(())
+    }
+}
+
+/// A Discord ID, with or without quotes.
+fn user_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Id {
+        Number(u64),
+        Text(String),
+    }
+    Ok(match Id::deserialize(deserializer)? {
+        Id::Number(id) => id.to_string(),
+        Id::Text(id) => id,
+    })
+}
+
+/// The Discord bot's token, in the config directory.
+pub const DISCORD_TOKEN: &str = "discord-token";
+/// The Claude token friends' chats run on (from `claude setup-token`).
+pub const FRIENDS_TOKEN: &str = "friends-claude-token";
+
+pub fn secret_path(name: &str) -> Result<PathBuf> {
+    Ok(config_dir()?.join(name))
+}
+
+pub fn read_secret(name: &str) -> Option<String> {
+    let text = std::fs::read_to_string(secret_path(name).ok()?).ok()?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// Saves a secret in a file only you can read.
+pub fn write_secret(name: &str, secret: &str) -> Result<PathBuf> {
+    let path = secret_path(name)?;
+    let parent = path.parent().context("path has no parent directory")?;
+    std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    let temporary = parent.join(format!(".{name}.tmp"));
+    let _ = std::fs::remove_file(&temporary); // A leftover could have other permissions.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)
+        .and_then(|mut file| file.write_all(secret.as_bytes()))
+        .with_context(|| format!("writing {}", temporary.display()))?;
+    std::fs::rename(&temporary, &path).with_context(|| format!("replacing {}", path.display()))?;
+    Ok(path)
+}
+
 pub fn is_hex_color(text: &str) -> bool {
     text.strip_prefix('#')
         .is_some_and(|hex| hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()))
@@ -355,7 +480,7 @@ impl Config {
         if !is_hex_color(&self.popup.accent) {
             bail!("popup.accent must be a colour like \"#3B82F6\"");
         }
-        Ok(())
+        self.discord.validate()
     }
 
     /// Model directories, in search order. NoKeyboard's directory is included
@@ -563,6 +688,21 @@ selection_seconds = 120
 style = "classic"
 # The spark, the speaking glow, the hands-free edge and the tool badges.
 accent = "#3B82F6"
+
+[discord]
+# Talk to RECA in Discord DMs. Save your bot's token with `reca discord-token`,
+# then put your own user ID here (Discord: Settings > Advanced > Developer
+# Mode, right-click your name > Copy User ID). "Send me ..." goes there.
+owner = ""
+# How many messages each friend may send a day.
+friend_messages_per_day = 15
+
+[discord.users]
+# Everyone else is ignored unless listed here by user ID:
+#   "friend": their own separate chat with web browsing, nothing on this PC.
+#             They use your Claude limits; needs `reca friends-token` once.
+#   "admin":  everything you can do, files and shell included.
+# 123456789012345678 = "friend"
 "##;
 
 #[cfg(test)]
@@ -620,6 +760,30 @@ mod tests {
         ] {
             assert_eq!(model_id(setting), id, "{setting:?}");
         }
+    }
+
+    #[test]
+    fn discord_ignores_everyone_not_listed() {
+        let parsed: Config = toml::from_str(
+            "[discord]\nowner = 111\n[discord.users]\n222 = \"friend\"\n333 = \"admin\"\n444 = \"ignore\"\n",
+        )
+        .unwrap();
+        assert!(parsed.validate().is_ok());
+        let discord = parsed.discord;
+        assert_eq!(discord.access(111), Access::Admin);
+        assert_eq!(discord.access(222), Access::Friend);
+        assert_eq!(discord.access(333), Access::Admin);
+        assert_eq!(discord.access(444), Access::Ignore);
+        assert_eq!(discord.access(555), Access::Ignore);
+        assert_eq!(discord.people(), [111, 222, 333]);
+        assert_eq!(discord.friend_messages_per_day, 15);
+        assert_eq!(Discord::default().access(0), Access::Ignore);
+
+        let quoted: Config = toml::from_str("[discord]\nowner = \"111\"\n").unwrap();
+        assert_eq!(quoted.discord.owner(), Some(111));
+        let wrong: Config = toml::from_str("[discord.users]\nbob = \"friend\"\n").unwrap();
+        assert!(wrong.validate().is_err());
+        assert!(toml::from_str::<Config>("[discord.users]\n1 = \"boss\"\n").is_err());
     }
 
     #[test]

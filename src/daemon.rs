@@ -2,12 +2,13 @@
 //! the popup showing what is happening.
 
 use crate::{
-    agent::{self, Agent},
+    agent::{self, Agent, Origin},
     audio::{Recorder, SAMPLE_RATE},
     computer::Computer,
     config::{self, Config},
     context::{self, Watcher},
     desktop::Desktop,
+    discord::{self, Discord},
     hotkey::{self, Action},
     intuition::Intuition,
     ipc,
@@ -17,7 +18,7 @@ use crate::{
 use anyhow::{Context, Result};
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -56,12 +57,17 @@ struct Daemon {
     recording_flag: Arc<AtomicBool>,
     recording: Option<Recording>,
     transcribing: usize,
+    /// The agent is working, for anyone.
     agent_busy: bool,
+    /// It's working on something asked at this computer. Requests from
+    /// Discord don't show here.
+    working_here: bool,
     message: Option<Message>,
     /// The user is waiting on a request they made (spoken or `reca ask`),
     /// so its end gets the chime even when the reply is silent.
     user_waiting: bool,
     desktop: Desktop,
+    discord: Discord,
     context: Watcher,
     levels: mpsc::UnboundedSender<f32>,
     transcripts: mpsc::UnboundedSender<Result<Heard>>,
@@ -91,7 +97,17 @@ pub async fn run() -> Result<()> {
         }
     };
     let (agent_tx, mut agent_events) = mpsc::unbounded_channel();
-    let agent = Agent::spawn(config.agent.clone(), agent_tx)?;
+    let current = Arc::new(Mutex::new(Origin::Desktop));
+    let agent = Agent::spawn(config.agent.clone(), agent_tx, current.clone())?;
+    let (discord_tx, mut discord_messages) = mpsc::unbounded_channel();
+    let discord = Discord::new(
+        config.discord.clone(),
+        config.agent.clone(),
+        transcriber.clone(),
+        current,
+        discord_tx,
+    )?;
+    discord.sync_token();
     let computer = if config.computer.enabled {
         Some(Arc::new(Computer::new(&config.computer)?))
     } else {
@@ -132,6 +148,7 @@ pub async fn run() -> Result<()> {
         computer: computer.clone(),
         intuition,
         desktop: Some(desktop.clone()),
+        discord: Some(discord.clone()),
     };
     tokio::spawn(ipc::serve(_socket, ipc_tx, services));
 
@@ -147,9 +164,11 @@ pub async fn run() -> Result<()> {
         recording: None,
         transcribing: 0,
         agent_busy: false,
+        working_here: false,
         message: None,
         user_waiting: false,
         desktop,
+        discord,
         context,
         levels: levels_tx,
         transcripts: transcripts_tx,
@@ -175,6 +194,7 @@ pub async fn run() -> Result<()> {
             Some(result) = transcripts.recv() => daemon.transcribed(result),
             Some(event) = agent_events.recv() => daemon.agent_event(event),
             Some(message) = fired.recv() => daemon.intuition(message),
+            Some(message) = discord_messages.recv() => daemon.discord_message(message),
             Some(()) = dismissed.recv() => {
                 daemon.message = None;
                 daemon.render();
@@ -192,6 +212,7 @@ pub async fn run() -> Result<()> {
                     config_modified = modified;
                     daemon.reload();
                 }
+                daemon.discord.sync_token();
             }
             result = &mut listener => {
                 let message = match result {
@@ -230,8 +251,8 @@ impl Daemon {
                 if double_tap {
                     // A double tap is a gesture, not speech.
                     self.cancel_recording();
-                    if self.agent_busy {
-                        self.agent.cancel();
+                    if self.working_here {
+                        self.agent.cancel(Some(Origin::Desktop));
                         self.user_waiting = false;
                         self.release_computer().await;
                     }
@@ -332,8 +353,23 @@ impl Daemon {
     /// (a reply stays until clicked; the spark shows while it works).
     fn intuition(&mut self, message: String) {
         self.agent_busy = true;
-        self.agent.send(message);
+        self.working_here = true;
+        self.agent.send(Origin::Desktop, message);
         self.render();
+    }
+
+    fn discord_message(&mut self, message: discord::Incoming) {
+        match message {
+            discord::Incoming::Request { user, text } => {
+                self.agent_busy = true;
+                self.agent.send(Origin::Discord(user), text);
+            }
+            discord::Incoming::Cancel { user } => self.agent.cancel(Some(Origin::Discord(user))),
+            discord::Incoming::Notice(text) => {
+                eprintln!("reca: {text}");
+                self.show_error(text);
+            }
+        }
     }
 
     fn request(&mut self, text: String) {
@@ -341,13 +377,31 @@ impl Daemon {
         self.user_waiting = true;
         // Busy right away; the agent confirms shortly.
         self.agent_busy = true;
-        self.agent.send(text);
+        self.working_here = true;
+        self.agent.send(Origin::Desktop, text);
     }
 
     fn agent_event(&mut self, event: agent::Event) {
         match event {
-            agent::Event::Busy(busy) => self.agent_busy = busy,
-            agent::Event::Reply(Some(text)) => {
+            agent::Event::Busy { any, here } => {
+                self.agent_busy = any;
+                self.working_here = here;
+            }
+            agent::Event::Reply(Origin::Discord(user), reply) => {
+                self.discord.replied(user, reply);
+                return;
+            }
+            agent::Event::Error(Origin::Discord(user), text) => {
+                eprintln!("reca: agent error: {text}");
+                self.discord.replied(user, Some(format!("⚠️ {text}")));
+                return;
+            }
+            agent::Event::Cancelled(Origin::Discord(user)) => {
+                self.discord.replied(user, Some("Stopped.".into()));
+                return;
+            }
+            agent::Event::Cancelled(Origin::Desktop) => {}
+            agent::Event::Reply(Origin::Desktop, Some(text)) => {
                 self.user_waiting = false;
                 self.desktop.chime();
                 self.message = Some(Message {
@@ -356,14 +410,14 @@ impl Daemon {
                     expires: None,
                 })
             }
-            agent::Event::Reply(None) => {
+            agent::Event::Reply(Origin::Desktop, None) => {
                 // A silent trigger run stays silent; a request the user
                 // made still says it's done.
                 if std::mem::take(&mut self.user_waiting) {
                     self.desktop.chime();
                 }
             }
-            agent::Event::Error(text) => {
+            agent::Event::Error(Origin::Desktop, text) => {
                 self.user_waiting = false;
                 eprintln!("reca: agent error: {text}");
                 self.show_error(text);
@@ -443,6 +497,10 @@ impl Daemon {
         if config.agent != self.config.agent {
             self.agent.reload(config.agent.clone());
         }
+        if config.discord != self.config.discord || config.agent != self.config.agent {
+            self.discord
+                .set_settings(config.discord.clone(), config.agent.clone());
+        }
         if config.sound != self.config.sound {
             self.desktop.set_sound(config.sound.clone());
         }
@@ -455,7 +513,10 @@ impl Daemon {
         }
         if config.speech != self.config.speech {
             match Transcriber::spawn(config.speech.clone()) {
-                Ok(transcriber) => self.transcriber = Some(transcriber),
+                Ok(transcriber) => {
+                    self.discord.set_transcriber(transcriber.clone());
+                    self.transcriber = Some(transcriber);
+                }
                 Err(error) => self.show_error(format!("{error:#}")),
             }
         }
@@ -477,7 +538,7 @@ impl Daemon {
                 self.cancel_recording();
                 self.release_computer().await;
                 if self.agent_busy {
-                    self.agent.cancel();
+                    self.agent.cancel(None);
                     self.user_waiting = false;
                 }
             }
@@ -497,7 +558,7 @@ impl Daemon {
                 text: String::new(),
                 hands_free: recording.hands_free,
             }
-        } else if self.transcribing > 0 || self.agent_busy {
+        } else if self.transcribing > 0 || self.working_here {
             View {
                 mode: Mode::Working,
                 text: String::new(),

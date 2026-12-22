@@ -22,7 +22,8 @@ use base64::Engine;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-pub async fn serve() -> Result<()> {
+/// `friend`: serve only what that friend's Discord chat may use.
+pub async fn serve(friend: Option<u64>) -> Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut stdout = tokio::io::stdout();
     while let Some(line) = lines.next_line().await? {
@@ -30,7 +31,7 @@ pub async fn serve() -> Result<()> {
             continue;
         }
         let response = match serde_json::from_str::<Value>(&line) {
-            Ok(request) => handle(request).await,
+            Ok(request) => handle(request, friend).await,
             Err(error) => Some(json!({
                 "jsonrpc": "2.0", "id": null,
                 "error": {"code": -32700, "message": format!("parse error: {error}")}
@@ -46,7 +47,7 @@ pub async fn serve() -> Result<()> {
     Ok(())
 }
 
-async fn handle(request: Value) -> Option<Value> {
+async fn handle(request: Value, friend: Option<u64>) -> Option<Value> {
     let id = request.get("id").cloned()?; // Notifications get no response.
     let method = request["method"].as_str().unwrap_or_default();
     let result = match method {
@@ -56,8 +57,14 @@ async fn handle(request: Value) -> Option<Value> {
             "serverInfo": {"name": "reca", "version": env!("CARGO_PKG_VERSION")},
         })),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({"tools": tools()})),
-        "tools/call" => Ok(call(&request["params"]).await),
+        "tools/list" => Ok(json!({"tools": match friend {
+            Some(_) => friend_tools(),
+            None => tools(),
+        }})),
+        "tools/call" => Ok(match friend {
+            Some(user) => friend_call(user, &request["params"]).await,
+            None => call(&request["params"]).await,
+        }),
         _ => Err(json!({"code": -32601, "message": format!("unknown method {method}")})),
     };
     Some(match result {
@@ -253,6 +260,19 @@ fn tools() -> Value {
             }
         },
         {
+            "name": "discord_send",
+            "description": "Send a Discord DM with text, files or pictures from the web. By default it goes to whoever asked: the person DMing you, or the user themselves when they spoke. Discord renders Markdown. At most 10 files and 10 MB per message.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string"},
+                    "files": {"type": "array", "items": {"type": "string"}, "description": "Local paths (~/ allowed)."},
+                    "image_urls": {"type": "array", "items": {"type": "string"}, "description": "Direct https links to picture files; they are downloaded and attached."},
+                    "to": {"type": "string", "description": "Another person from [discord.users] in the settings, by name or user ID."}
+                }
+            }
+        },
+        {
             "name": "play_music",
             "description": "Compose and play music or sound effects through General MIDI (rendered with a soundfont; new music replaces what plays). score = {tempo: bpm (default 110), tracks: [{instrument: General MIDI name or 0-127 (e.g. acoustic_grand_piano, electric_piano_1, string_ensemble_1, choir_aahs, flute, trumpet, acoustic_guitar_nylon, electric_bass_finger, pad_warm, lead_square, music_box, marimba, fx_rain, seashore, bird_tweet, applause, helicopter), drums: true for percussion, volume 0-127, pan -64..63, velocity 1-127, notes: \"…\"}]}. notes are tokens played in sequence: C4/4 (quarter middle C), F#3/8. (dotted eighth), Bb4/8t (triplet), C4+E4+G4/2 (chord), r/4 (rest), 60/16 (MIDI number), !110 suffix for velocity; a token without /length reuses the last length; | is ignored. Drum names: kick, snare, clap, rim, hat, open_hat, pedal_hat, crash, ride, splash, tom_low, tom_mid, tom_high, cowbell, tambourine, shaker, conga, bongo_high, woodblock, triangle. Tracks play together from the start.",
             "inputSchema": {
@@ -346,6 +366,36 @@ fn tools() -> Value {
     ])
 }
 
+fn friend_tools() -> Value {
+    json!([{
+        "name": "send_image",
+        "description": "Send a picture from the web into this chat.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Direct https link to a PNG, JPEG, GIF or WebP file."},
+                "caption": {"type": "string"}
+            },
+            "required": ["url"]
+        }
+    }])
+}
+
+async fn friend_call(user: u64, params: &Value) -> Value {
+    let result = match params["name"].as_str().unwrap_or_default() {
+        "send_image" => ipc::discord(&json!({
+            "op": "friend_image",
+            "user": user,
+            "url": params["arguments"]["url"],
+            "caption": params["arguments"]["caption"],
+        }))
+        .await
+        .map(|_| text("Sent.")),
+        name => Err(anyhow!("unknown tool {name}")),
+    };
+    tool_result(result)
+}
+
 async fn call(params: &Value) -> Value {
     let name = params["name"].as_str().unwrap_or_default();
     let arguments = &params["arguments"];
@@ -367,6 +417,7 @@ async fn call(params: &Value) -> Value {
         "media" => media::media(arguments).await.map(text),
         "volume" => media::volume(arguments).await.map(text),
         "notify" => media::notify(arguments).await.map(text),
+        "discord_send" => discord_send(arguments).await,
         "clipboard_get" => clipboard_get(arguments).await,
         "clipboard_set" => desktop_tool("clipboard_set", arguments)
             .await
@@ -396,6 +447,10 @@ async fn call(params: &Value) -> Value {
         "set_appearance" => set_appearance(arguments).map(text),
         _ => Err(anyhow!("unknown tool {name}")),
     };
+    tool_result(result)
+}
+
+fn tool_result(result: Result<Value>) -> Value {
     match result {
         Ok(content) => json!({"content": content, "isError": false}),
         Err(error) => json!({"content": text(format!("{error:#}")), "isError": true}),
@@ -597,6 +652,30 @@ async fn desktop_tool(op: &str, arguments: &Value) -> Result<Value> {
     };
     request["op"] = json!(op);
     ipc::desktop(&request).await
+}
+
+async fn discord_send(arguments: &Value) -> Result<Value> {
+    // The daemon runs in another directory, so it gets full paths.
+    let files = arguments["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|file| {
+            std::path::absolute(config::expand_home(file.trim()))
+                .with_context(|| format!("invalid path {file:?}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let result = ipc::discord(&json!({
+        "op": "send",
+        "to": arguments["to"],
+        "text": arguments["text"],
+        "files": files,
+        "image_urls": arguments["image_urls"],
+    }))
+    .await?;
+    let to = result["to"].as_str().unwrap_or_default();
+    Ok(text(format!("Sent to {to}.")))
 }
 
 async fn clipboard_get(arguments: &Value) -> Result<Value> {
@@ -900,9 +979,8 @@ mod tests {
 
     #[tokio::test]
     async fn lists_tools_and_ignores_notifications() {
-        let response = handle(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
-            .await
-            .unwrap();
+        let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+        let response = handle(list.clone(), None).await.unwrap();
         let names: Vec<&str> = response["result"]["tools"]
             .as_array()
             .unwrap()
@@ -927,6 +1005,7 @@ mod tests {
                 "clipboard_get",
                 "clipboard_set",
                 "notify",
+                "discord_send",
                 "play_music",
                 "stop_sound",
                 "panel",
@@ -940,10 +1019,25 @@ mod tests {
             ]
         );
         assert!(
-            handle(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
-                .await
-                .is_none()
+            handle(
+                json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+                None
+            )
+            .await
+            .is_none()
         );
+
+        // A friend's chat has one tool, and can't call the others either.
+        let response = handle(list, Some(7)).await.unwrap();
+        let tools = response["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "send_image");
+        for name in ["screenshot", "discord_send", "clipboard_get"] {
+            let request = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": name, "arguments": {}}});
+            let response = handle(request, Some(7)).await.unwrap();
+            assert_eq!(response["result"]["isError"], true, "{name}");
+        }
     }
 
     #[test]

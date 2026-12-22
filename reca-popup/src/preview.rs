@@ -110,6 +110,24 @@ const SCENES: &[Scene] = &[
             false,
         )
     }),
+    ("reply-markdown", |s| {
+        show(
+            s,
+            Mode::Reply,
+            "**Done.** Moved *three* files to `~/Pictures` and ~~two~~ one to the trash:\n\
+             - `cat.png`, the **big** one\n  - a nested note\n- [x] checked\n\
+             1. First\n2. Second\n\n```sh\nls -l ~/Pictures\ndu -sh .\n```",
+            false,
+        )
+    }),
+    ("reply-code", |s| {
+        show(
+            s,
+            Mode::Reply,
+            "Run `reca triggers` to **list** them.",
+            false,
+        )
+    }),
     ("error", |s| {
         show(s, Mode::Error, "Microphone: no default microphone", false)
     }),

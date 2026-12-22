@@ -2,6 +2,23 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.8.0 — 2026-12-22
+
+### Added
+
+- **RECA on Discord.** Connect your own bot and DM RECA from anywhere while your computer is on: text, pictures, files and voice messages (transcribed locally by Whisper). See "Discord" in the README for the setup.
+  - It's the same conversation as the hotkey, so you can say "send me that" at the desk and carry on from your phone. "Send me a picture of a cat" goes to your DMs; "show me" still opens a panel.
+  - Requests from Discord don't show in the popup. One that arrives while RECA is busy with something from elsewhere waits its turn. DM "stop" to cancel yours; `reca cancel` stops everything.
+  - Risky shell commands can't be approved from Discord, so with `ask_before_risky` on they are refused there.
+  - Reminders and triggers can message you on Discord.
+- **Three levels of access** by Discord user ID. Everyone is ignored unless listed. `"admin"` can do everything you can. `"friend"` gets a separate chat with web browsing and pictures, limited to 15 messages a day (`friend_messages_per_day`), with no access to your files, shell, desktop, memory, conversations, account details or home network.
+- `reca discord-token` and `reca friends-token` save the tokens in files only you can read.
+- The popup renders Markdown: bold, italic, strikethrough, `code`, code blocks, lists and checkboxes. Replies used to have it stripped. Errors are still shown exactly as they are.
+
+### Changed
+
+- Double-tapping the hotkey cancels only what was asked at the computer.
+
 ## 2.7.18 — 2026-12-21
 
 ### Added

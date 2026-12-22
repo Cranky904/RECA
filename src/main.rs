@@ -10,6 +10,8 @@ mod context;
 mod cursor;
 mod daemon;
 mod desktop;
+mod discord;
+mod friends;
 mod hotkey;
 mod input;
 mod intuition;
@@ -22,6 +24,7 @@ mod screenshot;
 mod sound;
 mod transcribe;
 mod usage;
+mod web;
 mod windows;
 
 use anyhow::{Context, Result};
@@ -85,9 +88,20 @@ enum Command {
     /// Transcribe a 16-bit PCM WAV file with RECA's speech settings (for testing).
     #[command(hide = true)]
     Transcribe { file: PathBuf },
+    /// Save your Discord bot's token, so you can DM RECA.
+    DiscordToken,
+    /// Save the Claude token friends' Discord chats run on (from `claude setup-token`).
+    FriendsToken,
     /// The MCP server Claude Code starts for RECA's tools (internal).
     #[command(hide = true)]
-    Mcp,
+    Mcp {
+        /// Only the tools of this friend's Discord chat.
+        #[arg(long)]
+        friend: Option<u64>,
+    },
+    /// Claude Code's hook that keeps friends' browsing off the home network (internal).
+    #[command(hide = true)]
+    GuardFetch,
     /// Claude Code's hook that asks before risky shell commands (internal).
     #[command(hide = true)]
     Approve,
@@ -150,7 +164,10 @@ async fn main() {
         .map(|_| ()),
         Command::Screenshot { target, output } => take_screenshot(&target, &output).await,
         Command::Transcribe { file } => transcribe_file(&file).await,
-        Command::Mcp => mcp::serve().await,
+        Command::DiscordToken => save_discord_token().await,
+        Command::FriendsToken => save_friends_token(),
+        Command::Mcp { friend } => mcp::serve(friend).await,
+        Command::GuardFetch => friends::guard_fetch().await,
         Command::Approve => approval::hook().await,
     };
     if let Err(error) = result {
@@ -201,6 +218,58 @@ async fn transcribe_file(file: &PathBuf) -> Result<()> {
         started.elapsed().as_secs_f32()
     );
     Ok(())
+}
+
+async fn save_discord_token() -> Result<()> {
+    let token = read_hidden("Bot token (Discord Developer Portal > Bot > Reset Token): ")?;
+    let name = discord::check_token(&token).await?;
+    let path = config::write_secret(config::DISCORD_TOKEN, &token)?;
+    println!(
+        "Saved to {}. RECA will be online as {name}.",
+        path.display()
+    );
+    let settings = config::Config::load()?.discord;
+    if settings.owner().is_none() {
+        println!(
+            "Next: put your Discord user ID in {} as owner under [discord].",
+            config::config_path()?.display()
+        );
+    }
+    Ok(())
+}
+
+fn save_friends_token() -> Result<()> {
+    let token = read_hidden("Token from `claude setup-token` (starts with sk-ant-oat): ")?;
+    if !token.starts_with("sk-ant-oat") || token.contains(char::is_whitespace) {
+        anyhow::bail!("that isn't a token from `claude setup-token`");
+    }
+    let path = config::write_secret(config::FRIENDS_TOKEN, &token)?;
+    println!("Saved to {}. Friends can chat now.", path.display());
+    Ok(())
+}
+
+/// Reads a secret from the terminal without showing it (or from a pipe).
+fn read_hidden(prompt: &str) -> Result<String> {
+    let mut shown: libc::termios = unsafe { std::mem::zeroed() };
+    let terminal = unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut shown) } == 0;
+    if terminal {
+        eprint!("{prompt}");
+        let mut hidden = shown;
+        hidden.c_lflag &= !libc::ECHO;
+        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &hidden) };
+    }
+    let mut line = String::new();
+    let read = std::io::stdin().read_line(&mut line);
+    if terminal {
+        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &shown) };
+        eprintln!();
+    }
+    read.context("reading the token")?;
+    let secret = line.trim();
+    if secret.is_empty() {
+        anyhow::bail!("no token given");
+    }
+    Ok(secret.to_owned())
 }
 
 fn install_service() -> Result<()> {
