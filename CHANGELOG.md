@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.13 — 2026-12-23
+
+### Fixed
+
+- Notices like "Fast mode is off" are really shown. Their few seconds used to run out while RECA was still working, and they could replace a reply you had not read yet. Now they wait until they can be seen, and the reply comes back after them.
+
 ## 2.9.12 — 2026-12-23
 
 ### Fixed

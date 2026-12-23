@@ -44,7 +44,71 @@ struct Heard {
 struct Message {
     error: bool,
     text: String,
-    expires: Option<Instant>,
+    /// How much longer to show it; replies stay until clicked.
+    left: Option<Duration>,
+}
+
+impl Message {
+    fn error(text: String) -> Self {
+        Self {
+            error: true,
+            text,
+            left: Some(ERROR_VISIBLE),
+        }
+    }
+}
+
+/// What the bubble has to say when RECA neither listens nor works.
+#[derive(Default)]
+struct Bubble {
+    /// The latest reply, or why there is none.
+    message: Option<Message>,
+    /// Something else worth knowing.
+    notice: Option<Message>,
+    /// The notice came up on its own, so it covers the message for a moment.
+    /// Otherwise it waits until the message is gone.
+    notice_first: bool,
+    /// When the bubble was last seen on screen: time only counts then.
+    seen: Option<Instant>,
+}
+
+impl Bubble {
+    /// A new reply or error comes before everything else.
+    fn say(&mut self, message: Message) {
+        self.message = Some(message);
+        self.notice_first = false;
+    }
+
+    fn notice(&mut self, text: String, busy: bool) {
+        self.notice = Some(Message::error(text));
+        self.notice_first = !busy;
+    }
+
+    fn current(&mut self) -> &mut Option<Message> {
+        if self.notice.is_some() && (self.notice_first || self.message.is_none()) {
+            &mut self.notice
+        } else {
+            &mut self.message
+        }
+    }
+
+    /// Counts down while `visible`; true when something ran out.
+    fn tick(&mut self, visible: bool, now: Instant) -> bool {
+        let seen = std::mem::replace(&mut self.seen, visible.then_some(now));
+        let (true, Some(seen)) = (visible, seen) else {
+            return false;
+        };
+        let current = self.current();
+        let Some(left) = current.as_mut().and_then(|message| message.left.as_mut()) else {
+            return false;
+        };
+        *left = left.saturating_sub(now.duration_since(seen));
+        let over = left.is_zero();
+        if over {
+            *current = None;
+        }
+        over
+    }
 }
 
 struct Daemon {
@@ -63,7 +127,7 @@ struct Daemon {
     /// It's working on something asked at this computer. Requests from
     /// Discord don't show here.
     working_here: bool,
-    message: Option<Message>,
+    bubble: Bubble,
     desktop: Desktop,
     discord: Discord,
     context: Watcher,
@@ -164,7 +228,7 @@ pub async fn run() -> Result<()> {
         transcribing: 0,
         agent_busy: false,
         working_here: false,
-        message: None,
+        bubble: Bubble::default(),
         desktop,
         discord,
         context,
@@ -173,7 +237,7 @@ pub async fn run() -> Result<()> {
         shown: View::hidden(),
     };
     if daemon.transcriber.is_none() {
-        daemon.show_error("Speech model missing: run `reca download-models`".into());
+        daemon.show_notice("Speech model missing: run `reca download-models`".into());
     }
 
     let mut config_modified = config::modified(&config_path);
@@ -194,7 +258,7 @@ pub async fn run() -> Result<()> {
             Some(message) = fired.recv() => daemon.intuition(message),
             Some(message) = discord_messages.recv() => daemon.discord_message(message),
             Some(()) = dismissed.recv() => {
-                daemon.message = None;
+                *daemon.bubble.current() = None;
                 daemon.render();
             }
             Some(command) = ipc_commands.recv() => {
@@ -219,7 +283,7 @@ pub async fn run() -> Result<()> {
                     Err(error) => format!("the hotkey listener crashed: {error}"),
                 };
                 eprintln!("reca: {message}");
-                daemon.show_error(message);
+                daemon.show_notice(message);
                 // Keep running for `reca toggle` and the agent; just don't poll it again.
                 listener = tokio::spawn(std::future::pending());
             }
@@ -268,7 +332,7 @@ impl Daemon {
             return;
         }
         // The bubble now belongs to the new request.
-        self.message = None;
+        self.bubble.message = None;
         self.recording = Some(Recording {
             hands_free,
             started: Instant::now(),
@@ -367,13 +431,13 @@ impl Daemon {
             discord::Incoming::Cancel { user } => self.agent.cancel(Some(Origin::Discord(user))),
             discord::Incoming::Notice(text) => {
                 eprintln!("reca: {text}");
-                self.show_error(text);
+                self.show_notice(text);
             }
         }
     }
 
     fn request(&mut self, text: String) {
-        self.message = None;
+        self.bubble.message = None;
         // Busy right away; the agent confirms shortly.
         self.agent_busy = true;
         self.working_here = true;
@@ -406,10 +470,10 @@ impl Daemon {
             }
             agent::Event::Reply(Origin::Desktop, Some(text)) => {
                 self.desktop.chime();
-                self.message = Some(Message {
+                self.bubble.say(Message {
                     error: false,
                     text,
-                    expires: None,
+                    left: None,
                 })
             }
             // No words, no sound: the chime announces a reply to read.
@@ -421,7 +485,7 @@ impl Daemon {
             }
             agent::Event::Notice(text) => {
                 eprintln!("reca: {text}");
-                self.show_error(text);
+                self.show_notice(text);
                 return;
             }
             agent::Event::Activity(icon) => {
@@ -450,13 +514,22 @@ impl Daemon {
         }
     }
 
+    /// Why what was just asked didn't work.
     fn show_error(&mut self, text: String) {
-        self.message = Some(Message {
-            error: true,
-            text,
-            expires: Some(Instant::now() + ERROR_VISIBLE),
-        });
+        self.bubble.say(Message::error(text));
         self.render();
+    }
+
+    /// Something that has nothing to do with a request. It takes no reply's
+    /// place.
+    fn show_notice(&mut self, text: String) {
+        self.bubble.notice(text, self.is_busy());
+        self.render();
+    }
+
+    /// The popup shows that RECA listens or works instead of any words.
+    fn is_busy(&self) -> bool {
+        self.recording.is_some() || self.transcribing > 0 || self.working_here
     }
 
     fn expire(&mut self) {
@@ -468,13 +541,7 @@ impl Daemon {
         {
             self.finish_recording();
         }
-        if self
-            .message
-            .as_ref()
-            .and_then(|message| message.expires)
-            .is_some_and(|expires| Instant::now() >= expires)
-        {
-            self.message = None;
+        if self.bubble.tick(!self.is_busy(), Instant::now()) {
             self.render();
         }
     }
@@ -483,7 +550,7 @@ impl Daemon {
         let config = match Config::load() {
             Ok(config) => config,
             Err(error) => {
-                self.show_error(format!("Settings not applied: {error:#}"));
+                self.show_notice(format!("Settings not applied: {error:#}"));
                 return;
             }
         };
@@ -513,7 +580,7 @@ impl Daemon {
                     self.discord.set_transcriber(transcriber.clone());
                     self.transcriber = Some(transcriber);
                 }
-                Err(error) => self.show_error(format!("{error:#}")),
+                Err(error) => self.show_notice(format!("{error:#}")),
             }
         }
         self.config = config;
@@ -559,7 +626,7 @@ impl Daemon {
                 text: String::new(),
                 hands_free: false,
             }
-        } else if let Some(message) = &self.message {
+        } else if let Some(message) = self.bubble.current() {
             View {
                 mode: if message.error {
                     Mode::Error
@@ -617,4 +684,60 @@ pub fn download_models(model: &str) -> Result<()> {
         println!("saved: {}", target.display());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reply(text: &str) -> Message {
+        Message {
+            error: false,
+            text: text.into(),
+            left: None,
+        }
+    }
+
+    fn shown(bubble: &mut Bubble) -> &str {
+        bubble.current().as_ref().map_or("", |m| m.text.as_str())
+    }
+
+    #[test]
+    fn notices_wait_until_they_can_be_seen() {
+        let mut bubble = Bubble::default();
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        // It comes while RECA works, which takes a minute.
+        bubble.notice("fast mode is off".into(), true);
+        for second in 0..60 {
+            assert!(!bubble.tick(false, at(second)));
+        }
+        // The reply goes first and stays until it's clicked.
+        bubble.say(reply("done"));
+        for second in 60..90 {
+            assert!(!bubble.tick(true, at(second)));
+        }
+        assert_eq!(shown(&mut bubble), "done");
+        *bubble.current() = None;
+        assert_eq!(shown(&mut bubble), "fast mode is off");
+        let over = (90..120).find(|second| bubble.tick(true, at(*second)));
+        assert_eq!(over, Some(89 + ERROR_VISIBLE.as_secs()));
+        assert_eq!(shown(&mut bubble), "");
+    }
+
+    #[test]
+    fn notices_take_no_replys_place() {
+        let mut bubble = Bubble::default();
+        let start = Instant::now();
+        bubble.say(reply("unread"));
+        bubble.notice("settings not applied".into(), false);
+        assert_eq!(shown(&mut bubble), "settings not applied");
+        bubble.tick(true, start);
+        assert!(bubble.tick(true, start + ERROR_VISIBLE));
+        assert_eq!(shown(&mut bubble), "unread");
+        // A newer reply doesn't wait for a notice.
+        bubble.notice("again".into(), false);
+        bubble.say(reply("new"));
+        assert_eq!(shown(&mut bubble), "new");
+    }
 }
