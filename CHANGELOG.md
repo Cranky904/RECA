@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.79 — 2026-12-23
+
+### Fixed
+
+- A panel whose page crashes, as happens first when memory runs out, loads again. It stayed open as an empty window, and RECA waited for an answer nobody could give.
+
 ## 2.9.78 — 2026-12-23
 
 ### Fixed

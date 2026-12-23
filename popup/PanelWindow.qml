@@ -11,6 +11,9 @@ Window {
     property PanelHost host
     property WebEngineProfile profile
     property bool closedByHost: false
+    // The page on show, and when it last crashed.
+    property string page
+    property double crashedAt: 0
 
     signal userClosed()
 
@@ -19,6 +22,7 @@ Window {
     minimumHeight: 60
 
     function load(html) {
+        panel.page = html;
         view.loadHtml(html, panel.host.homeUrl);
     }
 
@@ -63,6 +67,19 @@ Window {
 
         onNewWindowRequested: function(request) {
             panel.report({ event: "open", url: request.requestedUrl.toString() });
+        }
+
+        // Chromium's processes are the first to go when memory runs out. An
+        // empty window is no use to anyone, and RECA may wait for an answer.
+        onRenderProcessTerminated: function(status) {
+            if (status === WebEngineView.NormalTerminationStatus || panel.closedByHost)
+                return;
+            const again = Date.now() - panel.crashedAt < 10000;
+            panel.crashedAt = Date.now();
+            if (again)
+                panel.report({ event: "close" });
+            else
+                Qt.callLater(() => panel.load(panel.page));
         }
 
         // No browser context menu in a panel.
