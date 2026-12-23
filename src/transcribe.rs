@@ -225,12 +225,16 @@ fn transcribe(
         params.set_initial_prompt(&config.prompt);
     }
 
-    state.full(params, &audio).context("transcribing")?;
     let mut text = String::new();
-    for segment in state.as_iter() {
-        if let Ok(part) = segment.to_str_lossy() {
-            text.push_str(&part);
-            text.push(' ');
+    for part in windows(&audio) {
+        state
+            .full(params.clone(), &audio[part])
+            .context("transcribing")?;
+        for segment in state.as_iter() {
+            if let Ok(part) = segment.to_str_lossy() {
+                text.push_str(&part);
+                text.push(' ');
+            }
         }
     }
     let text = clean_up(&text);
@@ -302,6 +306,36 @@ fn keep(audio: &[f32], ranges: &[Range<usize>]) -> Vec<f32> {
         .flat_map(|range| &audio[range.clone()])
         .copied()
         .collect()
+}
+
+/// Splits audio into parts of less than 30 seconds, as much as Whisper hears
+/// at once. It cuts longer audio itself, in the middle of a word if need be,
+/// and then leaves out or makes up whole sentences around there. These cuts
+/// are where it's quietest.
+fn windows(audio: &[f32]) -> Vec<Range<usize>> {
+    const RATE: usize = SAMPLE_RATE as usize;
+    const LONGEST: usize = 29 * RATE;
+    const SHORTEST: usize = 15 * RATE;
+    /// Whisper makes things up when there's hardly anything to hear.
+    const SHORTEST_LAST: usize = 5 * RATE;
+    /// Longer than the silence within words ("la-te"), so pauses win.
+    const PAUSE: usize = 3 * RATE / 10;
+
+    let mut parts = Vec::new();
+    let mut start = 0;
+    while audio.len() - start > LONGEST {
+        let last = (start + LONGEST).min(audio.len() - SHORTEST_LAST) - PAUSE;
+        let energy = |at: usize| -> f32 { audio[at..at + PAUSE].iter().map(|s| s * s).sum() };
+        let quietest = (start + SHORTEST..=last)
+            .step_by(RATE / 50)
+            .min_by(|a, b| energy(*a).total_cmp(&energy(*b)))
+            .unwrap_or(last);
+        let cut = quietest + PAUSE / 2;
+        parts.push(start..cut);
+        start = cut;
+    }
+    parts.push(start..audio.len());
+    parts
 }
 
 /// The language to transcribe in when there is no choice to make.
@@ -423,6 +457,33 @@ mod tests {
         assert_eq!((kept[0], kept[38_400]), (12_800.0, 156_800.0));
         assert!(pad(std::iter::empty(), 1000).is_empty());
         assert_eq!(pad([100..500].into_iter(), 1000), [0..1000]);
+    }
+
+    #[test]
+    fn long_recordings_are_cut_in_pauses() {
+        const RATE: usize = SAMPLE_RATE as usize;
+        assert_eq!(windows(&[]), [0..0]);
+        assert_eq!(windows(&vec![0.1; 29 * RATE]), [0..29 * RATE]);
+        // Two minutes of speech with a pause every 12 seconds, a short stop
+        // within a word right after each, and silence at the end.
+        let mut audio = vec![0.1f32; 120 * RATE];
+        for second in (12..120).step_by(12) {
+            audio[second * RATE..second * RATE + RATE / 2].fill(0.001);
+            audio[(second + 3) * RATE..(second + 3) * RATE + RATE / 10].fill(0.0);
+        }
+        audio.extend(vec![0.0; RATE / 5]);
+        let parts = windows(&audio);
+        assert_eq!(
+            (parts[0].start, parts.last().unwrap().end),
+            (0, audio.len())
+        );
+        for pair in parts.windows(2) {
+            assert_eq!(pair[0].end, pair[1].start);
+            assert!(pair[0].len() < 30 * RATE && pair[1].len() >= 5 * RATE);
+            assert_eq!(audio[pair[0].end], 0.001, "cut at {}", pair[0].end);
+        }
+        // Nothing but noise still ends.
+        assert!(windows(&vec![0.1; 31 * RATE]).len() == 2);
     }
 
     #[test]

@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.67 — 2026-12-23
+
+### Fixed
+
+- When you speak for longer than 30 seconds, everything you say arrives. Whisper hears half a minute at a time and was cut off mid-sentence there, after which it left out up to a third of the words, or made some up. RECA now makes the cut in a pause. Long Discord voice messages get the same treatment.
+
 ## 2.9.66 — 2026-12-23
 
 ### Changed
