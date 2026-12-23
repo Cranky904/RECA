@@ -45,6 +45,11 @@ impl Desktop {
         }
     }
 
+    /// Called before RECA exits.
+    pub async fn stop(&self) {
+        self.panels.stop().await;
+    }
+
     fn sound_settings(&self) -> config::Sound {
         self.sound
             .lock()

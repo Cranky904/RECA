@@ -432,6 +432,7 @@ pub async fn run() -> Result<()> {
     tokio::join!(
         tokio::time::sleep(Duration::from_millis(100)),
         daemon.agent.stop(),
+        daemon.desktop.stop(),
         async {
             if let Some(transcriber) = &daemon.transcriber {
                 transcriber.stop().await;

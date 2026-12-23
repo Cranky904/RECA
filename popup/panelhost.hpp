@@ -18,11 +18,15 @@ class PanelHost : public QObject {
     QML_ELEMENT
     QML_UNCREATABLE("Provided by reca-panel")
     Q_PROPERTY(QString homeUrl READ homeUrl CONSTANT)
+    Q_PROPERTY(QString storagePath READ storagePath CONSTANT)
 
 public:
     explicit PanelHost(QObject* parent = nullptr);
 
     QString homeUrl() const { return homeUrl_; }
+
+    // Where what panels remember (localStorage) is kept.
+    QString storagePath() const { return storagePath_; }
 
     // Reports something that happened in a panel to the daemon.
     Q_INVOKABLE void emitEvent(const QString& id, const QVariantMap& event);
@@ -40,4 +44,5 @@ private:
     QSocketNotifier notifier_;
     QByteArray buffer_;
     QString homeUrl_;
+    QString storagePath_;
 };

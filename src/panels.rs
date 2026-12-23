@@ -26,6 +26,11 @@ const MAX_FIT_HEIGHT: u32 = 640;
 const MIN_HEIGHT: u32 = 60;
 /// How long the helper may take to read a message, also while it starts.
 const PATIENCE: Duration = Duration::from_secs(15);
+/// How long the helper stays after the last panel closed. Starting Chromium
+/// takes a second, and one panel often follows another.
+const LINGER: Duration = Duration::from_secs(60);
+/// How long it may take to save what panels remember when it ends.
+const GOODBYE: Duration = Duration::from_secs(5);
 /// Chromium shows nothing at all beyond 2 MB.
 const MAX_PAGE: usize = 2_000_000;
 const MARGIN: i64 = 24;
@@ -94,14 +99,26 @@ struct Panel {
 
 struct Process {
     // Dropping the child kills it.
-    _child: Child,
+    child: Child,
     stdin: ChildStdin,
+}
+
+impl Process {
+    /// Lets the helper end by itself, which it does without stdin. Killed, it
+    /// would lose what panels saved in the last seconds.
+    async fn end(self) {
+        let Self { mut child, stdin } = self;
+        drop(stdin);
+        let _ = tokio::time::timeout(GOODBYE, child.wait()).await;
+    }
 }
 
 #[derive(Default)]
 struct State {
     process: Option<Process>,
     generation: u64,
+    /// How many panels were ever opened.
+    opened: u64,
     panels: HashMap<String, Panel>,
     waiters: HashMap<String, Vec<oneshot::Sender<Value>>>,
     next_id: u32,
@@ -192,11 +209,35 @@ impl Panels {
             }
             panels.exited(generation).await;
         });
-        state.process = Some(Process {
-            _child: child,
-            stdin,
-        });
+        state.process = Some(Process { child, stdin });
         Ok(())
+    }
+
+    /// Ends the helper in a while, if no other panel has opened by then.
+    fn end_when_idle(&self, state: &State) {
+        if !state.panels.is_empty() || state.process.is_none() {
+            return;
+        }
+        let (panels, opened) = (self.clone(), state.opened);
+        tokio::spawn(async move {
+            tokio::time::sleep(LINGER).await;
+            let mut state = panels.inner.lock().await;
+            if state.opened == opened
+                && state.panels.is_empty()
+                && let Some(process) = state.process.take()
+            {
+                // The next one has to wait: two can't use the same storage.
+                process.end().await;
+            }
+        });
+    }
+
+    /// Closes every panel, because RECA exits.
+    pub async fn stop(&self) {
+        let process = self.inner.lock().await.process.take();
+        if let Some(process) = process {
+            process.end().await;
+        }
     }
 
     async fn send(state: &mut State, message: &Value) -> Result<()> {
@@ -333,6 +374,7 @@ impl Panels {
                 state.waiters.entry(id.clone()).or_default().push(sender);
                 receiver
             });
+            state.opened += u64::from(is_new);
             state.panels.insert(id.clone(), panel.clone());
             (id, is_new, previous, panel, waiter)
         };
@@ -347,6 +389,11 @@ impl Panels {
                     // up later, in no particular place.
                     if is_new {
                         let _ = self.close(&id).await;
+                        // The helper may hang; the next panel gets another.
+                        let mut state = self.inner.lock().await;
+                        if state.panels.is_empty() {
+                            state.process = None;
+                        }
                     }
                     return Err(error);
                 }
@@ -482,9 +529,7 @@ impl Panels {
             let _ = Self::send(&mut state, &json!({"op": "close", "id": id})).await;
             Self::forget(&mut state, id);
         }
-        if state.panels.is_empty() {
-            state.process = None;
-        }
+        self.end_when_idle(&state);
         Ok(json!({"closed": ids}))
     }
 
@@ -596,9 +641,7 @@ impl Panels {
             }
             _ => {}
         }
-        if state.panels.is_empty() {
-            state.process = None;
-        }
+        self.end_when_idle(&state);
     }
 
     /// Makes a panel as tall as its content, up to its maximum.
@@ -1164,6 +1207,27 @@ mod tests {
                 .contains("too large")
         );
         assert!(show("QUJD".repeat(450_000)).await.contains("position"));
+    }
+
+    #[tokio::test]
+    async fn the_helper_may_save_before_it_ends() {
+        let file = std::env::temp_dir().join(format!("reca-saved-{}", std::process::id()));
+        let mut child = Command::new("sh")
+            .args(["-c", "cat; sleep 0.2; echo saved > \"$0\""])
+            .arg(&file)
+            .stdin(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let (commands, _received) = mpsc::unbounded_channel();
+        let panels = Panels::new(commands, String::new());
+        panels.inner.lock().await.process = Some(Process { child, stdin });
+        panels.stop().await;
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "saved\n");
+        std::fs::remove_file(file).unwrap();
+        // Nothing left to end.
+        panels.stop().await;
     }
 
     #[test]

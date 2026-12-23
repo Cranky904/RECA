@@ -4,6 +4,7 @@
 #include <QDir>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QStandardPaths>
 #include <QUrl>
 
 #include <cerrno>
@@ -14,6 +15,8 @@ PanelHost::PanelHost(QObject* parent)
     : QObject(parent)
     , notifier_(STDIN_FILENO, QSocketNotifier::Read)
     , homeUrl_(QUrl::fromLocalFile(QDir::homePath() + QLatin1Char('/')).toString())
+    , storagePath_(QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)
+                   + QStringLiteral("/reca/panels"))
 {
     connect(&notifier_, &QSocketNotifier::activated, this, &PanelHost::readInput);
 }

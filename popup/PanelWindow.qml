@@ -9,6 +9,7 @@ Window {
 
     property string panelId
     property PanelHost host
+    property WebEngineProfile profile
     property bool closedByHost: false
 
     signal userClosed()
@@ -29,6 +30,7 @@ Window {
         id: view
 
         anchors.fill: parent
+        profile: panel.profile
         backgroundColor: "transparent"
         settings.localContentCanAccessFileUrls: true
         settings.localContentCanAccessRemoteUrls: true

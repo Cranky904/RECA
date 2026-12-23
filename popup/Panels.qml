@@ -1,4 +1,5 @@
 import QtQuick
+import QtWebEngine
 
 // Keeps one PanelWindow per panel id and routes the daemon's requests.
 QtObject {
@@ -7,8 +8,20 @@ QtObject {
     required property PanelHost host
     property var windows: ({})
 
+    // A checklist or a note is still there the next time it's opened. Qt
+    // would forget it with the last panel.
+    property WebEngineProfile profile: WebEngineProfile {
+        storageName: "reca-panels"
+        offTheRecord: false
+        persistentStoragePath: root.host.storagePath
+        httpCacheType: WebEngineProfile.MemoryHttpCache
+        persistentCookiesPolicy: WebEngineProfile.NoPersistentCookies
+    }
+
     property Component panelComponent: Component {
-        PanelWindow {}
+        PanelWindow {
+            profile: root.profile
+        }
     }
 
     function forget(id, window) {

@@ -2,6 +2,16 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.72 — 2026-12-23
+
+### Fixed
+
+- Checklists, notes and other panels that save something still have it when they're opened again. All of it was gone as soon as the last panel closed.
+
+### Changed
+
+- A panel that opens within a minute of the last one closing appears in about 0.1 seconds instead of 0.8: Chromium stays that long before it ends.
+
 ## 2.9.71 — 2026-12-23
 
 ### Fixed
