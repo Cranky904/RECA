@@ -7,10 +7,14 @@
 //! two minutes, RECA not running) denies the command, and the reason goes
 //! back to the model as a tool error.
 
-use crate::ipc;
+use crate::{config, ipc};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
-use std::{path::Path, time::Duration};
+use std::{
+    cell::RefCell,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tokio::io::AsyncReadExt;
 
 const WAIT: Duration = Duration::from_secs(120);
@@ -75,7 +79,8 @@ pub async fn hook() -> Result<()> {
     let command = request["tool_input"]["command"]
         .as_str()
         .unwrap_or_default();
-    let reasons = classify(command, &started_by_agent);
+    let folder = request["cwd"].as_str().map(Path::new);
+    let (reasons, scripts) = review(command, &started_by_agent, folder);
     if reasons.is_empty() {
         return Ok(());
     }
@@ -91,7 +96,11 @@ pub async fn hook() -> Result<()> {
     let decision = if remote {
         Decision::Deny(REMOTE)
     } else {
-        ask(&id, command, description, &reasons).await
+        let mut shown = command.to_owned();
+        for (path, text) in scripts {
+            shown.push_str(&format!("\n\n# {} contains:\n{text}", path.display()));
+        }
+        ask(&id, &shown, description, &reasons).await
     };
     println!("{}", decision_json(&decision, &reasons));
     Ok(())
@@ -276,22 +285,116 @@ fn started_by_agent(pid: i32) -> bool {
         .any(|entry| entry == wanted.as_bytes())
 }
 
-/// Why a command line needs approval (empty when it doesn't).
-/// `ours(pid)` says whether the agent started that process.
-fn classify(line: &str, ours: &dyn Fn(i32) -> bool) -> Vec<&'static str> {
-    let mut commands = Vec::new();
-    split(line, &mut commands, 0);
-    let mut reasons = Vec::new();
-    for words in &commands {
-        check(words, ours, &mut reasons, 0);
-    }
-    let mut unique = Vec::new();
-    for reason in reasons {
-        if !unique.contains(&reason) {
-            unique.push(reason);
+/// What a command line is checked with, and what turned up on the way.
+struct Around<'a> {
+    ours: &'a dyn Fn(i32) -> bool,
+    /// Files it runs as scripts, as they're written there.
+    scripts: RefCell<Vec<String>>,
+}
+
+/// Why a command line needs approval (empty when it doesn't). `ours(pid)`
+/// says whether the agent started that process. Also looks into the scripts
+/// that the command line runs from `folder`, if they may be the agent's own
+/// work, and returns those with something risky in them.
+fn review(
+    line: &str,
+    ours: &dyn Fn(i32) -> bool,
+    folder: Option<&Path>,
+) -> (Vec<&'static str>, Vec<(PathBuf, String)>) {
+    let mut unique: Vec<&'static str> = Vec::new();
+    let mut risky = Vec::new();
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut lines = vec![(
+        None,
+        line.to_owned(),
+        folder
+            .map(Path::to_path_buf)
+            .into_iter()
+            .collect::<Vec<_>>(),
+    )];
+    while let Some((path, line, mut folders)) = lines.pop() {
+        let mut commands = Vec::new();
+        split(&line, &mut commands, 0);
+        let around = Around {
+            ours,
+            scripts: RefCell::default(),
+        };
+        let mut reasons = Vec::new();
+        for words in &commands {
+            check(words, &around, &mut reasons, 0);
+        }
+        if !folders.is_empty() {
+            // `cd somewhere && ./script`
+            for words in &commands {
+                if let [cd, target, ..] = words.as_slice()
+                    && cd == "cd"
+                {
+                    let last = &folders[folders.len() - 1];
+                    folders.push(last.join(home_expanded(target)));
+                }
+            }
+            for script in around.scripts.take() {
+                let script = home_expanded(&script);
+                let found = folders.iter().find_map(|folder| {
+                    let path = folder.join(&script);
+                    let text = recent_script(&path)?;
+                    Some((path, text))
+                });
+                if let Some((path, text)) = found
+                    && !seen.contains(&path)
+                    && seen.len() < 20
+                {
+                    seen.push(path.clone());
+                    lines.push((Some(path), text, folders.clone()));
+                }
+            }
+        }
+        if let (Some(path), false) = (path, reasons.is_empty()) {
+            risky.push((path, line));
+        }
+        for reason in reasons {
+            if !unique.contains(&reason) {
+                unique.push(reason);
+            }
         }
     }
-    unique
+    (unique, risky)
+}
+
+fn home_expanded(path: &str) -> PathBuf {
+    match path.strip_prefix("$HOME/") {
+        Some(rest) => config::expand_home(&format!("~/{rest}")),
+        None => config::expand_home(path),
+    }
+}
+
+/// The text of a shell script the agent may have written: one that's new, or
+/// kept in RECA's own folder. The user's older ones and those that came with
+/// programs are trusted.
+fn recent_script(path: &Path) -> Option<String> {
+    const RECENT: Duration = Duration::from_secs(24 * 3600);
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > 200_000 {
+        return None;
+    }
+    let is_new = || {
+        let age = meta.modified().ok()?.elapsed().unwrap_or_default();
+        (age < RECENT).then_some(())
+    };
+    let is_recas = || {
+        let home = config::data_dir().ok()?.canonicalize().ok()?;
+        path.canonicalize().ok()?.starts_with(home).then_some(())
+    };
+    is_new().or_else(is_recas)?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let first = text.lines().next().unwrap_or_default();
+    let interpreter = first.strip_prefix("#!");
+    interpreter
+        .is_none_or(|line| {
+            line.split_whitespace()
+                .any(|word| SHELLS.contains(&name(word)))
+        })
+        .then_some(text)
 }
 
 /// Splits a shell command line into simple commands (lists of words). It
@@ -856,12 +959,7 @@ fn short_flag(words: &[String], flag: char) -> bool {
         .any(|word| word.starts_with('-') && !word.starts_with("--") && word[1..].contains(flag))
 }
 
-fn check(
-    words: &[String],
-    ours: &dyn Fn(i32) -> bool,
-    reasons: &mut Vec<&'static str>,
-    depth: usize,
-) {
+fn check(words: &[String], around: &Around, reasons: &mut Vec<&'static str>, depth: usize) {
     if depth > MAX_DEPTH {
         return;
     }
@@ -913,7 +1011,7 @@ fn check(
             "env"
                 if let Some(at) = rest.iter().position(|w| w == "-S" || w == "--split-string") =>
             {
-                check_line(&rest[at + 1..].join(" "), ours, reasons, depth);
+                check_line(&rest[at + 1..].join(" "), around, reasons, depth);
                 return;
             }
             "env" => {
@@ -996,7 +1094,7 @@ fn check(
                 let rest = skip_options(rest, options).get(1..).unwrap_or_default();
                 match rest {
                     [flag, script, ..] if flag == "-c" || flag == "--command" => {
-                        check_line(script, ours, reasons, depth);
+                        check_line(script, around, reasons, depth);
                         return;
                     }
                     _ => rest,
@@ -1017,13 +1115,13 @@ fn check(
                 let rest = skip_options(rest, options);
                 let inputs = rest.iter().position(|w| w.starts_with(":::"));
                 let command = &rest[..inputs.unwrap_or(rest.len())];
-                check_line(&command.join(" "), ours, reasons, depth);
+                check_line(&command.join(" "), around, reasons, depth);
                 return;
             }
             "watch" => {
                 let rest = skip_options(rest, &["-n", "--interval", "-d"]);
                 let joined = rest.join(" ");
-                check_line(&joined, ours, reasons, depth);
+                check_line(&joined, around, reasons, depth);
                 return;
             }
             shell if SHELLS.contains(&shell) => {
@@ -1032,18 +1130,20 @@ fn check(
                     .position(|w| w.starts_with('-') && !w.starts_with("--") && w.contains('c'))
                     && let Some(script) = rest.get(at + 1)
                 {
-                    check_line(script, ours, reasons, depth);
+                    check_line(script, around, reasons, depth);
+                } else if let Some(script) = skip_options(rest, &["-o", "-O", "--rcfile"]).first() {
+                    around.scripts.borrow_mut().push(script.clone());
                 }
                 return;
             }
             "eval" => {
-                check_line(&rest.join(" "), ours, reasons, depth);
+                check_line(&rest.join(" "), around, reasons, depth);
                 return;
             }
             // `trap 'rm x' EXIT` runs it later.
             "trap" => {
                 if let Some(script) = skip_options(rest, &[]).first() {
-                    check_line(script, ours, reasons, depth);
+                    check_line(script, around, reasons, depth);
                 }
                 return;
             }
@@ -1051,7 +1151,7 @@ fn check(
                 if let Some(at) = rest.iter().position(|w| w == "--run" || w == "--command")
                     && let Some(script) = rest.get(at + 1)
                 {
-                    check_line(script, ours, reasons, depth);
+                    check_line(script, around, reasons, depth);
                 }
                 return;
             }
@@ -1066,7 +1166,11 @@ fn check(
     }
     let Some(first) = words.first() else { return };
     let args = &words[1..];
+    if first.contains('/') {
+        around.scripts.borrow_mut().push(first.clone());
+    }
     match name(first) {
+        "source" | "." => around.scripts.borrow_mut().extend(args.first().cloned()),
         "rm" | "unlink" => {
             let targets: Vec<&String> = args.iter().filter(|w| !w.starts_with('-')).collect();
             if targets.is_empty() || !targets.iter().all(|t| is_temporary(t)) {
@@ -1094,7 +1198,7 @@ fn check(
                         .iter()
                         .position(|w| w == ";" || w == "+")
                         .map_or(args.len(), |at| i + 1 + at);
-                    check(&args[i + 1..end], ours, reasons, depth + 1);
+                    check(&args[i + 1..end], around, reasons, depth + 1);
                     i = end;
                 }
                 i += 1;
@@ -1111,7 +1215,7 @@ fn check(
                 let end = command.iter().position(|w| w == ";");
                 check(
                     &command[..end.unwrap_or(command.len())],
-                    ours,
+                    around,
                     reasons,
                     depth + 1,
                 );
@@ -1145,15 +1249,15 @@ fn check(
         carrier if CARRIERS.contains(&carrier) => {
             for (at, word) in args.iter().enumerate() {
                 if word.contains(char::is_whitespace) {
-                    check_line(word, ours, reasons, depth);
+                    check_line(word, around, reasons, depth);
                 } else if !word.starts_with('-') {
-                    check(&args[at..], ours, reasons, depth + 1);
+                    check(&args[at..], around, reasons, depth + 1);
                 }
             }
         }
-        "hyprctl" => hyprctl(&args.join(" "), ours, reasons, depth),
+        "hyprctl" => hyprctl(&args.join(" "), around, reasons, depth),
         "kill" => {
-            if !kill_targets_ours(args, ours) {
+            if !kill_targets_ours(args, around) {
                 reasons.push(KILL);
             }
         }
@@ -1164,16 +1268,11 @@ fn check(
     }
 }
 
-fn check_line(
-    line: &str,
-    ours: &dyn Fn(i32) -> bool,
-    reasons: &mut Vec<&'static str>,
-    depth: usize,
-) {
+fn check_line(line: &str, around: &Around, reasons: &mut Vec<&'static str>, depth: usize) {
     let mut commands = Vec::new();
     split(line, &mut commands, depth + 1);
     for words in &commands {
-        check(words, ours, reasons, depth + 1);
+        check(words, around, reasons, depth + 1);
     }
 }
 
@@ -1219,12 +1318,7 @@ const CARRIERS: [&str; 18] = [
 
 /// What Hyprland is told to do, in Lua (`hl.dsp.exit()`) or the older way
 /// (`dispatch exit`), including the shell commands it runs.
-fn hyprctl(
-    request: &str,
-    ours: &dyn Fn(i32) -> bool,
-    reasons: &mut Vec<&'static str>,
-    depth: usize,
-) {
+fn hyprctl(request: &str, around: &Around, reasons: &mut Vec<&'static str>, depth: usize) {
     let words: Vec<&str> = request
         .split(|c: char| c.is_whitespace() || c == ';')
         .collect();
@@ -1238,7 +1332,12 @@ fn hyprctl(
     }
     for call in ["exec_cmd(", "exec_raw("] {
         for (at, _) in request.match_indices(call) {
-            check_line(&lua_text(&request[at + call.len()..]), ours, reasons, depth);
+            check_line(
+                &lua_text(&request[at + call.len()..]),
+                around,
+                reasons,
+                depth,
+            );
         }
     }
     for call in ["dispatch exec ", "dispatch execr "] {
@@ -1249,7 +1348,7 @@ fn hyprctl(
                 Some(rules) => rules.split_once(']').map_or("", |(_, command)| command),
                 None => command,
             };
-            check_line(command, ours, reasons, depth);
+            check_line(command, around, reasons, depth);
         }
     }
 }
@@ -1307,7 +1406,7 @@ fn systemctl(args: &[String], reasons: &mut Vec<&'static str>) {
 
 /// `kill` that only signals processes the agent started (or only checks or
 /// lists signals) needs no approval.
-fn kill_targets_ours(args: &[String], ours: &dyn Fn(i32) -> bool) -> bool {
+fn kill_targets_ours(args: &[String], around: &Around) -> bool {
     let mut targets = Vec::new();
     let mut signal_zero = false;
     let mut options = true;
@@ -1337,7 +1436,10 @@ fn kill_targets_ours(args: &[String], ours: &dyn Fn(i32) -> bool) -> bool {
     let own_job = |target: &str| target == "$!" || target.starts_with('%');
     !targets.is_empty()
         && targets.iter().all(|target| {
-            own_job(target) || target.parse::<i32>().is_ok_and(|pid| pid > 1 && ours(pid))
+            own_job(target)
+                || target
+                    .parse::<i32>()
+                    .is_ok_and(|pid| pid > 1 && (around.ours)(pid))
         })
 }
 
@@ -1391,7 +1493,7 @@ mod tests {
     use super::*;
 
     fn reasons(line: &str) -> Vec<&'static str> {
-        classify(line, &|pid| pid == 4242)
+        review(line, &|pid| pid == 4242, None).0
     }
 
     #[test]
@@ -1646,6 +1748,58 @@ mod tests {
         for (line, expected) in cases {
             assert_eq!(reasons(line), expected.to_vec(), "{line}");
         }
+    }
+
+    #[test]
+    fn new_scripts_are_looked_into() {
+        let folder = std::env::temp_dir().join(format!("reca-scripts-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        let write = |name: &str, text: &str| std::fs::write(folder.join(name), text).unwrap();
+        write("clean.sh", "#!/usr/bin/env bash\ncd ~/x\nrm -rf build\n");
+        write("sub/outer", "echo hi\n../clean.sh\n");
+        write("fine.sh", "#!/bin/sh\nls\n./fine.sh\n");
+        write("tool.py", "#!/usr/bin/env python3\nrm = 1\n");
+        write("old.sh", "rm -rf ~/x\n");
+        let week_ago = std::time::SystemTime::now() - Duration::from_secs(7 * 24 * 3600);
+        let old = std::fs::File::options()
+            .write(true)
+            .open(folder.join("old.sh"));
+        old.unwrap().set_modified(week_ago).unwrap();
+        let review = |line: &str| {
+            let (reasons, scripts) = review(line, &|_| false, Some(&folder));
+            let names = scripts.iter().map(|(path, _)| {
+                let name = path.file_name().unwrap();
+                name.to_string_lossy().into_owned()
+            });
+            (reasons, names.collect::<Vec<_>>())
+        };
+        let absolute = format!("setsid -f {}/clean.sh >/dev/null", folder.display());
+        for line in [
+            "bash clean.sh",
+            "./clean.sh --all",
+            "bash -eu clean.sh",
+            "source clean.sh",
+            "cd sub && ./outer",
+            "FOO=1 nohup sh sub/../clean.sh &",
+            &absolute,
+        ] {
+            assert_eq!(
+                review(line),
+                (vec![DELETE], vec!["clean.sh".to_owned()]),
+                "{line}"
+            );
+        }
+        for line in [
+            "./fine.sh",
+            "./tool.py",
+            "bash old.sh",
+            "cat clean.sh",
+            "bash missing.sh",
+            "bash sub",
+        ] {
+            assert_eq!(review(line), (Vec::new(), Vec::new()), "{line}");
+        }
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     /// Whatever it's given, it neither panics nor hangs.

@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.50 — 2026-12-23
+
+### Changed
+
+- RECA looks into a shell script before running it, if the script is less than a day old or kept in RECA's own folder: risky commands in it need your OK like any others, and the approval panel shows the script. Writing them to a file first used to get around the question. Your older scripts and those of installed programs run as before.
+
 ## 2.9.49 — 2026-12-23
 
 ### Fixed
