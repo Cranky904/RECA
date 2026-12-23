@@ -57,6 +57,12 @@ const KEEP_FILES: Duration = Duration::from_secs(7 * 24 * 3600);
 const FORWARD_LIMIT: u32 = 30;
 const FORWARD_WINDOW: Duration = Duration::from_secs(600);
 
+/// How long to wait before each further try to send something, in seconds.
+/// Nobody else knows of an answer, so it gets some time to arrive.
+const ANSWER_RETRIES: &[u64] = &[1, 3, 10, 30, 60, 120];
+/// The agent waits for these, and hears when it didn't work.
+const TOOL_RETRIES: &[u64] = &[1, 3];
+
 /// Someone who has messaged the bot, and so can be messaged.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Contact {
@@ -627,57 +633,66 @@ impl Discord {
     }
 
     async fn check(&self, user: u64, message: Id<MessageMarker>) -> Result<()> {
-        let channel = self.channel(user).await?;
-        self.client()?
-            .create_reaction(
-                channel,
-                message,
-                &RequestReactionType::Unicode { name: "✅" },
-            )
-            .await?;
-        Ok(())
+        let channel = self.channel(user, ANSWER_RETRIES).await?;
+        let client = self.client()?;
+        let done = RequestReactionType::Unicode { name: "✅" };
+        let mut retries = Retries::new(ANSWER_RETRIES);
+        loop {
+            match client.create_reaction(channel, message, &done).await {
+                Err(error) if retries.wait(&error).await => {}
+                result => return result.map(|_| ()).map_err(explain),
+            }
+        }
     }
 
-    async fn channel(&self, user: u64) -> Result<Id<ChannelMarker>> {
+    async fn channel(&self, user: u64, retries: &[u64]) -> Result<Id<ChannelMarker>> {
         if let Some(channel) = lock(&self.0.channels).get(&user) {
             return Ok(*channel);
         }
-        let channel = self
-            .client()?
-            .create_private_channel(Id::new(user))
-            .await
-            .map_err(explain)?
-            .model()
-            .await?
-            .id;
+        let client = self.client()?;
+        let mut retries = Retries::new(retries);
+        let response = loop {
+            match client.create_private_channel(Id::new(user)).await {
+                Err(error) if retries.wait(&error).await => {}
+                result => break result,
+            }
+        };
+        let channel = response.map_err(explain)?.model().await?.id;
         lock(&self.0.channels).insert(user, channel);
         Ok(channel)
     }
 
     async fn say(&self, user: u64, text: &str) -> Result<()> {
-        self.post(user, text, &[]).await
+        self.post(user, text, &[], ANSWER_RETRIES).await
     }
 
     /// Sends a message, split up when it's longer than Discord allows. Files
     /// go with the last part.
-    async fn post(&self, user: u64, text: &str, files: &[Upload]) -> Result<()> {
+    async fn post(&self, user: u64, text: &str, files: &[Upload], retries: &[u64]) -> Result<()> {
         let client = self.client()?;
-        let channel = self.channel(user).await?;
+        let channel = self.channel(user, retries).await?;
         // RECA never pings anyone, whatever the text says.
         let quiet = AllowedMentions::default();
         let parts = split_message(text, MAX_MESSAGE_CHARS);
         let count = parts.len().max(1);
         for index in 0..count {
-            let mut message = client
-                .create_message(channel)
-                .allowed_mentions(Some(&quiet));
-            if let Some(part) = parts.get(index) {
-                message = message.content(part);
+            let mut retries = Retries::new(retries);
+            loop {
+                let mut message = client
+                    .create_message(channel)
+                    .allowed_mentions(Some(&quiet));
+                if let Some(part) = parts.get(index) {
+                    message = message.content(part);
+                }
+                if index + 1 == count && !files.is_empty() {
+                    message = message.attachments(files);
+                }
+                match message.await {
+                    Err(error) if retries.wait(&error).await => {}
+                    result => break result,
+                }
             }
-            if index + 1 == count && !files.is_empty() {
-                message = message.attachments(files);
-            }
-            message.await.map_err(explain)?;
+            .map_err(explain)?;
         }
         Ok(())
     }
@@ -750,7 +765,7 @@ impl Discord {
             .zip(1..)
             .map(|((name, bytes), id)| Upload::from_bytes(name, bytes, id))
             .collect();
-        self.post(user, text, &uploads).await
+        self.post(user, text, &uploads, TOOL_RETRIES).await
     }
 
     fn name(&self, user: u64) -> String {
@@ -927,6 +942,38 @@ fn is_unauthorized(error: &twilight_http::Error) -> bool {
     match error.kind() {
         ErrorType::Unauthorized => true,
         ErrorType::Response { status, .. } => status.get() == 401,
+        _ => false,
+    }
+}
+
+/// Further tries while Discord can't be reached or has trouble itself: the
+/// network is down for a moment, or the connection from before the computer
+/// slept is dead.
+struct Retries<'a>(std::slice::Iter<'a, u64>);
+
+impl<'a> Retries<'a> {
+    fn new(delays: &'a [u64]) -> Self {
+        Self(delays.iter())
+    }
+
+    /// Waits until it's time for the next try, if there should be one.
+    async fn wait(&mut self, error: &twilight_http::Error) -> bool {
+        if !passes(error) {
+            return false;
+        }
+        let Some(delay) = self.0.next() else {
+            return false;
+        };
+        eprintln!("reca: Discord: {error}; trying again in {delay} s");
+        tokio::time::sleep(Duration::from_secs(*delay)).await;
+        true
+    }
+}
+
+fn passes(error: &twilight_http::Error) -> bool {
+    match error.kind() {
+        ErrorType::RequestError | ErrorType::RequestTimedOut | ErrorType::RequestCanceled => true,
+        ErrorType::Response { status, .. } => status.get() >= 500,
         _ => false,
     }
 }

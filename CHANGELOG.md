@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.63 — 2026-12-23
+
+### Fixed
+
+- When Discord can't be reached for a moment, RECA tries again: up to a few minutes for its answers and forwarded messages, a few seconds for what it sends on request. One dropped connection was enough to lose an answer without a word.
+
 ## 2.9.62 — 2026-12-23
 
 ### Fixed
