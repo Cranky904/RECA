@@ -169,10 +169,17 @@ pub async fn media(arguments: &Value) -> Result<String> {
             "unknown action {other:?}; use play, pause, play_pause, stop, next, previous, seek or status"
         ),
     };
+    // One that can't (a live stream) doesn't keep the others playing.
+    let mut failed = Vec::new();
     for player in &chosen {
         let mut args = vec!["-p", player.name.as_str()];
         args.extend(command.iter().map(String::as_str));
-        run("playerctl", &args).await?;
+        if let Err(error) = run("playerctl", &args).await {
+            failed.push(format!("{}: {error:#}", player.name));
+        }
+    }
+    if failed.len() == chosen.len() {
+        bail!("{}", failed.join("; "));
     }
     tokio::time::sleep(Duration::from_millis(150)).await;
     let after = players().await?;
@@ -181,7 +188,11 @@ pub async fn media(arguments: &Value) -> Result<String> {
         .filter(|p| chosen.iter().any(|c| c.name == p.name))
         .map(describe_player)
         .collect();
-    Ok(format!("Done. {}", lines.join("; ")))
+    let mut message = format!("Done. {}", lines.join("; "));
+    if !failed.is_empty() {
+        message.push_str(&format!("\nThis didn't work for {}", failed.join("; ")));
+    }
+    Ok(message)
 }
 
 /// PipeWire output streams: (node id, application name).

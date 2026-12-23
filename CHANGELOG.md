@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.55 — 2026-12-23
+
+### Fixed
+
+- "Pause" pauses everything that can be paused. When something that can't be (a live stream) came first, the rest kept playing and RECA only heard that it failed.
+
 ## 2.9.54 — 2026-12-23
 
 ### Fixed
