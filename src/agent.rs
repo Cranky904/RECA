@@ -955,7 +955,8 @@ fn clean_reply(text: &str) -> Option<String> {
     let text = spoken_reply(text)?;
     let mut kept: Vec<String> = Vec::new();
     let mut in_code = false;
-    for line in text.lines() {
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
         let fence = line.trim_start().starts_with("```");
         if in_code || fence {
             in_code ^= fence;
@@ -963,7 +964,7 @@ fn clean_reply(text: &str) -> Option<String> {
             continue;
         }
         // Source lists trail the answer: drop everything from their heading on.
-        if is_source_line(line) {
+        if starts_sources(line, lines.clone()) {
             break;
         }
         let mut words = strip_urls(&strip_links(line));
@@ -983,13 +984,34 @@ fn clean_reply(text: &str) -> Option<String> {
             kept.push(format!("{}{words}", &line[..indent]));
         }
     }
-    let text = kept.join("\n");
-    let text = text.trim();
-    (!text.is_empty()).then(|| text.to_owned())
+    let shown = kept.join("\n");
+    let shown = shown.trim();
+    if shown.is_empty() && !starts_sources(text, text.lines().skip(1)) {
+        // An address is all there is to say.
+        return Some(text.to_owned());
+    }
+    (!shown.is_empty()).then(|| shown.to_owned())
 }
 
-/// "Sources:", "[source]: …", "Forrás: …" and similar trailers.
-fn is_source_line(line: &str) -> bool {
+/// Whether a list of sources starts at `line`: it has a link, or it's only a
+/// heading and the next line has one. Answers have such lines, too
+/// ("Reference: XK42", "Source: HDMI 1").
+fn starts_sources<'a>(line: &str, mut following: impl Iterator<Item = &'a str>) -> bool {
+    let Some(rest) = after_source_label(line) else {
+        return false;
+    };
+    let linked = |line: &str| line.contains("](") || line.split_whitespace().any(is_url);
+    if rest.chars().any(char::is_alphanumeric) {
+        linked(&rest)
+    } else {
+        following
+            .find(|line| !line.trim().is_empty())
+            .is_some_and(linked)
+    }
+}
+
+/// What follows "Sources:", "[source]: …", "Forrás: …" and the like.
+fn after_source_label(line: &str) -> Option<String> {
     let lower = line
         .trim_start_matches(|c: char| c == '-' || c == '*' || c.is_whitespace())
         .to_lowercase();
@@ -1005,11 +1027,9 @@ fn is_source_line(line: &str) -> bool {
         "citation",
     ]
     .iter()
-    .any(|word| {
-        lower
-            .strip_prefix(word)
-            .is_some_and(|rest| rest.starts_with([':', ']']) || rest.trim().is_empty())
-    })
+    .find_map(|word| lower.strip_prefix(word))
+    .filter(|rest| rest.starts_with([':', ']', '*']) || rest.trim().is_empty())
+    .map(str::to_owned)
 }
 
 /// `[text](url)` → `text`, except in inline code.
@@ -1047,18 +1067,33 @@ fn strip_links(line: &str) -> String {
     out
 }
 
-/// Drops bare URLs, except in inline code (a command to run, for example).
+fn is_url(word: &str) -> bool {
+    let word = word.trim_start_matches(['(', '[', '<']);
+    ["http://", "https://", "www."]
+        .iter()
+        .any(|start| word.starts_with(start))
+}
+
+/// An address on this computer or the home network: not where something was
+/// read, but what the answer is about.
+fn is_local_url(word: &str) -> bool {
+    let Some((_, rest)) = word.split_once("://") else {
+        return false;
+    };
+    let host = rest.split(['/', ':', '?', ')', ']', '>']).next();
+    let host = host.unwrap_or_default().trim_end_matches(['.', ',', '!']);
+    !host.contains('.') || host.parse::<std::net::Ipv4Addr>().is_ok()
+}
+
+/// Drops bare URLs, except in inline code (a command to run, for example)
+/// and local ones.
 fn strip_urls(line: &str) -> String {
     let mut in_code = false;
     line.split_whitespace()
         .filter(|word| {
             let was_in_code = in_code;
             in_code ^= word.matches('`').count() % 2 == 1;
-            let word = word.trim_start_matches(['(', '[', '<']);
-            was_in_code
-                || !(word.starts_with("http://")
-                    || word.starts_with("https://")
-                    || word.starts_with("www."))
+            was_in_code || !is_url(word) || is_local_url(word)
         })
         .collect::<Vec<_>>()
         .join(" ")
@@ -1433,6 +1468,29 @@ while read -r line; do echo "{\"type\":\"echo\",\"got\":$line}"; done"#,
             clean_reply("Two  things:\n\n\n- one\n  - `main()`\n```sh\nls   -l https://x.y\n```"),
             Some("Two things:\n\n- one\n  - `main()`\n```sh\nls   -l https://x.y\n```".into())
         );
+    }
+
+    #[test]
+    fn answers_that_look_like_sources_stay() {
+        for reply in [
+            "Reference: XK42PQ",
+            "Your booking:\n- Reference: XK42PQ\n- Date: 3 January",
+            "The monitor's set to:\n- Source: HDMI 1\n- Volume: 30",
+            "Sources:\n- Microphone\n- HDMI",
+            // Nothing else to show, or an address on this computer.
+            "https://example.com/a",
+            "It runs at http://localhost:3000 now.",
+            "The router is at http://192.168.1.1/admin.",
+        ] {
+            assert_eq!(clean_reply(reply).as_deref(), Some(reply));
+        }
+        for reply in [
+            "It's 4°C.\n\n**Sources:**\n\n- [BBC](https://bbc.com)\n- Reuters",
+            "It's 4°C.\nSource: [BBC](https://bbc.com)",
+            "It's 4°C.\nSource: BBC, www.bbc.com\nMore: https://x.y",
+        ] {
+            assert_eq!(clean_reply(reply).as_deref(), Some("It's 4°C."));
+        }
     }
 
     #[test]

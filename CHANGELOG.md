@@ -2,6 +2,13 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.56 — 2026-12-23
+
+### Fixed
+
+- A reply like "Reference: XK42PQ" or a list with "Source: HDMI 1" in it is shown. RECA took such lines for the sources of a web search and dropped them with everything after them, sometimes the whole reply. Now they have to have a link.
+- A reply that is only an address is shown instead of nothing, and addresses on this computer or your network (`http://localhost:3000`) stay in replies.
+
 ## 2.9.55 — 2026-12-23
 
 ### Fixed
