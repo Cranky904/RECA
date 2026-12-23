@@ -2,6 +2,13 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.70 — 2026-12-23
+
+### Fixed
+
+- RECA no longer clicks somewhere arbitrary when it mixes up two screenshots. A point outside the latest one is refused with an explanation, and it looks again. (This had happened once in 40 clicks.)
+- Pressing "G" types a capital G, which means something else than "g" in Vim and many other programs.
+
 ## 2.9.69 — 2026-12-23
 
 ### Fixed

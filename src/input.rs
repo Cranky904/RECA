@@ -149,6 +149,13 @@ impl Chord {
             }
             key = Some(key_keysym(part.trim())?);
         }
+        // "G" alone is the capital letter; in "Ctrl+C" it's just the key.
+        if modifiers.is_empty()
+            && let [letter] = text.as_bytes()
+            && letter.is_ascii_uppercase()
+        {
+            modifiers.push(Modifier::Shift);
+        }
         Ok(Self { modifiers, key })
     }
 }
@@ -1088,6 +1095,10 @@ mod tests {
         assert_eq!(alone.modifiers, [Modifier::Super]);
         assert_eq!(alone.key, None);
         assert!(Chord::parse("ctrl+a+b").is_err());
+        for (one, other) in [("G", "shift+g"), ("Ctrl+C", "ctrl+c")] {
+            assert_eq!(Chord::parse(one).unwrap(), Chord::parse(other).unwrap());
+        }
+        assert_eq!(Chord::parse("g").unwrap().modifiers, []);
         assert!(Chord::parse("hyperdrive").is_err());
         assert_eq!(
             Chord::parse("XF86Calculator").unwrap().key.as_deref(),

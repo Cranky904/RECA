@@ -711,7 +711,7 @@ async fn mouse_tool(arguments: &Value) -> Result<Value> {
             let mapping = mapping.context(
                 "take a screenshot first (x/y are pixels in it), or pass coordinates=\"desktop\"",
             )?;
-            mapping.to_desktop(px, py)
+            mapping.to_desktop(px, py)?
         };
         request[x] = json!(dx.round());
         request[y] = json!(dy.round());

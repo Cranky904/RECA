@@ -45,14 +45,27 @@ pub struct Mapping {
     pub origin_y: i64,
     /// Image pixels per desktop pixel.
     pub scale: f64,
+    /// The image's size in pixels.
+    pub width: f64,
+    pub height: f64,
 }
 
 impl Mapping {
-    pub fn to_desktop(&self, x: f64, y: f64) -> (f64, f64) {
-        (
+    /// Fails for a point outside the image: it was read off another, earlier
+    /// one, and whatever is there on the desktop isn't what was meant.
+    pub fn to_desktop(&self, x: f64, y: f64) -> Result<(f64, f64)> {
+        // The size is rounded.
+        if !(-1.0..=self.width + 1.0).contains(&x) || !(-1.0..=self.height + 1.0).contains(&y) {
+            bail!(
+                "{x},{y} is outside your latest screenshot, which is {}x{} pixels. Coordinates always refer to that one: take a new screenshot of the place you mean, or pass coordinates=\"desktop\"",
+                self.width,
+                self.height
+            );
+        }
+        Ok((
             self.origin_x as f64 + x / self.scale,
             self.origin_y as f64 + y / self.scale,
-        )
+        ))
     }
 }
 
@@ -186,6 +199,8 @@ pub async fn capture(target: Target, monitor: Option<&str>, max_size: u32) -> Re
             origin_x: region.x,
             origin_y: region.y,
             scale,
+            width: image_width,
+            height: image_height,
         },
     })
 }
@@ -367,6 +382,23 @@ mod tests {
         let clamped = clamp_to_desktop(&monitors(), region(1700, 900, 400.0, 300.0)).unwrap();
         assert_eq!((clamped.x, clamped.y, clamped.width), (1520, 780, 400.0));
         assert!(clamp_to_desktop(&monitors(), region(9000, 9000, 10.0, 10.0)).is_err());
+    }
+
+    #[test]
+    fn points_outside_the_image_are_refused() {
+        let mapping = Mapping {
+            origin_x: 1920,
+            origin_y: -200,
+            scale: 0.5,
+            width: 800.0,
+            height: 450.0,
+        };
+        assert_eq!(mapping.to_desktop(100.0, 50.0).unwrap(), (2120.0, -100.0));
+        assert_eq!(mapping.to_desktop(800.0, 450.0).unwrap(), (3520.0, 700.0));
+        for (x, y) in [(500.0, 700.0), (900.0, 20.0), (-5.0, 20.0)] {
+            let error = mapping.to_desktop(x, y).unwrap_err().to_string();
+            assert!(error.contains("800x450"), "{error}");
+        }
     }
 
     #[test]
