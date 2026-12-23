@@ -2,6 +2,13 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.51 — 2026-12-23
+
+### Fixed
+
+- A risky command is refused when RECA hangs while it should ask you. Claude Code waits two and a half minutes for the question to be answered and then runs the command anyway, so RECA now always says no before that. The check that keeps friends' browsing off your home network had the same gap.
+- Commands nested so deeply that RECA stops looking need your OK. They used to pass.
+
 ## 2.9.50 — 2026-12-23
 
 ### Changed

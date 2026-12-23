@@ -11,17 +11,29 @@ use crate::{config, ipc};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
+    io::Write,
     path::{Path, PathBuf},
     time::Duration,
 };
 use tokio::io::AsyncReadExt;
 
 const WAIT: Duration = Duration::from_secs(120);
+/// How much longer Claude Code waits for the hook. After that it runs the
+/// command unasked, so nothing here may take that long.
+const SPARE: Duration = Duration::from_secs(60);
+/// How long checking a command, or RECA's answer to a simple question, may
+/// take.
+const PATIENCE: Duration = Duration::from_secs(10);
 const MAX_DEPTH: usize = 8;
+/// A script of thousands of lines gets by with fewer.
+const MAX_CHECKS: u32 = 50_000;
+/// Stands for commands nested too deeply to look at.
+const TOO_DEEP: &str = "\0too deep";
 const REMOTE: &str =
     "it was asked for on Discord, where risky actions can't be approved (only at the computer)";
 
+const UNCLEAR: &str = "is too convoluted to check";
 const DELETE: &str = "permanently deletes files";
 const DISK: &str = "erases a disk or partition";
 const ROOT: &str = "runs with root privileges";
@@ -45,7 +57,7 @@ pub fn hook_settings(exe: &Path) -> Value {
                     "type": "command",
                     "command": hook_command(exe, "approve"),
                     // Longer than the panel waits, so RECA decides, not the timeout.
-                    "timeout": WAIT.as_secs() + 30,
+                    "timeout": (WAIT + SPARE).as_secs(),
                 }],
             }],
         },
@@ -79,8 +91,14 @@ pub async fn hook() -> Result<()> {
     let command = request["tool_input"]["command"]
         .as_str()
         .unwrap_or_default();
-    let folder = request["cwd"].as_str().map(Path::new);
-    let (reasons, scripts) = review(command, &started_by_agent, folder);
+    let line = command.to_owned();
+    let folder = request["cwd"].as_str().map(PathBuf::from);
+    let checking =
+        tokio::task::spawn_blocking(move || review(&line, &started_by_agent, folder.as_deref()));
+    let (reasons, scripts) = match tokio::time::timeout(PATIENCE, checking).await {
+        Ok(Ok(found)) => found,
+        _ => (vec![UNCLEAR], Vec::new()),
+    };
     if reasons.is_empty() {
         return Ok(());
     }
@@ -90,9 +108,10 @@ pub async fn hook() -> Result<()> {
     let id = panel_id(request["tool_use_id"].as_str().unwrap_or_default());
     // Someone on Discord can't see the panel. (If that can't be told, the
     // panel asks, and no answer is a no.)
-    let remote = ipc::discord(&json!({"op": "remote"}))
+    let remote = json!({"op": "remote"});
+    let remote = tokio::time::timeout(PATIENCE, ipc::discord(&remote))
         .await
-        .is_ok_and(|result| result["remote"] == true);
+        .is_ok_and(|answer| answer.is_ok_and(|result| result["remote"] == true));
     let decision = if remote {
         Decision::Deny(REMOTE)
     } else {
@@ -103,7 +122,9 @@ pub async fn hook() -> Result<()> {
         ask(&id, &shown, description, &reasons).await
     };
     println!("{}", decision_json(&decision, &reasons));
-    Ok(())
+    // Not waiting for a check that takes forever.
+    std::io::stdout().flush().context("answering Claude Code")?;
+    std::process::exit(0)
 }
 
 #[derive(Debug, PartialEq)]
@@ -184,11 +205,15 @@ async fn ask(id: &str, command: &str, description: &str, reasons: &[&str]) -> De
             Ok(_) => Decision::Deny("the user denied it"),
             Err(error) => Decision::Failed(format!("{error:#}")),
         },
+        _ = tokio::time::sleep(WAIT + PATIENCE) => {
+            Decision::Failed("it doesn't respond".into())
+        }
         _ = terminate.recv() => Decision::Deny("the task was cancelled"),
         _ = tokio::signal::ctrl_c() => Decision::Deny("the task was cancelled"),
         _ = parent_exit() => Decision::Deny("the task was cancelled"),
     };
-    let _ = ipc::desktop(&json!({"op": "panel_close", "id": id})).await;
+    let close = json!({"op": "panel_close", "id": id});
+    let _ = tokio::time::timeout(Duration::from_secs(2), ipc::desktop(&close)).await;
     decision
 }
 
@@ -290,6 +315,8 @@ struct Around<'a> {
     ours: &'a dyn Fn(i32) -> bool,
     /// Files it runs as scripts, as they're written there.
     scripts: RefCell<Vec<String>>,
+    /// How many commands were checked.
+    checks: Cell<u32>,
 }
 
 /// Why a command line needs approval (empty when it doesn't). `ours(pid)`
@@ -318,6 +345,7 @@ fn review(
         let around = Around {
             ours,
             scripts: RefCell::default(),
+            checks: Cell::new(0),
         };
         let mut reasons = Vec::new();
         for words in &commands {
@@ -403,6 +431,7 @@ fn recent_script(path: &Path) -> Option<String> {
 /// a substitution are marked with a NUL so they never match a command name.
 fn split(line: &str, out: &mut Vec<Vec<String>>, depth: usize) {
     if depth > MAX_DEPTH {
+        out.push(vec![TOO_DEEP.to_owned()]);
         return;
     }
     let chars: Vec<char> = line.chars().collect();
@@ -884,7 +913,7 @@ fn opens_case(chars: &[char], at: usize) -> bool {
     if !is_word(&chars[at..], "case") {
         return false;
     }
-    let before: String = chars[..at].iter().collect();
+    let before: String = chars[at.saturating_sub(100)..at].iter().collect();
     let before = before.trim_end_matches([' ', '\t']);
     let last_word = before.rsplit(|c: char| c.is_whitespace() || ";&|()".contains(c));
     let at_command = before.is_empty()
@@ -893,7 +922,8 @@ fn opens_case(chars: &[char], at: usize) -> bool {
             last_word.into_iter().next(),
             Some("then" | "do" | "else" | "if" | "while")
         );
-    let line: String = chars[at..].iter().take_while(|c| **c != '\n').collect();
+    let line = chars[at..].iter().take(1000).take_while(|c| **c != '\n');
+    let line: String = line.collect();
     at_command && line.split_whitespace().skip(2).any(|word| word == "in")
 }
 
@@ -960,7 +990,12 @@ fn short_flag(words: &[String], flag: char) -> bool {
 }
 
 fn check(words: &[String], around: &Around, reasons: &mut Vec<&'static str>, depth: usize) {
-    if depth > MAX_DEPTH {
+    around.checks.set(around.checks.get() + 1);
+    if depth > MAX_DEPTH
+        || around.checks.get() > MAX_CHECKS
+        || words.first().is_some_and(|word| word == TOO_DEEP)
+    {
+        reasons.push(UNCLEAR);
         return;
     }
     let mut words = words;
@@ -1250,7 +1285,7 @@ fn check(words: &[String], around: &Around, reasons: &mut Vec<&'static str>, dep
             for (at, word) in args.iter().enumerate() {
                 if word.contains(char::is_whitespace) {
                     check_line(word, around, reasons, depth);
-                } else if !word.starts_with('-') {
+                } else if !word.starts_with('-') && !CARRIERS.contains(&name(word)) {
                     check(&args[at..], around, reasons, depth + 1);
                 }
             }
@@ -1800,6 +1835,18 @@ mod tests {
             assert_eq!(review(line), (Vec::new(), Vec::new()), "{line}");
         }
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn what_cant_be_checked_needs_approval() {
+        let deep = "$(".repeat(12) + "rm x" + &")".repeat(12);
+        assert_eq!(reasons(&deep), [UNCLEAR]);
+        let nested = "eval ".repeat(12) + "ls";
+        assert_eq!(reasons(&nested), [UNCLEAR]);
+        // Every word could be a program that runs all the ones after it.
+        assert_eq!(reasons(&"tmux env ".repeat(60)), [UNCLEAR]);
+        let long = "case a in a) ls;; esac; echo \"$(ls)\"\n".repeat(5_000);
+        assert_eq!(reasons(&long), Vec::<&str>::new());
     }
 
     /// Whatever it's given, it neither panics nor hangs.

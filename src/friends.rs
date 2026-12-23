@@ -324,7 +324,10 @@ pub async fn guard_fetch() -> Result<()> {
         let url = request["tool_input"]["url"]
             .as_str()
             .context("no link given")?;
-        web::public_address(url).await
+        // When this takes longer than Claude Code waits, the page is opened.
+        tokio::time::timeout(Duration::from_secs(15), web::public_address(url))
+            .await
+            .context("looking it up took too long")?
     }
     .await;
     if let Err(error) = checked {
