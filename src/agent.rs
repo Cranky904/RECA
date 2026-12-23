@@ -245,6 +245,8 @@ struct Pending {
     message: Value,
     /// Whether a turn has taken it up, so that turn's result answers it.
     started: bool,
+    /// It was sent again after Claude Code died before getting to it.
+    resent: bool,
 }
 
 struct Manager {
@@ -391,39 +393,45 @@ impl Manager {
             self.stop().await;
             self.state.session_id = None;
         }
-        if let Err(error) = self.ensure_running(output) {
-            let _ = self.events.send(Event::Error(origin, format!("{error:#}")));
-            // The daemon marks itself busy as soon as it sends a request;
-            // without this the spark would spin forever over the error.
-            if self.pending.is_empty() {
-                self.set_origin(Origin::Desktop);
-                self.report_busy();
-            }
-            return;
-        }
         let id = message_id();
         let message = json!({
             "type": "user",
             "uuid": id,
             "message": {"role": "user", "content": [{"type": "text", "text": text}]},
         });
-        let written = match self.child.as_mut() {
-            Some(running) => write_line(&mut running.stdin, &message).await,
-            None => Err(anyhow::anyhow!("Claude Code is not running")),
-        };
-        if let Err(error) = written {
+        let mut again = false;
+        loop {
+            if let Err(error) = self.ensure_running(output) {
+                let _ = self.events.send(Event::Error(origin, format!("{error:#}")));
+                // The daemon marks itself busy as soon as it sends a request;
+                // without this the spark would spin forever over the error.
+                if self.pending.is_empty() {
+                    self.finished();
+                }
+                return;
+            }
+            let written = match self.child.as_mut() {
+                Some(running) => write_line(&mut running.stdin, &message).await,
+                None => Err(anyhow::anyhow!("Claude Code is not running")),
+            };
+            let Err(error) = written else { break };
+            // Earlier requests went down with the process (its exit is
+            // ignored once stopped).
+            self.stop().await;
+            self.clear_tools();
+            self.went_down("", output).await;
+            // It had died unnoticed, and a new one can take this.
+            if error.is::<std::io::Error>() && !std::mem::replace(&mut again, true) {
+                self.set_origin(origin);
+                continue;
+            }
             let _ = self.events.send(Event::Error(
                 origin,
                 format!("Could not reach Claude Code: {error:#}"),
             ));
-            // Earlier requests went down with the process (its exit is
-            // ignored once stopped), so nothing is pending any more.
-            self.stop().await;
-            self.pending.clear();
-            self.reply = None;
-            self.clear_tools();
-            self.set_origin(Origin::Desktop);
-            self.report_busy();
+            if self.pending.is_empty() {
+                self.finished();
+            }
             return;
         }
         if self.pending.is_empty() {
@@ -434,6 +442,7 @@ impl Manager {
             id,
             message,
             started: false,
+            resent: false,
         });
         self.report_busy();
         self.state.last_activity = now();
@@ -543,18 +552,7 @@ impl Manager {
                 // The next start picks up the current settings anyway.
                 self.restart_after_turn = false;
                 self.clear_tools();
-                if !self.pending.is_empty() {
-                    self.pending.clear();
-                    let message = if detail.is_empty() {
-                        "Claude Code stopped unexpectedly".into()
-                    } else {
-                        format!("Claude Code stopped: {detail}")
-                    };
-                    let _ = self.events.send(Event::Stopped);
-                    let _ = self.events.send(Event::Error(self.origin, message));
-                    self.set_origin(Origin::Desktop);
-                    self.report_busy();
-                }
+                self.went_down(&detail, sender).await;
             }
             _ => {} // From a process we already replaced.
         }
@@ -567,6 +565,43 @@ impl Manager {
         eprintln!("reca: the last conversation no longer exists; starting a new one");
         self.state.session_id = None;
         self.state.save();
+        self.resend(output).await;
+    }
+
+    /// Claude Code died. What it was working on is lost, but messages it
+    /// hadn't got to yet can go to a new one.
+    async fn went_down(&mut self, detail: &str, output: &mpsc::UnboundedSender<Output>) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let known = self.tracks_messages;
+        let (again, lost): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
+            .into_iter()
+            .partition(|sent| known && !sent.started && !sent.resent);
+        self.pending = again;
+        if lost.is_empty() {
+            eprintln!("reca: Claude Code stopped; starting it again ({detail})");
+        } else {
+            let message = if detail.is_empty() {
+                "Claude Code stopped unexpectedly".into()
+            } else {
+                format!("Claude Code stopped: {detail}")
+            };
+            let _ = self.events.send(Event::Stopped);
+            let _ = self.events.send(Event::Error(self.origin, message));
+        }
+        if self.pending.is_empty() {
+            self.finished();
+            return;
+        }
+        for sent in &mut self.pending {
+            sent.resent = true;
+        }
+        self.resend(output).await;
+    }
+
+    /// Gives the messages that are waiting to a new Claude Code.
+    async fn resend(&mut self, output: &mpsc::UnboundedSender<Output>) {
         let mut result = self.ensure_running(output);
         for sent in &mut self.pending {
             sent.started = false;
@@ -581,10 +616,19 @@ impl Manager {
                 self.pending.clear();
                 let message = format!("{error:#}");
                 let _ = self.events.send(Event::Error(self.origin, message));
-                self.set_origin(Origin::Desktop);
-                self.report_busy();
+                self.finished();
             }
         }
+    }
+
+    /// Nothing is pending any more, though not because all went well. What
+    /// earlier turns had to say still counts.
+    fn finished(&mut self) {
+        if let Some(reply) = self.reply.take() {
+            let _ = self.events.send(Event::Reply(self.origin, Some(reply)));
+        }
+        self.set_origin(Origin::Desktop);
+        self.report_busy();
     }
 
     async fn handle(&mut self, value: Value, output: &mpsc::UnboundedSender<Output>) {
@@ -1141,6 +1185,7 @@ mod tests {
             id: id.into(),
             message: json!({"uuid": id}),
             started: false,
+            resent: false,
         }
     }
 
@@ -1393,6 +1438,72 @@ while read -r line; do echo "{\"type\":\"echo\",\"got\":$line}"; done"#,
         assert_eq!(manager.pending.len(), 2);
         assert_eq!(manager.state.session_id, None);
         assert!(received.try_recv().is_err(), "nobody hears of it");
+        manager.stop().await;
+        let _ = std::fs::remove_file(claude);
+    }
+
+    /// It's killed when memory runs out, for example.
+    #[tokio::test]
+    async fn a_crash_takes_only_what_was_being_worked_on() {
+        let claude = fake_claude(
+            "crash",
+            r#"while read -r line; do echo "{\"type\":\"echo\",\"got\":$line}"; done"#,
+        );
+        let (mut manager, mut received) = manager(claude.to_str().unwrap());
+        let (output, mut lines) = mpsc::unbounded_channel();
+        manager.ensure_running(&output).unwrap();
+        manager.tracks_messages = true;
+        manager.reply = Some("earlier answer".into());
+        manager.pending = vec![sent("1"), sent("2")];
+        manager.pending[0].started = true;
+        let exited = Output::Exited(manager.generation, "Killed".into());
+        manager.output(exited, &output).await;
+        assert_eq!(received.try_recv(), Ok(Event::Stopped));
+        let error = Event::Error(Origin::Desktop, "Claude Code stopped: Killed".into());
+        assert_eq!(received.try_recv(), Ok(error.clone()));
+        // The second goes to a new one, and RECA stays busy.
+        assert!(received.try_recv().is_err());
+        assert_eq!(manager.pending.len(), 1);
+        let line = tokio::time::timeout(Duration::from_secs(5), lines.recv());
+        let Ok(Some(Output::Line(_, line))) = line.await else {
+            panic!("nothing was sent again");
+        };
+        assert_eq!(line["got"]["uuid"], "2");
+        // Only once: it may be what Claude Code dies of.
+        manager.tracks_messages = true;
+        let exited = Output::Exited(manager.generation, "Killed".into());
+        manager.output(exited, &output).await;
+        assert_eq!(received.try_recv(), Ok(Event::Stopped));
+        assert_eq!(received.try_recv(), Ok(error));
+        assert_eq!(
+            received.try_recv(),
+            Ok(Event::Reply(Origin::Desktop, Some("earlier answer".into())))
+        );
+        assert!(manager.pending.is_empty());
+        let _ = std::fs::remove_file(claude);
+    }
+
+    #[tokio::test]
+    async fn a_request_right_after_a_crash_gets_a_new_claude_code() {
+        let claude = fake_claude("dead", "while read -r line; do :; done");
+        let (mut manager, mut received) = manager(claude.to_str().unwrap());
+        let (output, _lines) = mpsc::unbounded_channel();
+        manager.ensure_running(&output).unwrap();
+        let old = pid(&manager).unwrap();
+        unsafe { libc::kill(old as i32, libc::SIGKILL) };
+        if let Some(running) = manager.child.as_mut() {
+            running.child.wait().await.unwrap();
+        }
+        manager
+            .send(Origin::Discord(7), "hello".into(), &output)
+            .await;
+        let busy = Event::Busy {
+            any: true,
+            here: false,
+        };
+        assert_eq!(received.try_recv(), Ok(busy));
+        assert_eq!(manager.pending.len(), 1);
+        assert_eq!(manager.origin, Origin::Discord(7));
         manager.stop().await;
         let _ = std::fs::remove_file(claude);
     }

@@ -137,10 +137,15 @@ impl Bubble {
         self.since = None;
     }
 
-    /// Keeps a reply for later. Errors are old news by then.
+    /// Keeps a message for later, unless it's an error that has been seen.
     fn cover(&mut self, message: Message) {
         if message.left.is_some() {
-            return;
+            if message.shown >= GLANCE {
+                return;
+            }
+            // The same thing going wrong again and again is worth saying once.
+            self.unread
+                .retain(|other| other.left.is_none() || other.text != message.text);
         }
         self.unread.push(message);
         if self.unread.len() > MAX_UNREAD {
@@ -211,9 +216,13 @@ impl Bubble {
         }
     }
 
-    /// Whether the bubble can be seen from now on.
+    /// Whether the bubble can be seen from now on. If so and there's nothing
+    /// new (a request ended in silence), it's the unread replies' turn.
     fn set_visible(&mut self, visible: bool, now: Instant) {
         self.count(now);
+        if visible && self.message.is_none() {
+            self.message = self.unread.pop();
+        }
         self.counted = visible.then_some(now);
         self.since = visible.then(|| self.since.unwrap_or(now));
     }
@@ -960,6 +969,34 @@ mod tests {
         assert_eq!(shown(&mut bubble), "first");
         bubble.click(now + Duration::from_secs(1));
         // They had seen the one before when they spoke.
+        assert_eq!(shown(&mut bubble), "");
+
+        // What went wrong meanwhile comes up as well, for its few seconds.
+        pass(&mut bubble, &mut now, false, 1);
+        for text in ["one", "two", "third"] {
+            bubble.say(Message::error("Claude Code stopped".into()), now);
+            bubble.say(reply(text), now);
+        }
+        pass(&mut bubble, &mut now, true, 5);
+        bubble.click(now);
+        assert_eq!(shown(&mut bubble), "Claude Code stopped");
+        assert!(pass(&mut bubble, &mut now, true, 30).is_some());
+        assert_eq!(shown(&mut bubble), "two");
+        assert_eq!(bubble.unread.len(), 1);
+    }
+
+    #[test]
+    fn an_unseen_reply_comes_up_after_a_silent_one() {
+        let (mut bubble, mut now) = (Bubble::default(), Instant::now());
+        bubble.say(reply("unseen"), now);
+        bubble.clear(now);
+        pass(&mut bubble, &mut now, false, 5);
+        assert_eq!(shown(&mut bubble), "");
+        // What was asked last needed no answer.
+        pass(&mut bubble, &mut now, true, 1);
+        assert_eq!(shown(&mut bubble), "unseen");
+        bubble.clear(now);
+        pass(&mut bubble, &mut now, true, 1);
         assert_eq!(shown(&mut bubble), "");
     }
 

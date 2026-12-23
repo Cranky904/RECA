@@ -2,6 +2,14 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.61 — 2026-12-23
+
+### Fixed
+
+- When Claude Code dies (memory ran out, say), only the task it was working on fails. Requests it hadn't started go to a new one, an answer that was already finished is shown, and a request sent just as it died no longer fails with "Broken pipe".
+- An error that comes up while you're speaking, or right before another reply, is shown after that reply instead of never.
+- A reply you haven't seen comes up as well when what you asked after it needed no answer.
+
 ## 2.9.60 — 2026-12-23
 
 ### Fixed
