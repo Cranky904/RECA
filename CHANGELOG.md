@@ -2,6 +2,13 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.32 — 2026-12-23
+
+### Fixed
+
+- Risky shell commands are found after text in `$'…'` quotes with an escaped apostrophe (`echo $'it\'s done'; rm -rf …`). Everything after it used to go unchecked, so it ran without asking.
+- They're also found inside `function f { … }`, and when run through `time -p`, `flock`, `parallel`, `coproc`, `env -S`, `busybox`, `strace`, `unshare` or `systemd-run`.
+
 ## 2.9.31 — 2026-12-23
 
 ### Fixed

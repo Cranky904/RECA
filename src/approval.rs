@@ -334,6 +334,20 @@ fn split(line: &str, out: &mut Vec<Vec<String>>, depth: usize) {
                     i += 1;
                 }
             }
+            '$' if chars.get(i + 1) == Some(&'\'') => {
+                line.in_word = true;
+                let end = closing_ansi_quote(&chars, i + 2);
+                let mut quoted = chars[i + 2..end].iter();
+                while let Some(&c) = quoted.next() {
+                    // Which character an escape stands for doesn't matter.
+                    line.push(if c == '\\' {
+                        *quoted.next().unwrap_or(&c)
+                    } else {
+                        c
+                    });
+                }
+                i = end;
+            }
             '$' | '`' => match substitution(&chars, i, out, depth) {
                 Some(end) => {
                     line.push('\0');
@@ -606,6 +620,7 @@ fn closing_paren(chars: &[char], start: usize) -> usize {
     while i < chars.len() {
         match chars[i] {
             '\\' => i += 1,
+            '$' if chars.get(i + 1) == Some(&'\'') => i = closing_ansi_quote(chars, i + 2),
             '\'' => {
                 i += 1;
                 while i < chars.len() && chars[i] != '\'' {
@@ -647,6 +662,19 @@ fn closing_paren(chars: &[char], start: usize) -> usize {
         i += 1;
     }
     chars.len()
+}
+
+/// The index of the `'` that ends a `$'…'` whose text starts at `start` (or
+/// the end). Unlike in plain quotes, a backslash escapes there.
+fn closing_ansi_quote(chars: &[char], start: usize) -> usize {
+    let mut i = start;
+    while i < chars.len() && chars[i] != '\'' {
+        if chars[i] == '\\' {
+            i += 1;
+        }
+        i += 1;
+    }
+    i.min(chars.len())
 }
 
 fn closing_backtick(chars: &[char], start: usize) -> usize {
@@ -714,8 +742,14 @@ fn check(
         let rest = &words[1..];
         words = match name(first) {
             "!" | "{" | "}" | "then" | "else" | "do" | "if" | "elif" | "while" | "until"
-            | "time" | "exec" | "command" | "builtin" | "noglob" => rest,
-            "for" | "case" | "select" | "function" | "done" | "fi" | "esac" => return,
+            | "exec" | "command" | "builtin" | "noglob" | "busybox" | "toybox" => rest,
+            "for" | "case" | "select" | "done" | "fi" | "esac" => return,
+            // `function NAME { …`
+            "function" => rest.get(1..).unwrap_or_default(),
+            // `coproc COMMAND` or `coproc NAME { …`
+            "coproc" if rest.get(1).is_some_and(|w| w == "{") => &rest[1..],
+            "coproc" => rest,
+            "time" => skip_options(rest, &["-f", "--format", "-o", "--output"]),
             _ if is_assignment(first) => rest,
             "sudo" => {
                 reasons.push(ROOT);
@@ -737,6 +771,12 @@ fn check(
             }
             "su" => {
                 reasons.push(ROOT);
+                return;
+            }
+            "env"
+                if let Some(at) = rest.iter().position(|w| w == "-S" || w == "--split-string") =>
+            {
+                check_line(&rest[at + 1..].join(" "), ours, reasons, depth);
                 return;
             }
             "env" => {
@@ -771,6 +811,69 @@ fn check(
                     "--arg-file",
                 ],
             ),
+            "strace" | "ltrace" => skip_options(
+                rest,
+                &[
+                    "-e", "-o", "-p", "-s", "-S", "-u", "-E", "-a", "-b", "-I", "-O", "-P", "-X",
+                ],
+            ),
+            "unshare" => skip_options(rest, &["-R", "-w", "-S", "-G"]),
+            "systemd-run" => skip_options(
+                rest,
+                &[
+                    "-u",
+                    "--unit",
+                    "-p",
+                    "--property",
+                    "-E",
+                    "--setenv",
+                    "-M",
+                    "-H",
+                    "--description",
+                    "--slice",
+                    "--uid",
+                    "--gid",
+                    "--nice",
+                    "--working-directory",
+                    "--on-active",
+                    "--on-boot",
+                    "--on-startup",
+                    "--on-unit-active",
+                    "--on-unit-inactive",
+                    "--on-calendar",
+                    "--timer-property",
+                ],
+            ),
+            "flock" => {
+                let options = &["-w", "--wait", "--timeout", "-E", "--conflict-exit-code"];
+                // The lock file, then a command or `-c SCRIPT`.
+                let rest = skip_options(rest, options).get(1..).unwrap_or_default();
+                match rest {
+                    [flag, script, ..] if flag == "-c" || flag == "--command" => {
+                        check_line(script, ours, reasons, depth);
+                        return;
+                    }
+                    _ => rest,
+                }
+            }
+            "parallel" => {
+                let options = &[
+                    "-j",
+                    "--jobs",
+                    "-a",
+                    "--arg-file",
+                    "-I",
+                    "-n",
+                    "-N",
+                    "-L",
+                    "--joblog",
+                ];
+                let rest = skip_options(rest, options);
+                let inputs = rest.iter().position(|w| w.starts_with(":::"));
+                let command = &rest[..inputs.unwrap_or(rest.len())];
+                check_line(&command.join(" "), ours, reasons, depth);
+                return;
+            }
             "watch" => {
                 let rest = skip_options(rest, &["-n", "--interval", "-d"]);
                 let joined = rest.join(" ");
@@ -1051,6 +1154,50 @@ mod tests {
             "# rm -rf ~\nls",
             "hyprctl dispatch 'hl.dsp.focus({ window = \"address:0x1\" })'",
             "nixos-rebuild build",
+        ] {
+            assert_eq!(reasons(line), Vec::<&str>::new(), "{line}");
+        }
+    }
+
+    #[test]
+    fn wrappers_and_odd_quotes_hide_nothing() {
+        for line in [
+            r#"echo $'it\'s done'; rm -rf ~/x"#,
+            r#"echo "$(echo $'it\'s')"; rm x"#,
+            r#"x=$(echo $'a\')'); rm x"#,
+            r#"$'rm' x"#,
+            r#"function f { rm -rf ~/x; }; f"#,
+            r#"function f() { rm x; }"#,
+            r#"env -S 'rm -rf x'"#,
+            r#"env -i A=1 rm x"#,
+            r#"coproc rm x"#,
+            r#"coproc JOB { rm x; }"#,
+            r#"time -p rm x"#,
+            r#"/usr/bin/time -f %e rm x"#,
+            r#"busybox rm x"#,
+            r#"flock /tmp/l rm x"#,
+            r#"flock -w 5 /tmp/l -c 'rm x'"#,
+            r#"parallel -j 4 rm ::: a b"#,
+            r#"parallel 'rm {}' ::: a b"#,
+            r#"strace -f -o t rm x"#,
+            r#"systemd-run --user --unit x rm y"#,
+            r#"unshare -r rm x"#,
+        ] {
+            assert_eq!(reasons(line), [DELETE], "{line}");
+        }
+        for line in [
+            r#"echo $'it\'s "fine"'"#,
+            r#"printf $'a\tb'"#,
+            r#"echo "costs $'5'""#,
+            r#"echo "$'"; ls"#,
+            r#"function f { ls; }; f"#,
+            r#"time -p ls"#,
+            r#"flock /tmp/l ls"#,
+            r#"parallel echo ::: rm"#,
+            r#"systemd-run --user --unit rm ls"#,
+            r#"strace -e trace=file ls"#,
+            r#"env -u rm ls"#,
+            r#"time"#,
         ] {
             assert_eq!(reasons(line), Vec::<&str>::new(), "{line}");
         }
