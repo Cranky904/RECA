@@ -593,6 +593,16 @@ fn next_time(when: &When, after: DateTime<Local>, anchor: i64) -> Result<Option<
     Ok(None)
 }
 
+/// A trigger that went off.
+#[derive(Debug)]
+pub struct Fired {
+    /// What the agent is told.
+    pub message: String,
+    /// What it's about, if it's something the user expects at a certain time:
+    /// they have to hear of it even when Claude can't do anything.
+    pub reminder: Option<String>,
+}
+
 enum Request {
     Settings(config::Intuition),
     Manage(Value, oneshot::Sender<Result<Value>>),
@@ -630,10 +640,7 @@ pub struct Intuition {
 
 impl Intuition {
     /// `fired` receives the message to send to the agent when a trigger fires.
-    pub fn spawn(
-        settings: config::Intuition,
-        fired: mpsc::UnboundedSender<String>,
-    ) -> Result<Self> {
+    pub fn spawn(settings: config::Intuition, fired: mpsc::UnboundedSender<Fired>) -> Result<Self> {
         let path = config::data_dir()?.join("triggers.json");
         let triggers: Vec<Trigger> = config::read_json(&path)?;
         let (requests, receiver) = mpsc::unbounded_channel();
@@ -673,7 +680,7 @@ struct Engine {
     path: PathBuf,
     triggers: Vec<Trigger>,
     settings: config::Intuition,
-    fired: mpsc::UnboundedSender<String>,
+    fired: mpsc::UnboundedSender<Fired>,
     requests: mpsc::UnboundedSender<Request>,
     /// Fire times in the last hour, for the hourly cap.
     recent: VecDeque<i64>,
@@ -1026,7 +1033,16 @@ impl Engine {
             trigger.name, trigger.id, trigger.prompt
         );
         eprintln!("reca: Intuition fired {:?}: {detail}", trigger.name);
-        let _ = self.fired.send(message);
+        let expected = matches!(
+            &trigger.when,
+            When::Time {
+                every_minutes: None,
+                ..
+            }
+        );
+        let reminder =
+            expected.then(|| format!("{}: {}", trigger.name, clip(&trigger.prompt, 300)));
+        let _ = self.fired.send(Fired { message, reminder });
         let trigger = &mut self.triggers[index];
         trigger.last_fired = Some(now);
         trigger.fire_count += 1;
@@ -1874,7 +1890,7 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    fn engine(triggers: Vec<Trigger>) -> (Engine, mpsc::UnboundedReceiver<String>) {
+    fn engine(triggers: Vec<Trigger>) -> (Engine, mpsc::UnboundedReceiver<Fired>) {
         let (fired, messages) = mpsc::unbounded_channel();
         let (requests, _) = mpsc::unbounded_channel();
         static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1910,7 +1926,7 @@ mod tests {
             std::fs::write(folder.join(format!("{index}.txt")), "x").unwrap();
         }
         engine.poll_files();
-        let message = messages.try_recv().unwrap();
+        let message = messages.try_recv().unwrap().message;
         assert!(message.contains("10.txt was created; ") && message.contains("19.txt"));
         assert!(!message.contains("20.txt") && message.contains("and 15 more"));
         assert!(messages.try_recv().is_err());
@@ -1922,6 +1938,7 @@ mod tests {
             messages
                 .try_recv()
                 .unwrap()
+                .message
                 .contains("late.txt was created.")
         );
         std::fs::remove_dir_all(folder).unwrap();
@@ -1944,7 +1961,7 @@ mod tests {
         std::fs::write(folder.join("new.txt"), "x").unwrap();
         std::fs::write(folder.join("old.txt"), "changed").unwrap();
         engine.poll_files();
-        let message = messages.try_recv().unwrap();
+        let message = messages.try_recv().unwrap().message;
         assert!(message.contains("new.txt was created.") && !message.contains("old.txt"));
         // Names only: nothing here waits for contents.
         assert!(
@@ -1962,7 +1979,7 @@ mod tests {
         std::fs::write(folder.join("old.txt"), "changed again").unwrap();
         std::fs::remove_file(folder.join("new.txt")).unwrap();
         engine.poll_files();
-        let message = messages.try_recv().unwrap();
+        let message = messages.try_recv().unwrap().message;
         assert!(message.contains("old.txt was modified.") && !message.contains("new.txt"));
         engine.poll_files();
         assert!(messages.try_recv().is_err());
@@ -2080,8 +2097,11 @@ mod tests {
             due("reminder", &at, 3 * 3600),
         ]);
         engine.check_time();
-        assert!(messages.try_recv().unwrap().contains("\"on time\""));
-        assert!(messages.try_recv().unwrap().contains("\"reminder\""));
+        let on_time = messages.try_recv().unwrap();
+        assert!(on_time.message.contains("\"on time\"") && on_time.reminder.is_none());
+        let reminder = messages.try_recv().unwrap();
+        assert!(reminder.message.contains("\"reminder\""));
+        assert_eq!(reminder.reminder.as_deref(), Some("reminder: do it"));
         assert!(messages.try_recv().is_err());
         // Both repeats go on from here; the reminder is done.
         assert_eq!(engine.triggers.len(), 2);

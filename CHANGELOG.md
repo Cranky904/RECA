@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.49 — 2026-12-23
+
+### Fixed
+
+- A reminder that comes due while your usage limit is reached or the internet is gone still shows up, with its instructions as you set them. You only saw the error for a few seconds, and the reminder was gone.
+
 ## 2.9.48 — 2026-12-23
 
 ### Fixed

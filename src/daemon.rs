@@ -10,7 +10,7 @@ use crate::{
     desktop::Desktop,
     discord::{self, Discord},
     hotkey::{self, Action},
-    intuition::Intuition,
+    intuition::{Fired, Intuition},
     ipc,
     popup::{Mode, Popup, View},
     transcribe::Transcriber,
@@ -187,6 +187,8 @@ struct Daemon {
     /// Discord don't show here.
     working_here: bool,
     bubble: Bubble,
+    /// Reminders the agent was told about and hasn't answered yet.
+    reminders: Vec<String>,
     desktop: Desktop,
     discord: Discord,
     context: Watcher,
@@ -248,7 +250,7 @@ pub async fn run() -> Result<()> {
     let (levels_tx, mut levels) = mpsc::unbounded_channel();
     let (transcripts_tx, mut transcripts) = mpsc::unbounded_channel();
     let (ipc_tx, mut ipc_commands) = mpsc::unbounded_channel();
-    let (fired_tx, mut fired) = mpsc::unbounded_channel::<String>();
+    let (fired_tx, mut fired) = mpsc::unbounded_channel::<Fired>();
     let intuition = match Intuition::spawn(config.intuition.clone(), fired_tx) {
         Ok(intuition) => Some(intuition),
         Err(error) => {
@@ -285,6 +287,7 @@ pub async fn run() -> Result<()> {
         agent_busy: false,
         working_here: false,
         bubble: Bubble::default(),
+        reminders: Vec::new(),
         desktop,
         discord,
         context,
@@ -311,7 +314,7 @@ pub async fn run() -> Result<()> {
             Some(level) = levels.recv() => daemon.popup.level(level),
             Some((ticket, result)) = transcripts.recv() => daemon.transcribed(ticket, result),
             Some(event) = agent_events.recv() => daemon.agent_event(event).await,
-            Some(message) = fired.recv() => daemon.intuition(message),
+            Some(fired) = fired.recv() => daemon.intuition(fired),
             Some(message) = discord_messages.recv() => daemon.discord_message(message),
             Some(()) = dismissed.recv() => {
                 daemon.bubble.dismiss();
@@ -484,10 +487,11 @@ impl Daemon {
 
     /// A trigger fired: wake the agent without disturbing what's on screen
     /// (a reply stays until clicked; the spark shows while it works).
-    fn intuition(&mut self, message: String) {
+    fn intuition(&mut self, fired: Fired) {
+        self.reminders.extend(fired.reminder);
         self.agent_busy = true;
         self.working_here = true;
-        self.agent.send(Origin::Desktop, message);
+        self.agent.send(Origin::Desktop, fired.message);
         self.render();
     }
 
@@ -532,12 +536,13 @@ impl Daemon {
                 self.discord.replied(user, Some("Stopped.".into()));
                 return;
             }
-            agent::Event::Cancelled(Origin::Desktop) => {}
+            agent::Event::Cancelled(Origin::Desktop) => self.reminders.clear(),
             agent::Event::Stopped => {
                 self.release_computer().await;
                 return;
             }
             agent::Event::Reply(Origin::Desktop, Some(text)) => {
+                self.reminders.clear();
                 self.desktop.chime();
                 self.bubble.say(Message {
                     error: false,
@@ -546,11 +551,23 @@ impl Daemon {
                 })
             }
             // No words, no sound: the chime announces a reply to read.
-            agent::Event::Reply(Origin::Desktop, None) => {}
+            agent::Event::Reply(Origin::Desktop, None) => self.reminders.clear(),
             agent::Event::Error(Origin::Desktop, text) => {
                 eprintln!("reca: agent error: {text}");
-                self.show_error(text);
-                return;
+                if self.reminders.is_empty() {
+                    self.show_error(text);
+                    return;
+                }
+                // The usage limit is reached, or the internet is gone. That's
+                // no reason to miss an appointment.
+                self.desktop.chime();
+                for reminder in std::mem::take(&mut self.reminders) {
+                    self.bubble.say(Message {
+                        error: false,
+                        text: format!("{reminder}\n\n(Claude couldn't act on it: {text})"),
+                        left: None,
+                    });
+                }
             }
             agent::Event::Notice(text) => {
                 eprintln!("reca: {text}");
