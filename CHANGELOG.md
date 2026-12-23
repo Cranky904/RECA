@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.9 — 2026-12-23
+
+### Fixed
+
+- The popup keeps its frosted blur, and panels keep floating, after Hyprland reloads its configuration (a Home Manager rebuild does that). Hyprland drops RECA's rules then, and they used to stay gone until RECA restarted.
+
 ## 2.9.8 — 2026-12-23
 
 ### Fixed

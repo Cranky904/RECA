@@ -66,7 +66,6 @@ impl Popup {
     /// `dismissed` receives a message whenever the user clicks the bubble.
     pub fn spawn(dismissed: mpsc::UnboundedSender<()>, appearance: config::Popup) -> Result<Self> {
         let binary = locate("reca-popup", "RECA_POPUP")?;
-        apply_blur_rule();
         let (messages, receiver) = mpsc::unbounded_channel();
         tokio::spawn(run(binary, receiver, dismissed, appearance));
         Ok(Self { messages })
@@ -110,26 +109,8 @@ pub fn locate(name: &str, env: &str) -> Result<PathBuf> {
     }
 }
 
-/// Frosted glass: ask Hyprland to blur what's behind the popup. Applied at
-/// runtime, so the user's configuration doesn't need a rebuild.
-fn apply_blur_rule() {
-    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
-        return;
-    }
-    let rule = r#"hl.layer_rule({ name = "reca-glass", blur = true, ignore_alpha = 0.25, no_anim = true, match = { namespace = "^(reca)$" } })"#;
-    match std::process::Command::new("hyprctl")
-        .args(["eval", rule])
-        .stdin(Stdio::null())
-        .output()
-    {
-        Ok(output) if output.status.success() => {}
-        Ok(output) => eprintln!(
-            "reca: Hyprland refused the blur rule: {}",
-            String::from_utf8_lossy(&output.stdout).trim()
-        ),
-        Err(error) => eprintln!("reca: could not run hyprctl for the blur rule: {error}"),
-    }
-}
+/// Frosted glass: Hyprland blurs what's behind the popup.
+pub const BLUR_RULE: &str = r#"hl.layer_rule({ name = "reca-glass", blur = true, ignore_alpha = 0.25, no_anim = true, match = { namespace = "^(reca)$" } })"#;
 
 /// A command for one of RECA's Qt helpers, driven over stdin/stdout.
 pub fn qt_command(binary: &PathBuf) -> Command {

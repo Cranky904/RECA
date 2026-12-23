@@ -14,6 +14,7 @@ use crate::{
     ipc,
     popup::{Mode, Popup, View},
     transcribe::Transcriber,
+    windows,
 };
 use anyhow::{Context, Result};
 use std::{
@@ -83,6 +84,7 @@ pub async fn run() -> Result<()> {
     }
     let config = Config::load()?;
 
+    windows::keep_rules();
     let (dismissed_tx, mut dismissed) = mpsc::unbounded_channel();
     let popup = Popup::spawn(dismissed_tx, config.popup.clone())?;
     let recorder = Recorder::spawn()?;

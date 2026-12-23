@@ -1373,13 +1373,6 @@ fn snapshot(path: &Path) -> HashMap<PathBuf, (SystemTime, u64)> {
 
 /// Follows Hyprland's event socket.
 async fn watch_windows(requests: mpsc::UnboundedSender<Request>) {
-    let Ok(signature) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE") else {
-        return;
-    };
-    let Some(runtime) = dirs::runtime_dir() else {
-        return;
-    };
-    let path = runtime.join("hypr").join(signature).join(".socket2.sock");
     loop {
         // Remember window classes so close events can be matched by class.
         let mut windows: HashMap<String, (String, String)> = HashMap::new();
@@ -1398,9 +1391,8 @@ async fn watch_windows(requests: mpsc::UnboundedSender<Request>) {
                 }
             }
         }
-        match tokio::net::UnixStream::connect(&path).await {
-            Ok(stream) => {
-                let mut lines = BufReader::new(stream).lines();
+        match windows::events().await {
+            Ok(mut lines) => {
                 while let Ok(Some(line)) = lines.next_line().await {
                     if let Some(observed) = parse_window_event(&line, &mut windows)
                         && requests.send(Request::Observe(observed)).is_err()
@@ -1409,7 +1401,7 @@ async fn watch_windows(requests: mpsc::UnboundedSender<Request>) {
                     }
                 }
             }
-            Err(error) => eprintln!("reca: can't follow Hyprland events: {error}"),
+            Err(error) => eprintln!("reca: can't follow Hyprland events: {error:#}"),
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
     }

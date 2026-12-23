@@ -2,9 +2,14 @@
 //! by address, class or title, without screenshots. Hyprland 0.57 takes
 //! dispatchers as Lua (`hl.dsp.window.move({ … })`).
 
-use crate::{input::hyprland_request, screenshot};
+use crate::{input::hyprland_request, panels, popup, screenshot};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
+use std::{process::Stdio, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader, Lines},
+    net::UnixStream,
+};
 
 /// A Lua string literal.
 pub fn lua_string(text: &str) -> String {
@@ -22,6 +27,68 @@ pub fn lua_string(text: &str) -> String {
     }
     out.push('"');
     out
+}
+
+/// Hyprland's events, one per line (`openwindow>>…`).
+pub async fn events() -> Result<Lines<BufReader<UnixStream>>> {
+    let signature =
+        std::env::var("HYPRLAND_INSTANCE_SIGNATURE").context("Hyprland isn't running")?;
+    let runtime = dirs::runtime_dir().context("no XDG runtime directory")?;
+    let path = runtime.join("hypr").join(signature).join(".socket2.sock");
+    let stream = UnixStream::connect(&path)
+        .await
+        .with_context(|| format!("connecting to {}", path.display()))?;
+    Ok(BufReader::new(stream).lines())
+}
+
+/// Gives Hyprland a rule for one of RECA's own windows. It holds until the
+/// configuration is reloaded.
+fn apply_rule(rule: &str) {
+    match std::process::Command::new("hyprctl")
+        .args(["eval", rule])
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(output)
+            if output.status.success()
+                && !String::from_utf8_lossy(&output.stdout).starts_with("error") => {}
+        Ok(output) => eprintln!(
+            "reca: Hyprland refused a window rule: {}",
+            String::from_utf8_lossy(&output.stdout).trim()
+        ),
+        Err(error) => eprintln!("reca: could not run hyprctl for a window rule: {error}"),
+    }
+}
+
+/// Applies the popup's and the panels' rules, now and every time Hyprland
+/// reloads its configuration, which drops them. This way the user's own
+/// configuration needs no changes.
+pub fn keep_rules() {
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
+        return;
+    }
+    let apply = || {
+        apply_rule(popup::BLUR_RULE);
+        apply_rule(panels::WINDOW_RULE);
+    };
+    apply();
+    tokio::spawn(async move {
+        let mut missed = false;
+        loop {
+            if let Ok(mut events) = events().await {
+                // A reload may have gone by unseen.
+                if std::mem::replace(&mut missed, true) {
+                    let _ = tokio::task::spawn_blocking(apply).await;
+                }
+                while let Ok(Some(event)) = events.next_line().await {
+                    if event.starts_with("configreloaded>>") {
+                        let _ = tokio::task::spawn_blocking(apply).await;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    });
 }
 
 /// Runs one dispatcher; Hyprland's errors become ours.
@@ -318,7 +385,7 @@ pub fn act(arguments: &Value) -> Result<String> {
         ),
     }
     // Report the window as it is now (it may be gone after close).
-    std::thread::sleep(std::time::Duration::from_millis(60));
+    std::thread::sleep(Duration::from_millis(60));
     let active = active_address();
     let now = clients()?
         .into_iter()

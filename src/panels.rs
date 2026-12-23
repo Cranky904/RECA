@@ -117,7 +117,6 @@ pub struct Panels {
 impl Panels {
     /// `commands` receives requests and listening toggles from panel buttons.
     pub fn new(commands: mpsc::UnboundedSender<ipc::Command>, accent: String) -> Self {
-        apply_window_rule();
         Self {
             inner: Arc::new(Mutex::new(State::default())),
             placing: Arc::default(),
@@ -864,27 +863,8 @@ fn run_detached(command: &str) {
 }
 
 /// Panels always float, and appearing doesn't take focus from what the
-/// user is doing. Applied at runtime like the popup's blur.
-fn apply_window_rule() {
-    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
-        return;
-    }
-    let rule = r#"hl.window_rule({ name = "reca-panel", match = { class = "^(reca-panel)$" }, float = true, no_initial_focus = true })"#;
-    match std::process::Command::new("hyprctl")
-        .args(["eval", rule])
-        .stdin(Stdio::null())
-        .output()
-    {
-        Ok(output)
-            if output.status.success()
-                && !String::from_utf8_lossy(&output.stdout).starts_with("error") => {}
-        Ok(output) => eprintln!(
-            "reca: Hyprland refused the panel rule: {}",
-            String::from_utf8_lossy(&output.stdout).trim()
-        ),
-        Err(error) => eprintln!("reca: could not run hyprctl for the panel rule: {error}"),
-    }
-}
+/// user is doing.
+pub const WINDOW_RULE: &str = r#"hl.window_rule({ name = "reca-panel", match = { class = "^(reca-panel)$" }, float = true, no_initial_focus = true })"#;
 
 /// RECA's look for panels, unless the agent writes a whole document.
 const BASE_STYLE: &str = r#"<style>
