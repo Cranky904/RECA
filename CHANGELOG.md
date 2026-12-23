@@ -2,6 +2,16 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.10 — 2026-12-23
+
+### Changed
+
+- RECA idles more quietly: it no longer opens every mouse, button and other input device every two seconds to see whether it's a keyboard, only new or changed ones.
+
+### Fixed
+
+- Unplugging the keyboard while holding the hotkey ends the recording, instead of recording until the time limit.
+
 ## 2.9.9 — 2026-12-23
 
 ### Fixed

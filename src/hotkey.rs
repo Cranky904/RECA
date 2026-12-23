@@ -6,8 +6,9 @@ use crate::config::{self, Hotkey};
 use anyhow::{Result, bail};
 use evdev::{EventSummary, KeyCode};
 use std::{
-    collections::HashSet,
-    path::PathBuf,
+    collections::{HashMap, HashSet},
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -145,8 +146,9 @@ pub async fn listen(
     let mut logic = Logic::new(&config.borrow_and_update())?;
     let (events_tx, mut events) = mpsc::unbounded_channel::<(u16, i32)>();
     let open: Arc<Mutex<HashSet<PathBuf>>> = Arc::default();
+    let mut useless = Useless::default();
 
-    let denied = scan(&logic, &open, &events_tx);
+    let denied = scan(&logic, &open, &mut useless, &events_tx);
     if open.lock().map(|set| set.is_empty()).unwrap_or(true) {
         if denied > 0 {
             bail!("no permission to read /dev/input (is your user in the 'input' group?)");
@@ -177,14 +179,40 @@ pub async fn listen(
                         logic = updated;
                         eprintln!("reca: hotkey is now {}", new.keys.join(" + "));
                         // Devices that lack the new trigger key were skipped before.
-                        scan(&logic, &open, &events_tx);
+                        useless.0.clear();
+                        scan(&logic, &open, &mut useless, &events_tx);
                     }
                     Err(error) => eprintln!("reca: ignoring hotkey change: {error:#}"),
                 }
             }
             _ = rescan.tick() => {
-                scan(&logic, &open, &events_tx);
+                scan(&logic, &open, &mut useless, &events_tx);
             }
+        }
+    }
+}
+
+/// Devices that can't be used, by the inode and change time of their file.
+/// Opening a device and asking what it is wakes the hardware's driver, too
+/// much to do for every mouse and button every two seconds. Plugging one in
+/// again or changing its permissions gives another inode or time.
+#[derive(Default)]
+struct Useless(HashMap<PathBuf, (u64, i64, i64)>);
+
+impl Useless {
+    fn stamp(path: &Path) -> Option<(u64, i64, i64)> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some((meta.ino(), meta.ctime(), meta.ctime_nsec()))
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        let known = self.0.get(path);
+        known.is_some() && known == Self::stamp(path).as_ref()
+    }
+
+    fn insert(&mut self, path: PathBuf) {
+        if let Some(stamp) = Self::stamp(&path) {
+            self.0.insert(path, stamp);
         }
     }
 }
@@ -194,6 +222,7 @@ pub async fn listen(
 fn scan(
     logic: &Logic,
     open: &Arc<Mutex<HashSet<PathBuf>>>,
+    useless: &mut Useless,
     events: &mpsc::UnboundedSender<(u16, i32)>,
 ) -> usize {
     let mut denied = 0;
@@ -206,7 +235,10 @@ fn scan(
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.starts_with("event"));
-        if !is_event || open.lock().map(|set| set.contains(&path)).unwrap_or(true) {
+        if !is_event
+            || open.lock().map(|set| set.contains(&path)).unwrap_or(true)
+            || useless.contains(&path)
+        {
             continue;
         }
         let device = match evdev::Device::open(&path) {
@@ -214,6 +246,7 @@ fn scan(
             Err(error) => {
                 if error.kind() == std::io::ErrorKind::PermissionDenied {
                     denied += 1;
+                    useless.insert(path);
                 }
                 continue;
             }
@@ -222,6 +255,7 @@ fn scan(
             .supported_keys()
             .is_some_and(|keys| keys.contains(logic.trigger()));
         if !has_trigger {
+            useless.insert(path);
             continue;
         }
         let Ok(mut stream) = device.into_event_stream() else {
@@ -233,14 +267,24 @@ fn scan(
         let events = events.clone();
         let open = open.clone();
         tokio::spawn(async move {
+            let mut down = HashSet::new();
             while let Ok(event) = stream.next_event().await {
-                if let EventSummary::Key(_, key, value) = event.destructure()
-                    && events.send((key.code(), value)).is_err()
-                {
-                    break;
+                if let EventSummary::Key(_, key, value) = event.destructure() {
+                    if value == 0 {
+                        down.remove(&key.code());
+                    } else {
+                        down.insert(key.code());
+                    }
+                    if events.send((key.code(), value)).is_err() {
+                        break;
+                    }
                 }
             }
-            // Unplugged (or the daemon is shutting down).
+            // Unplugged (or the daemon is shutting down). Nobody can let go
+            // of its keys any more.
+            for code in down {
+                let _ = events.send((code, 0));
+            }
             if let Ok(mut set) = open.lock() {
                 set.remove(&path);
             }
@@ -310,5 +354,22 @@ mod tests {
             logic.handle(CTRL, true, true, t + Duration::from_millis(250)),
             Some(Action::Stop { double_tap: true })
         );
+    }
+
+    #[test]
+    fn useless_devices_are_looked_at_again_when_they_change() {
+        let path = std::env::temp_dir().join(format!("reca-event-{}", std::process::id()));
+        std::fs::write(&path, "").unwrap();
+        let mut useless = Useless::default();
+        assert!(!useless.contains(&path));
+        useless.insert(path.clone());
+        assert!(useless.contains(&path));
+        // Another device under the same name.
+        let other = path.with_extension("new");
+        std::fs::write(&other, "").unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        assert!(!useless.contains(&path));
+        std::fs::remove_file(&path).unwrap();
+        assert!(!useless.contains(&path));
     }
 }
