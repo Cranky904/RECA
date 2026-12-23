@@ -365,6 +365,7 @@ pub async fn run() -> Result<()> {
         config.popup.accent.clone(),
         ipc_tx.clone(),
     );
+    desktop.set_ask_first(config.agent.ask_before_risky);
     let context = Watcher::spawn(config.context.clone());
     let services = ipc::Services {
         computer: computer.clone(),
@@ -773,6 +774,7 @@ impl Daemon {
         }
         if config.agent != self.config.agent {
             self.agent.reload(config.agent.clone());
+            self.desktop.set_ask_first(config.agent.ask_before_risky);
         }
         if config.discord != self.config.discord || config.agent != self.config.agent {
             self.discord

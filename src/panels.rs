@@ -6,13 +6,22 @@
 //! waiting on.
 
 use crate::{
+    approval,
     input::hyprland_request,
     ipc, popup, screenshot,
     windows::{self, lua_string},
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
-use std::{collections::HashMap, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, Command},
@@ -133,6 +142,8 @@ pub struct Panels {
     commands: mpsc::UnboundedSender<ipc::Command>,
     /// `[popup] accent`, for buttons and focus rings in RECA's panel style.
     accent: Arc<std::sync::Mutex<String>>,
+    /// `[agent] ask_before_risky`, for the commands that buttons run.
+    ask_first: Arc<AtomicBool>,
 }
 
 impl Panels {
@@ -143,7 +154,12 @@ impl Panels {
             placing: Arc::default(),
             commands,
             accent: Arc::new(std::sync::Mutex::new(accent)),
+            ask_first: Arc::new(AtomicBool::new(true)),
         }
+    }
+
+    pub fn set_ask_first(&self, ask_first: bool) {
+        self.ask_first.store(ask_first, Ordering::Relaxed);
     }
 
     /// New panels (and updated ones) use this accent colour.
@@ -596,7 +612,17 @@ impl Panels {
             "action" => {
                 let name = event["name"].as_str().unwrap_or_default();
                 match panel.actions.get(name) {
-                    Some(Action::Run(command)) => run_detached(command),
+                    Some(Action::Run(command)) => {
+                        let command = command.clone();
+                        let about = format!("A button in the panel \"{}\" does this.", panel.title);
+                        let ask_first = self.ask_first.load(Ordering::Relaxed);
+                        // Not here: the answer comes through a panel, too.
+                        tokio::spawn(async move {
+                            if !ask_first || approval::allows(&command, &about).await {
+                                run_detached(&command);
+                            }
+                        });
+                    }
                     Some(Action::Ask(text)) => {
                         let _ = self.commands.send(ipc::Command::Ask(format!(
                             "[Panel \"{}\"] {text}",

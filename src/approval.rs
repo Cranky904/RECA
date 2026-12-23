@@ -5,7 +5,8 @@
 //! didn't start, and destructive git wait for the user's answer in a panel.
 //! Anything but an explicit Allow (Deny, closing the panel, no answer within
 //! two minutes, RECA not running) denies the command, and the reason goes
-//! back to the model as a tool error.
+//! back to the model as a tool error. What the agent's panel buttons run is
+//! checked when they're clicked.
 
 use crate::{config, ipc};
 use anyhow::{Context, Result};
@@ -14,6 +15,7 @@ use std::{
     cell::{Cell, RefCell},
     io::Write,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU32, Ordering},
     time::Duration,
 };
 use tokio::io::AsyncReadExt;
@@ -132,6 +134,30 @@ pub async fn hook() -> Result<()> {
     std::process::exit(0)
 }
 
+/// Whether a command that a panel's button runs may go ahead: the user knows
+/// what the button says, not what it does. Asks first if it's risky.
+pub async fn allows(command: &str, description: &str) -> bool {
+    let line = command.to_owned();
+    let checking = tokio::task::spawn_blocking(move || review(&line, &started_by_agent, None));
+    let reasons = match tokio::time::timeout(PATIENCE, checking).await {
+        Ok(Ok((reasons, _))) => reasons,
+        _ => vec![UNCLEAR],
+    };
+    if reasons.is_empty() {
+        return true;
+    }
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let id = format!(
+        "{PANEL_PREFIX}button-{}",
+        COUNT.fetch_add(1, Ordering::Relaxed)
+    );
+    let decision = ask(&id, command, description, &reasons).await;
+    if let Decision::Failed(error) = &decision {
+        eprintln!("reca: a button's command was not run: {error}");
+    }
+    decision == Decision::Allow
+}
+
 #[derive(Debug, PartialEq)]
 enum Decision {
     Allow,
@@ -169,6 +195,9 @@ fn decision_json(decision: &Decision, reasons: &[&str]) -> Value {
     })
 }
 
+/// How the ids of approval panels start. The agent's own can't.
+pub const PANEL_PREFIX: &str = "approve-";
+
 fn panel_id(tool_use_id: &str) -> String {
     let tail: String = tool_use_id
         .chars()
@@ -176,7 +205,7 @@ fn panel_id(tool_use_id: &str) -> String {
         .rev()
         .take(12)
         .collect();
-    format!("approve-{}", tail.chars().rev().collect::<String>())
+    format!("{PANEL_PREFIX}{}", tail.chars().rev().collect::<String>())
 }
 
 /// Shows the approval panel and waits for the answer. A stopped task

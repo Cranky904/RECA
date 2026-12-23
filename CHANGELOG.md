@@ -2,6 +2,13 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.78 — 2026-12-23
+
+### Fixed
+
+- A button in a panel that runs something risky (deleting files, sudo, shutting down) asks for your OK with the exact command, as RECA's own shell commands do. It ran without asking.
+- RECA can't change the panel that asks for your approval.
+
 ## 2.9.77 — 2026-12-23
 
 ### Changed

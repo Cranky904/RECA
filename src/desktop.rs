@@ -39,6 +39,10 @@ impl Desktop {
         self.panels.set_accent(accent);
     }
 
+    pub fn set_ask_first(&self, ask_first: bool) {
+        self.panels.set_ask_first(ask_first);
+    }
+
     pub fn set_sound(&self, settings: config::Sound) {
         if let Ok(mut sound) = self.sound.lock() {
             *sound = settings;
