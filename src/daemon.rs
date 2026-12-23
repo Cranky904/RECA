@@ -118,6 +118,7 @@ struct Daemon {
     transcriber: Option<Transcriber>,
     agent: Agent,
     computer: Option<Arc<Computer>>,
+    intuition: Option<Intuition>,
     hotkey: watch::Sender<config::Hotkey>,
     recording_flag: Arc<AtomicBool>,
     recording: Option<Recording>,
@@ -190,16 +191,12 @@ pub async fn run() -> Result<()> {
     let (transcripts_tx, mut transcripts) = mpsc::unbounded_channel();
     let (ipc_tx, mut ipc_commands) = mpsc::unbounded_channel();
     let (fired_tx, mut fired) = mpsc::unbounded_channel::<String>();
-    let intuition = if config.intuition.enabled {
-        match Intuition::spawn(config.intuition.clone(), fired_tx) {
-            Ok(intuition) => Some(intuition),
-            Err(error) => {
-                eprintln!("reca: Intuition is off: {error:#}");
-                None
-            }
+    let intuition = match Intuition::spawn(config.intuition.clone(), fired_tx) {
+        Ok(intuition) => Some(intuition),
+        Err(error) => {
+            eprintln!("reca: Intuition is off: {error:#}");
+            None
         }
-    } else {
-        None
     };
     let desktop = Desktop::new(
         config.sound.clone(),
@@ -209,7 +206,7 @@ pub async fn run() -> Result<()> {
     let context = Watcher::spawn(config.context.clone());
     let services = ipc::Services {
         computer: computer.clone(),
-        intuition,
+        intuition: intuition.clone(),
         desktop: Some(desktop.clone()),
         discord: Some(discord.clone()),
     };
@@ -222,6 +219,7 @@ pub async fn run() -> Result<()> {
         transcriber,
         agent,
         computer,
+        intuition,
         hotkey: hotkey_tx,
         recording_flag,
         recording: None,
@@ -573,6 +571,14 @@ impl Daemon {
         }
         if config.context != self.config.context {
             self.context.set_settings(config.context.clone());
+        }
+        if config.intuition != self.config.intuition
+            && let Some(intuition) = &self.intuition
+        {
+            intuition.set_settings(config.intuition.clone());
+        }
+        if config.computer != self.config.computer {
+            self.show_notice("The new [computer] settings apply after RECA restarts".into());
         }
         if config.speech != self.config.speech {
             match Transcriber::spawn(config.speech.clone()) {

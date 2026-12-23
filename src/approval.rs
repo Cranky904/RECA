@@ -968,10 +968,12 @@ fn kill_targets_ours(args: &[String], ours: &dyn Fn(i32) -> bool) -> bool {
     if signal_zero {
         return true;
     }
+    // The shell's own background jobs.
+    let own_job = |target: &str| target == "$!" || target.starts_with('%');
     !targets.is_empty()
-        && targets
-            .iter()
-            .all(|target| target.parse::<i32>().is_ok_and(|pid| pid > 1 && ours(pid)))
+        && targets.iter().all(|target| {
+            own_job(target) || target.parse::<i32>().is_ok_and(|pid| pid > 1 && ours(pid))
+        })
 }
 
 fn git(args: &[String], reasons: &mut Vec<&'static str>) {
@@ -1042,6 +1044,8 @@ mod tests {
             "systemctl --user restart reca",
             "kill 4242",
             "kill -0 999",
+            "sleep 9 & kill $!",
+            "kill -9 %1 4242",
             "kill -l",
             "find . -name '*.rs' -exec wc -l {} +",
             "# rm -rf ~\nls",
@@ -1072,7 +1076,7 @@ mod tests {
             ("loginctl terminate-session 2", &[SESSION]),
             ("hyprctl dispatch exit", &[SESSION]),
             ("pkill firefox", &[KILL]),
-            ("kill -9 1234", &[KILL]),
+            ("kill -9 $! 1234", &[KILL]),
             ("git push --force origin main", &[GIT_FORCE]),
             ("git -C repo push origin +main", &[GIT_FORCE]),
             (

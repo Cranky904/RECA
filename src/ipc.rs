@@ -2,7 +2,13 @@
 //! (which also keeps a second daemon from starting), and for the JSON
 //! requests the agent's tools send to the daemon's services.
 
-use crate::{computer::Computer, config, desktop::Desktop, discord::Discord, intuition::Intuition};
+use crate::{
+    computer::Computer,
+    config,
+    desktop::Desktop,
+    discord::Discord,
+    intuition::{self, Intuition},
+};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -157,9 +163,7 @@ async fn json_reply(services: &Services, service: &str, request: &str, caller: &
         },
         _ => match &services.intuition {
             Some(intuition) => intuition.manage(request).await,
-            None => Err(anyhow::anyhow!(
-                "Intuition is disabled in RECA's settings ([intuition] enabled)"
-            )),
+            None => Err(anyhow::anyhow!(intuition::DISABLED)),
         },
     };
     match result {

@@ -2,6 +2,13 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.17 — 2026-12-23
+
+### Changed
+
+- Changes under `[intuition]` in the settings (the hourly cap, or turning it off and on) apply right away instead of after a restart. Changes under `[computer]` still need one, and RECA now says so.
+- Stopping a command's own background job (`kill $!`, `kill %1`) no longer asks for approval.
+
 ## 2.9.16 — 2026-12-23
 
 ### Changed

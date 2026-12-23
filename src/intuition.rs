@@ -29,6 +29,8 @@ use tokio::{
     sync::{mpsc, oneshot},
 };
 
+pub const DISABLED: &str = "Intuition is disabled in RECA's settings ([intuition] enabled)";
+
 const MIN_EVERY_MINUTES: u64 = 5;
 const MAX_EVERY_MINUTES: u64 = 366 * 24 * 60;
 const MAX_TRIGGERS: usize = 50;
@@ -565,6 +567,7 @@ fn next_time(when: &When, after: DateTime<Local>, anchor: i64) -> Result<Option<
 }
 
 enum Request {
+    Settings(config::Intuition),
     Manage(Value, oneshot::Sender<Result<Value>>),
     Observe(Observed),
     /// What the trigger's area (as it was set then) looks like.
@@ -622,6 +625,10 @@ impl Intuition {
         Ok(Self { requests })
     }
 
+    pub fn set_settings(&self, settings: config::Intuition) {
+        let _ = self.requests.send(Request::Settings(settings));
+    }
+
     pub async fn manage(&self, request: Value) -> Result<Value> {
         let (reply, result) = oneshot::channel();
         self.requests
@@ -654,6 +661,16 @@ impl Engine {
         loop {
             tokio::select! {
                 request = requests.recv() => match request {
+                    Some(Request::Settings(settings)) => {
+                        let resumes = settings.enabled && !self.settings.enabled;
+                        self.settings = settings;
+                        if resumes {
+                            self.catch_up();
+                        }
+                    }
+                    Some(Request::Manage(_, reply)) if !self.settings.enabled => {
+                        let _ = reply.send(Err(anyhow!(DISABLED)));
+                    }
                     Some(Request::Manage(request, reply)) => {
                         let result = self.manage(&request);
                         let _ = reply.send(result);
@@ -664,11 +681,18 @@ impl Engine {
                 },
                 _ = tick.tick() => {
                     seconds += 1;
-                    self.check_time();
-                    if seconds % 2 == 0 {
-                        self.poll_processes();
-                        self.poll_files();
-                        self.poll_screens();
+                    if self.settings.enabled {
+                        self.check_time();
+                        if seconds % 2 == 0 {
+                            self.poll_processes();
+                            self.poll_files();
+                            self.poll_screens();
+                        }
+                    } else {
+                        // What changes while it's off is old news later.
+                        self.processes = None;
+                        self.files.clear();
+                        self.screens.clear();
                     }
                     self.update_notification_watcher();
                 }
@@ -853,7 +877,7 @@ impl Engine {
     }
 
     fn observe(&mut self, observed: Observed) {
-        if observed.is_ours() {
+        if observed.is_ours() || !self.settings.enabled {
             return;
         }
         let ids: Vec<String> = self
@@ -1132,10 +1156,11 @@ impl Engine {
     }
 
     fn update_notification_watcher(&mut self) {
-        let wanted = self
-            .triggers
-            .iter()
-            .any(|t| matches!(t.when, When::Notification { .. }));
+        let wanted = self.settings.enabled
+            && self
+                .triggers
+                .iter()
+                .any(|t| matches!(t.when, When::Notification { .. }));
         let requests = &self.requests;
         self.notifications
             .update(wanted, || watch_notifications(requests.clone()));
@@ -1706,6 +1731,19 @@ mod tests {
         assert_eq!(count(), 1);
         // A one-time reminder still gets through.
         engine.fire("t2", "it is six".into());
+        assert_eq!(count(), 1);
+        // Switched off in the settings, nothing fires.
+        engine.recent.clear();
+        engine.settings.enabled = false;
+        let started = Observed::Process {
+            event: ProcessEvent::Start,
+            name: "x".into(),
+            pid: 1,
+        };
+        engine.observe(started.clone());
+        assert_eq!(count(), 0);
+        engine.settings.enabled = true;
+        engine.observe(started);
         assert_eq!(count(), 1);
         // A cooldown the user asked for holds.
         engine.recent.clear();
