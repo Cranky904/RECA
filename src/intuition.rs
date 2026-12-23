@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    io::ErrorKind,
     path::{Path, PathBuf},
     process::Stdio,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -864,7 +865,9 @@ impl Engine {
         }
         let once = request["once"]
             .as_bool()
-            .unwrap_or(matches!(&when, When::Time { at: Some(_), .. }));
+            .unwrap_or_default()
+            // There's no second time.
+            || matches!(&when, When::Time { at: Some(_), .. });
         let cooldown_seconds = request["cooldown_seconds"].as_u64().unwrap_or(0);
 
         let existing = request["id"]
@@ -896,8 +899,9 @@ impl Engine {
         // What counts is what changes from now on, not from the next look.
         match &trigger.when {
             When::File { path, event } => {
-                let now = snapshot(&expand_home(path), *event);
-                self.files.insert(id.clone(), now);
+                if let Some(now) = snapshot(&expand_home(path), *event) {
+                    self.files.insert(id.clone(), now);
+                }
             }
             When::Process { .. } if self.processes.is_none() => {
                 self.processes = Some(scan_processes());
@@ -1106,7 +1110,9 @@ impl Engine {
         let ids: HashSet<&String> = watched.iter().map(|(id, ..)| id).collect();
         self.files.retain(|id, _| ids.contains(id));
         for (id, path, wanted) in watched {
-            let current = snapshot(&expand_home(&path), wanted);
+            let Some(current) = snapshot(&expand_home(&path), wanted) else {
+                continue;
+            };
             let Some(previous) = self.files.insert(id.clone(), current.clone()) else {
                 continue;
             };
@@ -1533,27 +1539,36 @@ fn is_descendant(pid: u32, ancestor: u32) -> bool {
 }
 
 /// What a trigger that waits for `wanted` has to know about a file or folder.
-fn snapshot(path: &Path, wanted: FileEvent) -> Snapshot {
+/// `None` when it can't be told right now, which doesn't mean it's gone.
+fn snapshot(path: &Path, wanted: FileEvent) -> Option<Snapshot> {
     let details = |path: &Path| {
-        let meta = std::fs::metadata(path).ok()?;
-        Some((meta.modified().unwrap_or(UNIX_EPOCH), meta.len()))
+        let meta = std::fs::metadata(path)?;
+        Ok((meta.modified().unwrap_or(UNIX_EPOCH), meta.len()))
     };
-    let Ok(listing) = std::fs::read_dir(path) else {
-        return match details(path) {
-            Some(found) => HashMap::from([(path.to_path_buf(), Some(found))]),
-            None => HashMap::new(),
-        };
+    let found = match std::fs::read_dir(path) {
+        Ok(listing) => {
+            let entries: Vec<PathBuf> = listing.flatten().map(|entry| entry.path()).collect();
+            let detailed = matches!(wanted, FileEvent::Modified | FileEvent::Any)
+                && entries.len() <= MAX_DETAILED;
+            let mut found: Snapshot = entries
+                .into_iter()
+                .map(|path| {
+                    let found = if detailed { details(&path).ok() } else { None };
+                    (path, found)
+                })
+                .collect();
+            // An empty folder is something else than none.
+            found.insert(path.to_path_buf(), None);
+            return Some(found);
+        }
+        Err(error) if error.kind() == ErrorKind::NotADirectory => details(path),
+        Err(error) => Err(error),
     };
-    let entries: Vec<PathBuf> = listing.flatten().map(|entry| entry.path()).collect();
-    let detailed =
-        matches!(wanted, FileEvent::Modified | FileEvent::Any) && entries.len() <= MAX_DETAILED;
-    entries
-        .into_iter()
-        .map(|path| {
-            let found = if detailed { details(&path) } else { None };
-            (path, found)
-        })
-        .collect()
+    match found {
+        Ok(found) => Some(HashMap::from([(path.to_path_buf(), Some(found))])),
+        Err(error) if error.kind() == ErrorKind::NotFound => Some(HashMap::new()),
+        Err(_) => None,
+    }
 }
 
 /// Follows Hyprland's event socket.
@@ -1943,6 +1958,50 @@ mod tests {
         );
         std::fs::remove_dir_all(folder).unwrap();
         let _ = std::fs::remove_file(&engine.path);
+    }
+
+    #[test]
+    fn folders_appear_and_disappear() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = std::env::temp_dir().join(format!("reca-folder-{}", std::process::id()));
+        for (event, word) in [("created", "created"), ("deleted", "deleted")] {
+            let _ = std::fs::remove_dir_all(&folder);
+            let (mut engine, mut messages) = engine(Vec::new());
+            if event == "deleted" {
+                std::fs::create_dir(&folder).unwrap();
+            }
+            let request = json!({"name": "folder", "prompt": "Say so.",
+                "when": {"type": "file", "path": folder, "event": event}});
+            engine.set(&request).unwrap();
+            engine.poll_files();
+            assert!(messages.try_recv().is_err());
+            // Nothing in it, and still news.
+            if event == "deleted" {
+                std::fs::remove_dir(&folder).unwrap();
+            } else {
+                std::fs::create_dir(&folder).unwrap();
+            }
+            engine.poll_files();
+            let message = messages.try_recv().unwrap().message;
+            assert!(message.contains(&format!("{} was {word}.", folder.display())));
+            let _ = std::fs::remove_file(&engine.path);
+        }
+
+        // One that can't be looked into right now hasn't lost its files.
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("a.txt"), "x").unwrap();
+        let (mut engine, mut messages) = engine(vec![trigger(When::File {
+            path: folder.display().to_string(),
+            event: FileEvent::Any,
+        })]);
+        engine.poll_files();
+        let mode = |mode| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode));
+        mode(0o000).unwrap();
+        engine.poll_files();
+        mode(0o700).unwrap();
+        engine.poll_files();
+        assert!(messages.try_recv().is_err());
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

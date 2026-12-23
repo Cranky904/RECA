@@ -2,6 +2,13 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.57 — 2026-12-23
+
+### Fixed
+
+- A trigger for a folder being created or deleted fires for an empty folder, too. Only files in it counted.
+- When a watched folder can't be read for a moment (a network drive, for example), its files aren't reported as deleted and then as new.
+
 ## 2.9.56 — 2026-12-23
 
 ### Fixed
