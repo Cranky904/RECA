@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.40 — 2026-12-23
+
+### Fixed
+
+- A panel whose window doesn't appear in time is closed again, and the panel helper starts afresh for the next one. It stayed in the list of open panels, trying again waited for the same window, and it could still pop up later in no particular place.
+
 ## 2.9.39 — 2026-12-23
 
 ### Fixed

@@ -327,7 +327,17 @@ impl Panels {
         // Hyprland work happens outside the lock.
         let address = match panel.address.clone() {
             Some(address) => address,
-            None => self.wait_for_window(&id).await?,
+            None => match self.wait_for_window(&id).await {
+                Ok(address) => address,
+                Err(error) => {
+                    // Otherwise it would count as open, and could still turn
+                    // up later, in no particular place.
+                    if is_new {
+                        let _ = self.close(&id).await;
+                    }
+                    return Err(error);
+                }
+            },
         };
         // Its content may have been fitted while the window opened. From here
         // on, `event` sees the address and adjusts the window itself.
