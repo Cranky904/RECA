@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.21 — 2026-12-23
+
+### Fixed
+
+- Using the hotkey in a shortcut (right Ctrl + C, for example) no longer throws away a reply you haven't clicked yet. It comes back once the shortcut is recognised.
+
 ## 2.9.20 — 2026-12-23
 
 ### Fixed

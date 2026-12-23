@@ -343,6 +343,7 @@ impl Daemon {
             Action::Stop { double_tap } => {
                 if double_tap {
                     // A double tap is a gesture, not speech.
+                    self.bubble.message = None;
                     self.transcribing.cancel();
                     self.cancel_recording();
                     if self.working_here {
@@ -360,8 +361,6 @@ impl Daemon {
         if self.recording.is_some() {
             return;
         }
-        // The bubble now belongs to the new request.
-        self.bubble.message = None;
         self.recording = Some(Recording {
             hands_free,
             started: Instant::now(),
@@ -402,6 +401,10 @@ impl Daemon {
             self.render();
             return;
         }
+        // The bubble now belongs to the new request. Until here the hotkey
+        // could have been part of a shortcut (Ctrl+C), which mustn't take
+        // an unread reply away.
+        self.bubble.message = None;
         let Some(transcriber) = self.transcriber.clone() else {
             recording.context.abort();
             self.recorder.cancel();
