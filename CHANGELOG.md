@@ -2,6 +2,14 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.71 — 2026-12-23
+
+### Fixed
+
+- When something RECA left running in the background is done (a long build, a subagent) and it goes on from there, you see the spark, and a double tap or `reca cancel` stops it. It worked invisibly, and nothing could stop it.
+- What comes of such a job goes to whoever asked for it: started from Discord, the answer now arrives there instead of on the computer.
+- Changing the model or other settings no longer ends jobs in the background right away. As with a new conversation, they have until your next request.
+
 ## 2.9.70 — 2026-12-23
 
 ### Fixed

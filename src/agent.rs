@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     process::Stdio,
     sync::{
@@ -114,11 +114,14 @@ impl Agent {
             current,
             queue: VecDeque::new(),
             reply: None,
-            restart_after_turn: false,
+            outdated: false,
             last_spawn_failure: None,
             fast_notice_shown: false,
             tools: Vec::new(),
             activity: None,
+            own_turn: false,
+            tasks: HashMap::new(),
+            finished_for: None,
         };
         tokio::spawn(manager.run(receiver));
         Ok(Self { commands })
@@ -275,7 +278,8 @@ struct Manager {
     queue: VecDeque<(Origin, String)>,
     /// What the turns since RECA was last idle had to say.
     reply: Option<String>,
-    restart_after_turn: bool,
+    /// Claude Code has to start again for the current settings to apply.
+    outdated: bool,
     last_spawn_failure: Option<std::time::Instant>,
     /// Whether the user was told why fast mode couldn't turn on, so it isn't
     /// repeated on every restart.
@@ -284,6 +288,14 @@ struct Manager {
     /// oldest first, with their icons.
     tools: Vec<(String, &'static str)>,
     activity: Option<&'static str>,
+    /// A turn is running that nobody asked for: Claude Code goes on by itself
+    /// when something it left running in the background is done.
+    own_turn: bool,
+    /// Who asked for what runs in the background, by Claude Code's task IDs.
+    tasks: HashMap<String, Origin>,
+    /// Who asked for the task that finished last, and so for the turn that
+    /// follows it.
+    finished_for: Option<Origin>,
 }
 
 impl Manager {
@@ -311,15 +323,22 @@ impl Manager {
                     }
                 }
                 Some(line) = output.recv() => self.output(line, &output_tx).await,
-                _ = idle_check.tick() => self.renew_if_idle(&output_tx).await,
+                _ = idle_check.tick() => {
+                    self.renew_if_idle(&output_tx).await;
+                    self.update(&output_tx).await;
+                }
             }
-            while self.pending.is_empty()
+            while !self.is_working()
                 && let Some((origin, text)) = self.queue.pop_front()
             {
                 self.deliver(origin, text, &output_tx).await;
             }
         }
         self.stop().await;
+    }
+
+    fn is_working(&self) -> bool {
+        self.own_turn || !self.pending.is_empty()
     }
 
     fn idle_expired(&self) -> bool {
@@ -338,14 +357,10 @@ impl Manager {
     /// Replaces a conversation that has been idle for too long right away,
     /// so the next request finds Claude Code started instead of waiting.
     async fn renew_if_idle(&mut self, output: &mpsc::UnboundedSender<Output>) {
-        if !self.pending.is_empty() || !self.needs_new_conversation() {
+        if self.is_working() || !self.needs_new_conversation() {
             return;
         }
-        // Stopping Claude Code would end what it still runs in the background
-        // (a server, a long download); that waits until the next request.
-        if let Some(pid) = self.child.as_ref().and_then(|running| running.child.id())
-            && has_background_work(pid)
-        {
+        if self.has_background_work() {
             return;
         }
         self.stop().await;
@@ -355,10 +370,32 @@ impl Manager {
         }
     }
 
+    /// Starts Claude Code again if it runs with outdated settings and has
+    /// nothing to do.
+    async fn update(&mut self, output: &mpsc::UnboundedSender<Output>) {
+        if !self.outdated || self.is_working() || self.has_background_work() {
+            return;
+        }
+        self.stop().await;
+        // Also when that fails: the next request says why.
+        self.outdated = false;
+        if let Err(error) = self.ensure_running(output) {
+            eprintln!("reca: {error:#}");
+        }
+    }
+
+    /// Whether stopping Claude Code would end something it still runs in the
+    /// background (a server, a long download, a subagent). That is left alone
+    /// until the next request.
+    fn has_background_work(&self) -> bool {
+        let pid = self.child.as_ref().and_then(|running| running.child.id());
+        !self.tasks.is_empty() || pid.is_some_and(runs_something)
+    }
+
     /// Follow-ups from the same place join the running task; a request from
     /// elsewhere waits for its turn.
     async fn send(&mut self, origin: Origin, text: String, output: &mpsc::UnboundedSender<Output>) {
-        if !self.pending.is_empty() && origin != self.origin {
+        if self.is_working() && origin != self.origin {
             self.queue.push_back((origin, text));
             self.report_busy();
         } else {
@@ -367,7 +404,7 @@ impl Manager {
     }
 
     fn report_busy(&self) {
-        let working = !self.pending.is_empty();
+        let working = self.is_working();
         let here = (working && self.origin == Origin::Desktop)
             || self.queue.iter().any(|(from, _)| *from == Origin::Desktop);
         let any = working || !self.queue.is_empty();
@@ -388,10 +425,14 @@ impl Manager {
         output: &mpsc::UnboundedSender<Output>,
     ) {
         self.set_origin(origin);
-        if self.pending.is_empty() && self.needs_new_conversation() {
-            // Starting over keeps old context from being re-sent on every turn.
-            self.stop().await;
-            self.state.session_id = None;
+        if !self.is_working() {
+            if self.needs_new_conversation() {
+                // Starting over keeps old context from being re-sent on every turn.
+                self.stop().await;
+                self.state.session_id = None;
+            } else if self.outdated {
+                self.stop().await;
+            }
         }
         let id = message_id();
         let message = json!({
@@ -458,7 +499,7 @@ impl Manager {
             }
             !matches(*origin)
         });
-        let stop = !self.pending.is_empty() && matches(self.origin);
+        let stop = self.is_working() && matches(self.origin);
         if stop {
             dropped.push(self.origin);
         }
@@ -473,8 +514,8 @@ impl Manager {
         // Nothing comes of it any more, so say that before Claude Code has
         // shut down, which takes it half a second or more.
         self.pending.clear();
+        self.own_turn = false;
         self.reply = None;
-        self.restart_after_turn = false;
         self.clear_tools();
         self.report_busy();
         // Killing and resuming is deterministic, unlike interrupting a turn
@@ -505,14 +546,8 @@ impl Manager {
             return;
         }
         eprintln!("reca: agent model is now {}", self.config.model);
-        if !self.pending.is_empty() {
-            self.restart_after_turn = true;
-        } else {
-            self.stop().await;
-            if let Err(error) = self.ensure_running(output) {
-                eprintln!("reca: {error:#}");
-            }
-        }
+        self.outdated = true;
+        self.update(output).await;
     }
 
     /// Claude Code reports in its init message whether fast mode is on. When
@@ -549,8 +584,6 @@ impl Manager {
                 if self.resumed && detail.contains(NO_CONVERSATION) {
                     return self.start_over(sender).await;
                 }
-                // The next start picks up the current settings anyway.
-                self.restart_after_turn = false;
                 self.clear_tools();
                 self.went_down(&detail, sender).await;
             }
@@ -571,7 +604,10 @@ impl Manager {
     /// Claude Code died. What it was working on is lost, but messages it
     /// hadn't got to yet can go to a new one.
     async fn went_down(&mut self, detail: &str, output: &mpsc::UnboundedSender<Output>) {
-        if self.pending.is_empty() {
+        self.tasks.clear();
+        self.finished_for = None;
+        let own_turn = std::mem::take(&mut self.own_turn);
+        if self.pending.is_empty() && !own_turn {
             return;
         }
         let known = self.tracks_messages;
@@ -579,7 +615,7 @@ impl Manager {
             .into_iter()
             .partition(|sent| known && !sent.started && !sent.resent);
         self.pending = again;
-        if lost.is_empty() {
+        if lost.is_empty() && !own_turn {
             eprintln!("reca: Claude Code stopped; starting it again ({detail})");
         } else {
             let message = if detail.is_empty() {
@@ -641,6 +677,29 @@ impl Manager {
                     self.state.save();
                 }
                 self.check_fast_mode(&value);
+                if self.finished_for.is_some() {
+                    self.goes_on_by_itself();
+                }
+            }
+            Some("system") if value["subtype"] == "background_tasks_changed" => {
+                if let Some(running) = value["tasks"].as_array() {
+                    self.tasks
+                        .retain(|id, _| running.iter().any(|task| task["task_id"] == **id));
+                }
+            }
+            Some("system") => {
+                let Some(task) = value["task_id"].as_str() else {
+                    return;
+                };
+                match value["subtype"].as_str() {
+                    Some("task_started") => {
+                        self.tasks.insert(task.to_owned(), self.origin);
+                    }
+                    Some("task_notification") => {
+                        self.finished_for = self.tasks.remove(task).or(self.finished_for);
+                    }
+                    _ => {}
+                }
             }
             Some("command_lifecycle") => {
                 self.tracks_messages = true;
@@ -653,6 +712,10 @@ impl Manager {
             }
             Some("rate_limit_event") => usage::save(&value["rate_limit_info"]),
             Some("assistant") => {
+                // Subagents may go on in the background after a turn.
+                if value["parent_tool_use_id"].is_null() {
+                    self.goes_on_by_itself();
+                }
                 for block in content(&value) {
                     if block["type"] == "tool_use"
                         && let (Some(id), Some(icon)) = (
@@ -679,6 +742,7 @@ impl Manager {
             Some("result")
                 if self.resumed && value["errors"].to_string().contains(NO_CONVERSATION) => {}
             Some("result") => {
+                self.own_turn = false;
                 self.settle_answered();
                 let text = value["result"].as_str().unwrap_or_default();
                 if value["is_error"].as_bool() == Some(true) {
@@ -719,16 +783,24 @@ impl Manager {
                     self.report_busy();
                     self.state.last_activity = now();
                     self.state.save();
-                    if std::mem::take(&mut self.restart_after_turn) {
-                        self.stop().await;
-                        if let Err(error) = self.ensure_running(output) {
-                            eprintln!("reca: {error:#}");
-                        }
-                    }
+                    self.update(output).await;
                 }
             }
             _ => {}
         }
+    }
+
+    /// A turn began. If nobody is waiting for one, it's Claude Code's own,
+    /// but as much RECA's work as any other: it shows, and can be cancelled.
+    fn goes_on_by_itself(&mut self) {
+        if self.is_working() {
+            return;
+        }
+        self.own_turn = true;
+        self.reply = None;
+        let origin = self.finished_for.take().unwrap_or(Origin::Desktop);
+        self.set_origin(origin);
+        self.report_busy();
     }
 
     /// A turn ended: every message it took up is answered, however many that
@@ -886,6 +958,7 @@ impl Manager {
                     .map_or("new conversation".into(), |id| format!("resuming {id}"))
             );
         }
+        self.outdated = false;
         self.unused = resume.is_none();
         self.resumed = resume.is_some();
         self.child = Some(Running { child, stdin });
@@ -897,6 +970,8 @@ impl Manager {
             return;
         };
         self.generation += 1;
+        self.tasks.clear();
+        self.finished_for = None;
         if let Some(pid) = running.child.id() {
             // The whole group: subagents, shells and MCP servers included.
             unsafe {
@@ -917,9 +992,9 @@ impl Manager {
     }
 }
 
-/// Whether Claude Code runs anything besides RECA's own MCP server. When that
+/// Whether Claude Code has started anything besides RECA's own MCP server. When that
 /// can't be told, it might.
-fn has_background_work(pid: u32) -> bool {
+fn runs_something(pid: u32) -> bool {
     let Ok(threads) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
         return true;
     };
@@ -1171,11 +1246,14 @@ mod tests {
             current: Arc::new(Mutex::new(Origin::Desktop)),
             queue: VecDeque::new(),
             reply: None,
-            restart_after_turn: false,
+            outdated: false,
             last_spawn_failure: None,
             fast_notice_shown: false,
             tools: Vec::new(),
             activity: None,
+            own_turn: false,
+            tasks: HashMap::new(),
+            finished_for: None,
         };
         (manager, received)
     }
@@ -1343,6 +1421,67 @@ mod tests {
                 here: false
             })
         );
+    }
+
+    /// Claude Code goes on by itself when a job in the background is done.
+    #[tokio::test]
+    async fn turns_nobody_asked_for_are_work_too() {
+        let (mut manager, mut received) = manager("/nonexistent/claude");
+        let (output, _lines) = mpsc::unbounded_channel();
+        let system = |kind: &str| json!({"type": "system", "subtype": kind, "task_id": "b1"});
+        let result = |text: &str| json!({"type": "result", "is_error": false, "result": text});
+        let answer = |text: &str| Event::Reply(Origin::Discord(7), Some(text.into()));
+        let busy = |any| Event::Busy { any, here: false };
+
+        // Someone on Discord has something started.
+        manager.pending = vec![sent("1")];
+        manager.set_origin(Origin::Discord(7));
+        manager.handle(system("task_started"), &output).await;
+        manager.handle(result("It runs."), &output).await;
+        assert_eq!(received.try_recv(), Ok(answer("It runs.")));
+        assert_eq!(received.try_recv(), Ok(busy(false)));
+
+        // A subagent that goes on in the background isn't a turn.
+        let words = json!({"type": "assistant", "message": {"content": []}});
+        let mut subagent = words.clone();
+        subagent["parent_tool_use_id"] = json!("toolu_1");
+        manager.handle(subagent, &output).await;
+        assert!(!manager.is_working() && received.try_recv().is_err());
+
+        // It's done, which they hear about, and nobody else.
+        manager.handle(system("task_notification"), &output).await;
+        assert!(received.try_recv().is_err());
+        manager.handle(system("init"), &output).await;
+        assert_eq!(received.try_recv(), Ok(busy(true)));
+        assert_eq!(*manager.current.lock().unwrap(), Origin::Discord(7));
+        manager.handle(words.clone(), &output).await;
+        // What's asked at the computer meanwhile waits.
+        manager.send(Origin::Desktop, "hi".into(), &output).await;
+        assert_eq!(manager.queue.len(), 1);
+        manager.queue.clear();
+        while received.try_recv().is_ok() {}
+        manager.handle(result("Finished."), &output).await;
+        assert_eq!(received.try_recv(), Ok(answer("Finished.")));
+        assert_eq!(received.try_recv(), Ok(busy(false)));
+        assert!(!manager.is_working());
+
+        // It can be cancelled, and Claude Code dying in it is no secret.
+        manager.handle(words.clone(), &output).await;
+        while received.try_recv().is_ok() {}
+        manager.cancel(None, &output).await;
+        assert_eq!(received.try_recv(), Ok(Event::Cancelled(Origin::Desktop)));
+        assert!(!manager.is_working());
+        while received.try_recv().is_ok() {}
+        manager.handle(words, &output).await;
+        while received.try_recv().is_ok() {}
+        manager.went_down("Killed", &output).await;
+        assert_eq!(received.try_recv(), Ok(Event::Stopped));
+        let error = "Claude Code stopped: Killed".into();
+        assert_eq!(
+            received.try_recv(),
+            Ok(Event::Error(Origin::Desktop, error))
+        );
+        assert!(!manager.is_working());
     }
 
     /// A stand-in for Claude Code that stays open until its stdin closes.
@@ -1548,13 +1687,60 @@ while read -r line; do echo "{\"type\":\"echo\",\"got\":$line}"; done"#,
         manager.unused = false;
         let old = pid(&manager);
         for _ in 0..100 {
-            if has_background_work(old.unwrap()) {
+            if runs_something(old.unwrap()) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         manager.renew_if_idle(&output).await;
         assert_eq!(pid(&manager), old);
+
+        // The same goes for other settings, until there's something to do.
+        manager.state.last_activity = now();
+        let config = AgentConfig {
+            model: "opus".into(),
+            ..manager.config.clone()
+        };
+        manager.reload(config, &output).await;
+        assert_eq!(pid(&manager), old);
+        manager.send(Origin::Desktop, "hi".into(), &output).await;
+        assert!(pid(&manager).is_some() && pid(&manager) != old);
+        assert!(!manager.outdated);
+        manager.stop().await;
+        let _ = std::fs::remove_file(claude);
+    }
+
+    #[tokio::test]
+    async fn settings_apply_once_nothing_is_running() {
+        let claude = fake_claude("settings", "while read -r line; do :; done");
+        let (mut manager, _received) = manager(claude.to_str().unwrap());
+        let (output, _lines) = mpsc::unbounded_channel();
+        manager.ensure_running(&output).unwrap();
+        let old = pid(&manager);
+        let task = |kind: &str| json!({"type": "system", "subtype": kind, "task_id": "b1"});
+        let running = |tasks: Value| json!({"type": "system", "subtype": "background_tasks_changed", "tasks": tasks});
+        let result = json!({"type": "result", "is_error": false, "result": "ok"});
+        manager.pending = vec![sent("1")];
+        let config = AgentConfig {
+            effort: "max".into(),
+            ..manager.config.clone()
+        };
+        manager.reload(config, &output).await;
+        // A subagent goes on after the turn, and Claude Code with it.
+        manager.handle(task("task_started"), &output).await;
+        manager
+            .handle(running(json!([{"task_id": "b1"}])), &output)
+            .await;
+        manager.handle(result.clone(), &output).await;
+        manager.update(&output).await;
+        assert_eq!(pid(&manager), old);
+        manager.handle(task("task_notification"), &output).await;
+        manager.handle(running(json!([])), &output).await;
+        manager.handle(task("init"), &output).await;
+        manager.update(&output).await;
+        assert_eq!(pid(&manager), old, "it's telling how that went");
+        manager.handle(result, &output).await;
+        assert!(pid(&manager).is_some() && pid(&manager) != old);
         manager.stop().await;
         let _ = std::fs::remove_file(claude);
     }
