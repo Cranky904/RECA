@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.54 — 2026-12-23
+
+### Fixed
+
+- With a mistake in `config.toml`, RECA starts with the settings that last worked and tells you what's wrong. While it was running it already ignored such a file, but after the next login it didn't start at all.
+
 ## 2.9.53 — 2026-12-23
 
 ### Fixed

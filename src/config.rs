@@ -390,6 +390,9 @@ pub const DISCORD_TOKEN: &str = "discord-token";
 /// The Claude token friends' chats run on (from `claude setup-token`).
 pub const FRIENDS_TOKEN: &str = "friends-claude-token";
 
+/// A copy of the settings that last worked, in the data directory.
+const LAST_SETTINGS: &str = "last-settings.toml";
+
 pub fn secret_path(name: &str) -> Result<PathBuf> {
     Ok(config_dir()?.join(name))
 }
@@ -474,6 +477,44 @@ fn undeleted(path: PathBuf) -> PathBuf {
 impl Config {
     pub fn load() -> Result<Self> {
         Self::load_from(&config_path()?)
+    }
+
+    /// For starting up: when the file has a mistake in it, the settings that
+    /// last worked and what's wrong. RECA used to go on with those while it
+    /// ran, so they shouldn't be gone after the next login.
+    pub fn load_or_last() -> Result<(Self, Option<anyhow::Error>)> {
+        Self::load_or_last_from(&config_path()?, &data_dir()?.join(LAST_SETTINGS))
+    }
+
+    fn load_or_last_from(path: &Path, last: &Path) -> Result<(Self, Option<anyhow::Error>)> {
+        match Self::load_from(path) {
+            Ok(config) => {
+                config.remember_at(last);
+                Ok((config, None))
+            }
+            Err(error) if last.exists() => match Self::load_from(last) {
+                Ok(config) => Ok((config, Some(error))),
+                Err(_) => Err(error),
+            },
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Keeps these settings for [`Self::load_or_last`].
+    pub fn remember(&self) {
+        match data_dir() {
+            Ok(dir) => self.remember_at(&dir.join(LAST_SETTINGS)),
+            Err(error) => eprintln!("reca: could not keep a copy of the settings: {error:#}"),
+        }
+    }
+
+    fn remember_at(&self, last: &Path) {
+        let saved = toml::to_string_pretty(self)
+            .context("encoding")
+            .and_then(|text| write_atomic(last, text.as_bytes()));
+        if let Err(error) = saved {
+            eprintln!("reca: could not keep a copy of the settings: {error:#}");
+        }
     }
 
     pub fn load_from(path: &Path) -> Result<Self> {
@@ -823,6 +864,32 @@ mod tests {
         expected.computer.cursor_theme = "Bibata-Modern-Classic".into();
         expected.computer.cursor_size = 24;
         assert_eq!(parsed, expected);
+    }
+
+    #[test]
+    fn a_mistake_in_the_settings_leaves_the_last_ones() {
+        let folder = std::env::temp_dir().join(format!("reca-last-{}", std::process::id()));
+        let (path, last) = (folder.join("config.toml"), folder.join("last.toml"));
+        let load = |text: &str| {
+            write_atomic(&path, text.as_bytes()).unwrap();
+            Config::load_or_last_from(&path, &last)
+        };
+        // Nothing to go back to yet.
+        assert!(load("[agent").is_err());
+        let text = "[agent]\nask_before_risky = true\npermission_mode = \"default\"\n\
+                    [discord]\nowner = 111\n[discord.users]\n222 = \"block\"\n";
+        let (good, problem) = load(text).unwrap();
+        assert!(problem.is_none());
+        for mistake in [
+            "[agent",
+            "[agent]\nmodel = 5\n",
+            "[popup]\nstyle = \"plaid\"\n",
+        ] {
+            let (config, problem) = load(mistake).unwrap();
+            assert_eq!(config, good);
+            assert!(problem.is_some());
+        }
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

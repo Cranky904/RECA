@@ -271,7 +271,7 @@ pub async fn run() -> Result<()> {
             config_path.display()
         );
     }
-    let config = Config::load()?;
+    let (config, mistake) = Config::load_or_last()?;
 
     windows::keep_rules();
     let (dismissed_tx, mut dismissed) = mpsc::unbounded_channel();
@@ -361,6 +361,11 @@ pub async fn run() -> Result<()> {
     };
     if daemon.transcriber.is_none() {
         daemon.show_notice("Speech model missing: run `reca download-models`".into());
+    }
+
+    if let Some(error) = mistake {
+        eprintln!("reca: using the last settings that worked: {error:#}");
+        daemon.show_notice(format!("Settings not applied: {error:#}"));
     }
 
     let mut settings_file = config::Watched::new(config::modified(&config_path));
@@ -725,6 +730,7 @@ impl Daemon {
         if config.computer != self.config.computer {
             self.show_notice("The new [computer] settings apply after RECA restarts".into());
         }
+        config.remember();
         let speech_changed = config.speech != self.config.speech;
         self.config = config;
         if speech_changed && let Err(error) = self.load_speech_model() {
