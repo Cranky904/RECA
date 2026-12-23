@@ -229,6 +229,8 @@ pub enum Observed {
         /// process: what a wrapper script starts at its end, or what `cargo
         /// run` has built.
         swapped: Option<String>,
+        /// The process that started it.
+        parent: Option<String>,
     },
     Command {
         line: String,
@@ -399,11 +401,17 @@ impl Trigger {
                     event: seen,
                     name: seen_name,
                     swapped,
+                    parent,
                     ..
                 },
             ) => {
                 let wanted = |seen: &str| matches(&Some(name.clone()), seen);
-                event == seen && wanted(seen_name) && !swapped.as_deref().is_some_and(wanted)
+                // A browser has a process for every tab, and closing one
+                // doesn't close the browser.
+                event == seen
+                    && wanted(seen_name)
+                    && !swapped.as_deref().is_some_and(wanted)
+                    && !parent.as_deref().is_some_and(wanted)
             }
             (
                 When::Command {
@@ -737,7 +745,7 @@ struct Engine {
     requests: mpsc::UnboundedSender<Request>,
     /// Fire times in the last hour, for the hourly cap.
     recent: VecDeque<i64>,
-    processes: Option<HashMap<u32, String>>,
+    processes: Option<Processes>,
     files: HashMap<String, Snapshot>,
     /// `SETTLED`, except in tests.
     settled: Duration,
@@ -1525,15 +1533,20 @@ fn new_id() -> String {
     )
 }
 
+/// Name and parent of every process, by pid.
+type Processes = HashMap<u32, (String, u32)>;
+
 /// What started and exited between two scans.
 fn process_events(
-    previous: &HashMap<u32, String>,
-    current: &HashMap<u32, String>,
+    previous: &Processes,
+    current: &Processes,
     is_ours: impl Fn(u32) -> bool,
 ) -> Vec<Observed> {
+    let name_in =
+        |processes: &Processes, pid: &u32| processes.get(pid).map(|(name, _)| name.clone());
     let mut events = Vec::new();
-    for (pid, name) in current {
-        let before = previous.get(pid).filter(|before| *before != name);
+    for (pid, (name, parent)) in current {
+        let before = name_in(previous, pid).filter(|before| before != name);
         // A command the agent runs itself is no news to it.
         if (before.is_some() || !previous.contains_key(pid)) && !is_ours(*pid) {
             events.push((
@@ -1542,21 +1555,23 @@ fn process_events(
                     event: ProcessEvent::Start,
                     name: name.clone(),
                     pid: *pid,
-                    swapped: before.cloned(),
+                    swapped: before,
+                    parent: name_in(current, parent),
                 },
             ));
         }
     }
-    for (pid, name) in previous {
-        let after = current.get(pid);
-        if after != Some(name) {
+    for (pid, (name, parent)) in previous {
+        let after = name_in(current, pid);
+        if after.as_ref() != Some(name) {
             events.push((
                 *pid,
                 Observed::Process {
                     event: ProcessEvent::Exit,
                     name: name.clone(),
                     pid: *pid,
-                    swapped: after.cloned(),
+                    swapped: after,
+                    parent: name_in(previous, parent),
                 },
             ));
         }
@@ -1565,8 +1580,8 @@ fn process_events(
     events.into_iter().map(|(_, event)| event).collect()
 }
 
-/// pid → name (see [`process_name`]).
-fn scan_processes() -> HashMap<u32, String> {
+/// See [`process_name`] for the names.
+fn scan_processes() -> Processes {
     let mut processes = HashMap::new();
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return processes;
@@ -1579,11 +1594,21 @@ fn scan_processes() -> HashMap<u32, String> {
         else {
             continue;
         };
-        let comm = std::fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
+        // `PID (NAME) STATE PARENT …`, and a name may contain anything.
+        let stat = std::fs::read(entry.path().join("stat")).unwrap_or_default();
+        let stat = String::from_utf8_lossy(&stat);
+        let Some((comm, rest)) = stat
+            .split_once('(')
+            .and_then(|(_, rest)| rest.rsplit_once(')'))
+        else {
+            continue;
+        };
+        let parent = rest.split_whitespace().nth(1);
+        let parent = parent.and_then(|pid| pid.parse().ok()).unwrap_or(0);
         let arguments = std::fs::read(entry.path().join("cmdline")).unwrap_or_default();
-        let name = process_name(&comm, &arguments);
+        let name = process_name(comm, &arguments);
         if !name.is_empty() {
-            processes.insert(pid, name);
+            processes.insert(pid, (name, parent));
         }
     }
     processes
@@ -1597,6 +1622,15 @@ fn process_name(comm: &str, arguments: &[u8]) -> String {
         "python", "node", "bash", "sh", "dash", "zsh", "fish", "perl", "ruby", "lua", "deno",
         "bun", "java",
     ];
+    // Some write all of their command line into the first argument.
+    let end = arguments
+        .iter()
+        .rposition(|b| *b != 0)
+        .map_or(0, |at| at + 1);
+    let arguments = match &arguments[..end] {
+        single if !single.contains(&0) => single.split(|b| *b == b' ').next().unwrap_or(single),
+        several => several,
+    };
     let mut arguments = arguments
         .split(|b| *b == 0)
         .map(|argument| String::from_utf8_lossy(argument).into_owned());
@@ -2059,6 +2093,7 @@ mod tests {
             name: "x".into(),
             pid: 1,
             swapped: None,
+            parent: None,
         };
         engine.observe(started.clone());
         assert_eq!(count(), 0);
@@ -2326,6 +2361,11 @@ mod tests {
             ),
             ("kworker/0:1", "", "kworker/0:1"),
             ("GeckoMain", "firefox\0", "firefox GeckoMain"),
+            (
+                "chromium",
+                "/x/chromium --type=renderer --url=/a/b\0\0\0",
+                "chromium",
+            ),
         ] {
             assert_eq!(process_name(comm, arguments.as_bytes()), name);
         }
@@ -2333,8 +2373,11 @@ mod tests {
 
     #[test]
     fn a_program_that_replaces_another_starts_and_ends_it() {
-        let scan = |processes: &[(u32, &str)]| -> HashMap<u32, String> {
-            let named = processes.iter().map(|(pid, name)| (*pid, name.to_string()));
+        // Who started a process is in its number here.
+        let scan = |processes: &[(u32, &str)]| -> Processes {
+            let named = processes
+                .iter()
+                .map(|(pid, name)| (*pid, (name.to_string(), pid / 10)));
             named.collect()
         };
         let events = process_events(
@@ -2359,6 +2402,19 @@ mod tests {
         assert_eq!((fires("game", Start), fires("game", Exit)), (0, 0));
         assert_eq!((fires("vim", Exit), fires("cat", Start)), (1, 1));
         assert_eq!((fires("init", Start), fires("ls", Start)), (0, 0));
+
+        // A tab's process ends, and later the browser with the other one.
+        let all = [(7, "firefox"), (70, "firefox tab"), (71, "firefox tab")];
+        let fewer = [(7, "firefox"), (71, "firefox tab")];
+        let exits = |before: &[(u32, &str)], after: &[(u32, &str)]| {
+            let trigger = trigger(When::Process {
+                name: "firefox".into(),
+                event: Exit,
+            });
+            let events = process_events(&scan(before), &scan(after), |_| false);
+            events.iter().filter(|seen| trigger.accepts(seen)).count()
+        };
+        assert_eq!((exits(&all, &fewer), exits(&fewer, &[])), (0, 1));
     }
 
     #[test]

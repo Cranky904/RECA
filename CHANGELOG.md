@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.81 — 2026-12-23
+
+### Fixed
+
+- "When Firefox closes" means the browser. Browsers and many other programs run a process of the same name for every tab or task, and a trigger fired for each of those.
+
 ## 2.9.80 — 2026-12-23
 
 ### Fixed
