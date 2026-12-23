@@ -158,7 +158,7 @@ fn tools() -> Value {
                     "action": {"type": "string", "enum": ["press", "down", "up"], "default": "press"},
                     "repeat": {"type": "integer", "minimum": 1, "maximum": 100, "default": 1},
                     "hold_ms": {"type": "integer", "minimum": 0, "maximum": 10000, "description": "How long each press is held (press only)."},
-                    "screenshot_after": {"type": "boolean", "default": false, "description": "Return a fresh screenshot after the action."}
+                    "screenshot_after": {"type": "boolean", "default": false, "description": "Return a fresh screenshot after the action (its size: max_size, by default as before)."}
                 },
                 "required": ["keys"]
             }
@@ -610,11 +610,19 @@ async fn computer_tool(arguments: &Value, mut request: Value, fields: &[&str]) -
             },
             |(_, view)| view,
         );
-        // A large picture was for small text; a check doesn't need one.
-        view.max_size = view.max_size.min(screenshot::DEFAULT_MAX_SIZE);
+        view.max_size = size_after(arguments, view.max_size);
         content.extend(look_again(view.capture().await));
     }
     Ok(Value::Array(content))
+}
+
+/// How large the picture after an action is: as asked for, or like the last
+/// one. A larger one was for small text; a check doesn't need that.
+fn size_after(arguments: &Value, last: u32) -> u32 {
+    match arguments["max_size"].as_u64() {
+        Some(size) => size.min(8000) as u32,
+        None => last.min(screenshot::DEFAULT_MAX_SIZE),
+    }
 }
 
 /// The picture after an action. When there is none (the window may be gone,
@@ -1176,6 +1184,13 @@ mod tests {
         let error = model_used(failed, "claude-haiku-9").unwrap().unwrap_err();
         assert_eq!(error.to_string(), "No such model.");
         assert!(model_used("", "sonnet").is_none());
+    }
+
+    #[test]
+    fn pictures_after_an_action_have_the_size_asked_for() {
+        assert_eq!(size_after(&json!({"max_size": 600}), 4096), 600);
+        assert_eq!(size_after(&json!({}), 800), 800);
+        assert_eq!(size_after(&json!({}), 4096), screenshot::DEFAULT_MAX_SIZE);
     }
 
     #[test]

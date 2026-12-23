@@ -150,6 +150,42 @@ pub enum When {
     },
 }
 
+impl When {
+    /// Refuses conditions this kind of trigger doesn't have. Left out without
+    /// a word, it would fire for much more than what was meant.
+    fn check_fields(&self, given: &Value) -> Result<()> {
+        let known: &[&str] = match self {
+            Self::Time { daily: None, .. } => &["at", "daily", "every_minutes"],
+            Self::Time { .. } => &["at", "daily", "days", "every_minutes"],
+            Self::Window { .. } => &["event", "class", "title"],
+            Self::Process { .. } => &["name", "event"],
+            Self::Command { .. } => &["match", "failed_only", "min_duration_seconds"],
+            Self::File { .. } => &["path", "event"],
+            Self::Notification { .. } => &["app", "text"],
+            Self::Screen { .. } => &["region", "event", "threshold_percent", "still_seconds"],
+        };
+        let unknown = given
+            .as_object()
+            .into_iter()
+            .flatten()
+            .find(|(key, value)| {
+                let empty = value.is_null() || value.as_array().is_some_and(Vec::is_empty);
+                *key != "type" && !empty && !known.contains(&key.as_str())
+            });
+        match unknown {
+            Some((key, _)) if key == "days" => bail!(
+                "days only goes with daily; to repeat within certain days, have the prompt check the day"
+            ),
+            Some((key, _)) => bail!(
+                "a {} trigger has no {key:?}; it takes {}",
+                given["type"].as_str().unwrap_or_default(),
+                known.join(", ")
+            ),
+            None => Ok(()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Trigger {
     pub id: String,
@@ -819,6 +855,7 @@ impl Engine {
             .context("prompt is required: what should you do when this fires?")?;
         let when: When = serde_json::from_value(request["when"].clone())
             .map_err(|error| anyhow!("when is invalid: {error}"))?;
+        when.check_fields(&request["when"])?;
         match &when {
             When::Process { name, .. } if name.trim().is_empty() => {
                 bail!("process triggers need a name")
@@ -1957,6 +1994,42 @@ mod tests {
                 .contains("late.txt was created.")
         );
         std::fs::remove_dir_all(folder).unwrap();
+        let _ = std::fs::remove_file(&engine.path);
+    }
+
+    #[test]
+    fn conditions_a_trigger_doesnt_have_are_refused() {
+        let (mut engine, _messages) = engine(Vec::new());
+        let mut set = |when: Value| {
+            let request = json!({"name": "x", "prompt": "y", "when": when});
+            engine.set(&request).map_err(|error| error.to_string())
+        };
+        for (when, complaint) in [
+            (
+                json!({"type": "window", "event": "open", "name": "steam"}),
+                "class, title",
+            ),
+            (
+                json!({"type": "file", "path": "/tmp", "event": "any", "pattern": "*.pdf"}),
+                "\"pattern\"",
+            ),
+            (
+                json!({"type": "time", "every_minutes": 30, "days": ["mon"]}),
+                "days only goes",
+            ),
+        ] {
+            let error = set(when).unwrap_err();
+            assert!(error.contains(complaint), "{error}");
+        }
+        for when in [
+            json!({"type": "window", "event": "open", "class": "steam", "title": null}),
+            json!({"type": "time", "every_minutes": 30, "days": []}),
+            json!({"type": "time", "daily": "09:00", "days": ["mon"]}),
+            json!({"type": "command", "match": "cargo", "failed_only": true}),
+            json!({"type": "screen", "event": "still", "region": "monitor", "still_seconds": 5}),
+        ] {
+            set(when).unwrap();
+        }
         let _ = std::fs::remove_file(&engine.path);
     }
 

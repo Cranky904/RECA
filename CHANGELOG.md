@@ -2,6 +2,16 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.64 — 2026-12-23
+
+### Changed
+
+- RECA can choose how large the screenshot after a click or key press is, which saves usage. It already tried to, without effect.
+
+### Fixed
+
+- A trigger with a condition its kind doesn't have (a window trigger with a `name`, or `days` with "every 30 minutes") is refused with an explanation. The condition was dropped without a word, so the trigger fired for every window, or on every day.
+
 ## 2.9.63 — 2026-12-23
 
 ### Fixed
