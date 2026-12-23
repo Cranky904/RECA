@@ -2,6 +2,13 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.4 — 2026-12-23
+
+### Fixed
+
+- After a rebuild, a RECA that was still running could no longer find its own program, so risky shell commands ran without asking, and new conversations had none of RECA's tools. It now finds the new build.
+- If the check before risky commands can't run at all, the command is refused instead of let through. The same goes for the check that keeps friends' browsing off your home network.
+
 ## 2.9.3 — 2026-12-23
 
 ### Changed

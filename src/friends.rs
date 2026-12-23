@@ -9,7 +9,7 @@
 //! no account, from a directory whose path says nothing.
 
 use crate::{
-    agent,
+    agent, approval,
     config::{self, Agent as AgentConfig},
     web,
 };
@@ -190,7 +190,7 @@ fn command(
     name: &str,
     session: Option<&str>,
 ) -> Result<Command> {
-    let exe = std::env::current_exe().context("locating the reca executable")?;
+    let exe = config::executable()?;
     let runtime = config::runtime_dir();
     // The path reaches the model, so it carries no name.
     let directory = runtime.join("reca-chat");
@@ -205,10 +205,7 @@ fn command(
         "args": ["mcp", "--friend", user.to_string()],
         "env": {"XDG_RUNTIME_DIR": runtime},
     }}});
-    let hook = format!(
-        "'{}' guard-fetch",
-        exe.display().to_string().replace('\'', r"'\''")
-    );
+    let hook = approval::hook_command(&exe, "guard-fetch");
     let settings = json!({"hooks": {"PreToolUse": [{
         "matcher": "WebFetch",
         "hooks": [{"type": "command", "command": hook, "timeout": 30}],

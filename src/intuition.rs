@@ -1555,7 +1555,7 @@ fn unquote(value: &str) -> String {
 
 /// The fish/bash hook that reports finished shell commands to RECA.
 pub fn shell_hook(shell: &str) -> Result<String> {
-    let exe = std::env::current_exe().context("locating the reca executable")?;
+    let exe = config::executable()?;
     let exe = exe.display();
     Ok(match shell {
         "fish" => format!(

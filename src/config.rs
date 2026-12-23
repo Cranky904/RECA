@@ -453,6 +453,24 @@ pub fn runtime_dir() -> PathBuf {
     dirs::runtime_dir().unwrap_or_else(std::env::temp_dir)
 }
 
+/// The `reca` executable. A rebuild replaces the file a running RECA was
+/// started from; Linux then reports its path as `/…/reca (deleted)`, which
+/// nothing can start. The new build is at the original path.
+pub fn executable() -> Result<PathBuf> {
+    let path = std::env::current_exe().context("locating the reca executable")?;
+    Ok(undeleted(path))
+}
+
+fn undeleted(path: PathBuf) -> PathBuf {
+    match path
+        .to_str()
+        .and_then(|text| text.strip_suffix(" (deleted)"))
+    {
+        Some(original) if !path.exists() => PathBuf::from(original),
+        _ => path,
+    }
+}
+
 impl Config {
     pub fn load() -> Result<Self> {
         Self::load_from(&config_path()?)
@@ -726,6 +744,19 @@ mod tests {
         expected.computer.cursor_theme = "Bibata-Modern-Classic".into();
         expected.computer.cursor_size = 24;
         assert_eq!(parsed, expected);
+    }
+
+    #[test]
+    fn a_rebuilt_executable_is_found_at_its_old_path() {
+        let path = |text: &str| PathBuf::from(text);
+        assert_eq!(undeleted(path("/x/reca (deleted)")), path("/x/reca"));
+        assert_eq!(undeleted(path("/x/reca")), path("/x/reca"));
+        // A file that really has that name.
+        let odd = std::env::temp_dir().join(format!("reca-{} (deleted)", std::process::id()));
+        std::fs::write(&odd, "").unwrap();
+        assert_eq!(undeleted(odd.clone()), odd);
+        std::fs::remove_file(odd).unwrap();
+        assert!(executable().unwrap().exists());
     }
 
     #[test]

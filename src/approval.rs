@@ -39,13 +39,22 @@ pub fn hook_settings(exe: &Path) -> Value {
                 "matcher": "Bash",
                 "hooks": [{
                     "type": "command",
-                    "command": format!("{} approve", shell_quote(&exe.display().to_string())),
+                    "command": hook_command(exe, "approve"),
                     // Longer than the panel waits, so RECA decides, not the timeout.
                     "timeout": WAIT.as_secs() + 30,
                 }],
             }],
         },
     })
+}
+
+/// A hook that runs `reca <check>`. Claude Code goes ahead when a hook merely
+/// fails, for example while a rebuild replaces RECA; only exit code 2 stops it.
+pub fn hook_command(exe: &Path, check: &str) -> String {
+    format!(
+        "{} {check} || {{ echo \"RECA couldn't check this, so it was not run.\" >&2; exit 2; }}",
+        shell_quote(&exe.display().to_string())
+    )
 }
 
 fn shell_quote(text: &str) -> String {
@@ -915,6 +924,22 @@ mod tests {
         ));
         let failed = decision_json(&Decision::Failed("RECA is not running".into()), &[KILL]);
         assert_eq!(failed["hookSpecificOutput"]["permissionDecision"], "deny");
+    }
+
+    /// Claude Code runs hooks with `sh -c`, and only exit code 2 blocks.
+    #[test]
+    fn a_hook_that_cant_run_blocks() {
+        let run = |exe: &str| {
+            let output = std::process::Command::new("sh")
+                .args(["-c", &hook_command(Path::new(exe), "approve")])
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            (output.status.code(), stderr.contains("couldn't check"))
+        };
+        assert_eq!(run("/nonexistent/it's reca"), (Some(2), true));
+        assert_eq!(run("false"), (Some(2), true));
+        assert_eq!(run("true"), (Some(0), false));
     }
 
     #[test]

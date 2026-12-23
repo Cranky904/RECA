@@ -98,7 +98,7 @@ pub fn locate(name: &str, env: &str) -> Result<PathBuf> {
     if let Some(path) = std::env::var_os(env) {
         return Ok(PathBuf::from(path));
     }
-    let exe = std::env::current_exe().context("locating the reca executable")?;
+    let exe = config::executable()?;
     let path = exe.with_file_name(name);
     if path.exists() {
         Ok(path)

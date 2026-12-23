@@ -272,7 +272,7 @@ fn read_hidden(prompt: &str) -> Result<String> {
 }
 
 fn install_service() -> Result<()> {
-    let exe = std::env::current_exe().context("locating the reca executable")?;
+    let exe = config::executable()?;
     let path = std::env::var("PATH").unwrap_or_default();
     let unit = format!(
         "[Unit]\n\

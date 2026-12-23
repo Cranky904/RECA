@@ -643,7 +643,7 @@ impl Manager {
         {
             anyhow::bail!("Claude Code failed to start a moment ago");
         }
-        let exe = std::env::current_exe().context("locating the reca executable")?;
+        let exe = config::executable()?;
         let mcp = json!({
             "mcpServers": {"reca": {"command": exe, "args": ["mcp"]}}
         });
