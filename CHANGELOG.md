@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.18 — 2026-12-23
+
+### Fixed
+
+- Double-tapping (or `reca cancel`) right after speaking cancels that request too. While your words were still being transcribed there was nothing to cancel yet, so RECA went ahead with them anyway.
+
 ## 2.9.17 — 2026-12-23
 
 ### Changed

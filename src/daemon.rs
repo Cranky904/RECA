@@ -41,6 +41,36 @@ struct Heard {
     context: Option<String>,
 }
 
+/// Recordings being transcribed. Cancelling can't stop Whisper, but nothing
+/// comes of what it hears then.
+#[derive(Default)]
+struct Transcriptions {
+    running: usize,
+    cancellations: u64,
+}
+
+impl Transcriptions {
+    /// Returns a ticket for [`Self::finished`].
+    fn started(&mut self) -> u64 {
+        self.running += 1;
+        self.cancellations
+    }
+
+    /// Whether the result still matters.
+    fn finished(&mut self, ticket: u64) -> bool {
+        let wanted = ticket == self.cancellations;
+        if wanted {
+            self.running = self.running.saturating_sub(1);
+        }
+        wanted
+    }
+
+    fn cancel(&mut self) {
+        self.running = 0;
+        self.cancellations += 1;
+    }
+}
+
 struct Message {
     error: bool,
     text: String,
@@ -122,7 +152,7 @@ struct Daemon {
     hotkey: watch::Sender<config::Hotkey>,
     recording_flag: Arc<AtomicBool>,
     recording: Option<Recording>,
-    transcribing: usize,
+    transcribing: Transcriptions,
     /// The agent is working, for anyone.
     agent_busy: bool,
     /// It's working on something asked at this computer. Requests from
@@ -133,7 +163,7 @@ struct Daemon {
     discord: Discord,
     context: Watcher,
     levels: mpsc::UnboundedSender<f32>,
-    transcripts: mpsc::UnboundedSender<Result<Heard>>,
+    transcripts: mpsc::UnboundedSender<(u64, Result<Heard>)>,
     shown: View,
 }
 
@@ -223,7 +253,7 @@ pub async fn run() -> Result<()> {
         hotkey: hotkey_tx,
         recording_flag,
         recording: None,
-        transcribing: 0,
+        transcribing: Transcriptions::default(),
         agent_busy: false,
         working_here: false,
         bubble: Bubble::default(),
@@ -251,7 +281,7 @@ pub async fn run() -> Result<()> {
         tokio::select! {
             Some(action) = actions.recv() => daemon.hotkey_action(action).await,
             Some(level) = levels.recv() => daemon.popup.level(level),
-            Some(result) = transcripts.recv() => daemon.transcribed(result),
+            Some((ticket, result)) = transcripts.recv() => daemon.transcribed(ticket, result),
             Some(event) = agent_events.recv() => daemon.agent_event(event).await,
             Some(message) = fired.recv() => daemon.intuition(message),
             Some(message) = discord_messages.recv() => daemon.discord_message(message),
@@ -313,6 +343,7 @@ impl Daemon {
             Action::Stop { double_tap } => {
                 if double_tap {
                     // A double tap is a gesture, not speech.
+                    self.transcribing.cancel();
                     self.cancel_recording();
                     if self.working_here {
                         self.agent.cancel(Some(Origin::Desktop));
@@ -377,7 +408,7 @@ impl Daemon {
             self.show_error("Speech model missing: run `reca download-models`".into());
             return;
         };
-        self.transcribing += 1;
+        let ticket = self.transcribing.started();
         self.render();
         let recorder = self.recorder.clone();
         let tail = Duration::from_millis(self.config.audio.tail_ms);
@@ -394,12 +425,14 @@ impl Daemon {
             }
             .await;
             let context = context.await.ok().flatten();
-            let _ = results.send(result.map(|text| Heard { text, context }));
+            let _ = results.send((ticket, result.map(|text| Heard { text, context })));
         });
     }
 
-    fn transcribed(&mut self, result: Result<Heard>) {
-        self.transcribing = self.transcribing.saturating_sub(1);
+    fn transcribed(&mut self, ticket: u64, result: Result<Heard>) {
+        if !self.transcribing.finished(ticket) {
+            return;
+        }
         match result {
             Ok(heard) if heard.text.trim().is_empty() => {}
             Ok(heard) => {
@@ -527,7 +560,7 @@ impl Daemon {
 
     /// The popup shows that RECA listens or works instead of any words.
     fn is_busy(&self) -> bool {
-        self.recording.is_some() || self.transcribing > 0 || self.working_here
+        self.recording.is_some() || self.transcribing.running > 0 || self.working_here
     }
 
     fn expire(&mut self) {
@@ -604,7 +637,9 @@ impl Daemon {
                 }
             }
             ipc::Command::Cancel => {
+                self.transcribing.cancel();
                 self.cancel_recording();
+                self.render();
                 self.release_computer().await;
                 if self.agent_busy {
                     self.agent.cancel(None);
@@ -626,7 +661,7 @@ impl Daemon {
                 text: String::new(),
                 hands_free: recording.hands_free,
             }
-        } else if self.transcribing > 0 || self.working_here {
+        } else if self.transcribing.running > 0 || self.working_here {
             View {
                 mode: Mode::Working,
                 text: String::new(),
@@ -706,6 +741,22 @@ mod tests {
 
     fn shown(bubble: &mut Bubble) -> &str {
         bubble.current().as_ref().map_or("", |m| m.text.as_str())
+    }
+
+    #[test]
+    fn a_cancelled_transcription_leads_nowhere() {
+        let mut transcribing = Transcriptions::default();
+        let (first, second) = (transcribing.started(), transcribing.started());
+        assert!(transcribing.finished(first));
+        assert_eq!(transcribing.running, 1);
+        transcribing.cancel();
+        assert_eq!(transcribing.running, 0);
+        // What's said next counts, the late result before it doesn't.
+        let third = transcribing.started();
+        assert!(!transcribing.finished(second));
+        assert_eq!(transcribing.running, 1);
+        assert!(transcribing.finished(third));
+        assert_eq!(transcribing.running, 0);
     }
 
     #[test]

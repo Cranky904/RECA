@@ -1,6 +1,6 @@
 [package]
 name = "reca-popup"
-version = "2.9.17"
+version = "2.9.18"
 description = "Rune GPU-rendered Wayland layer-shell popup for RECA"
 license = "MIT"
 edition = "2024"
