@@ -1521,8 +1521,8 @@ async fn watch_windows(requests: mpsc::UnboundedSender<Request>) {
             windows.focused = named.map(|(class, title)| (address, class, title));
         }
         match windows::events().await {
-            Ok(mut lines) => {
-                while let Ok(Some(line)) = lines.next_line().await {
+            Ok(mut events) => {
+                while let Some(line) = events.next().await {
                     if let Some(observed) = windows.event(&line)
                         && requests.send(Request::Observe(observed)).is_err()
                     {

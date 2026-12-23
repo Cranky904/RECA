@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::{process::Stdio, time::Duration};
 use tokio::{
-    io::{AsyncBufReadExt, BufReader, Lines},
+    io::{AsyncBufReadExt, AsyncRead, BufReader},
     net::UnixStream,
 };
 
@@ -30,7 +30,25 @@ pub fn lua_string(text: &str) -> String {
 }
 
 /// Hyprland's events, one per line (`openwindow>>…`).
-pub async fn events() -> Result<Lines<BufReader<UnixStream>>> {
+pub struct Events<R = UnixStream>(BufReader<R>);
+
+impl<R: AsyncRead + Unpin> Events<R> {
+    /// The next event, or `None` when Hyprland is gone. Hyprland cuts events
+    /// after 1024 bytes, perhaps in the middle of a character, and programs
+    /// can put anything into a title.
+    pub async fn next(&mut self) -> Option<String> {
+        let mut line = Vec::new();
+        match self.0.read_until(b'\n', &mut line).await {
+            Ok(length) if length > 0 => {
+                let line = String::from_utf8_lossy(&line);
+                Some(line.trim_end_matches('\n').to_owned())
+            }
+            _ => None,
+        }
+    }
+}
+
+pub async fn events() -> Result<Events> {
     let signature =
         std::env::var("HYPRLAND_INSTANCE_SIGNATURE").context("Hyprland isn't running")?;
     let runtime = dirs::runtime_dir().context("no XDG runtime directory")?;
@@ -38,7 +56,7 @@ pub async fn events() -> Result<Lines<BufReader<UnixStream>>> {
     let stream = UnixStream::connect(&path)
         .await
         .with_context(|| format!("connecting to {}", path.display()))?;
-    Ok(BufReader::new(stream).lines())
+    Ok(Events(BufReader::new(stream)))
 }
 
 /// Gives Hyprland a rule for one of RECA's own windows. It holds until the
@@ -80,7 +98,7 @@ pub fn keep_rules() {
                 if std::mem::replace(&mut missed, true) {
                     let _ = tokio::task::spawn_blocking(apply).await;
                 }
-                while let Ok(Some(event)) = events.next_line().await {
+                while let Some(event) = events.next().await {
                     if event.starts_with("configreloaded>>") {
                         let _ = tokio::task::spawn_blocking(apply).await;
                     }
@@ -464,6 +482,21 @@ mod tests {
         assert_eq!(label(json!({"monitor": 1})), "B");
         assert_eq!(label(json!({"monitor": 0})), "A");
         assert_eq!(label(json!({})), "A");
+    }
+
+    #[tokio::test]
+    async fn cut_off_titles_dont_end_the_events() {
+        let mut stream = b"windowtitlev2>>a1,caf\xc3\nopenwindow>>b2,1,kitty,fish\n".as_slice();
+        let mut events = Events(BufReader::new(&mut stream));
+        assert_eq!(
+            events.next().await.as_deref(),
+            Some("windowtitlev2>>a1,caf\u{fffd}")
+        );
+        assert_eq!(
+            events.next().await.as_deref(),
+            Some("openwindow>>b2,1,kitty,fish")
+        );
+        assert_eq!(events.next().await, None);
     }
 
     #[test]

@@ -2,6 +2,13 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.29 — 2026-12-23
+
+### Fixed
+
+- Window triggers and RECA's own window rules no longer drop out for five seconds after a very long window title with accented or non-Latin letters. Hyprland cuts such titles in the middle of a letter, and RECA then lost its connection.
+- One window with a broken title no longer keeps RECA from listing or finding any window.
+
 ## 2.9.28 — 2026-12-23
 
 ### Fixed

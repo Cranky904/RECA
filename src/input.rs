@@ -1062,9 +1062,10 @@ pub fn hyprland_request(request: &str) -> Result<String> {
         UnixStream::connect(&path).with_context(|| format!("connecting to {}", path.display()))?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.write_all(request.as_bytes())?;
-    let mut reply = String::new();
-    stream.read_to_string(&mut reply)?;
-    Ok(reply)
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply)?;
+    // Window titles in it can be anything, also broken text.
+    Ok(String::from_utf8_lossy(&reply).into_owned())
 }
 
 #[cfg(test)]
