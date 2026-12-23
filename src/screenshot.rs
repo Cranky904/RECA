@@ -12,6 +12,9 @@ use std::{
 use tokio::process::Command;
 
 pub const DEFAULT_MAX_SIZE: u32 = 1568;
+/// Claude Code scales larger pictures down to this before Claude sees them.
+/// Coordinates read off those would mean another place on the desktop.
+pub const LARGEST: u32 = 2000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
@@ -92,7 +95,7 @@ impl Region {
 
 pub async fn capture(target: Target, monitor: Option<&str>, max_size: u32) -> Result<Shot> {
     let started = Instant::now();
-    let max_size = max_size.clamp(256, 4096);
+    let max_size = max_size.clamp(256, LARGEST);
     let monitors = hyprland("monitors").await?;
     let mut args: Vec<String> = Vec::new();
     let region = match target {

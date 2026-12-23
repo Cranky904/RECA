@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.83 — 2026-12-23
+
+### Fixed
+
+- After a very large screenshot (over 2000 pixels), clicks landed far from where they should. Claude Code shrinks such pictures before Claude sees them, so the coordinates no longer fit. RECA doesn't make them any larger than that now, and looks at a smaller area to read small text.
+
 ## 2.9.82 — 2026-12-23
 
 ### Fixed

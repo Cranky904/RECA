@@ -144,7 +144,7 @@ fn tools() -> Value {
                     "y": {"type": "integer"},
                     "width": {"type": "integer", "minimum": 16},
                     "height": {"type": "integer", "minimum": 16},
-                    "max_size": {"type": "integer", "minimum": 256, "maximum": 4096, "default": screenshot::DEFAULT_MAX_SIZE, "description": "Longest image side in pixels. Smaller is faster and cheaper; raise it only to read small text."}
+                    "max_size": {"type": "integer", "minimum": 256, "maximum": screenshot::LARGEST, "default": screenshot::DEFAULT_MAX_SIZE, "description": "Longest image side in pixels. Smaller is faster and cheaper; to read small text, capture a smaller region instead."}
                 }
             }
         },
