@@ -26,6 +26,8 @@ const MAX_FIT_HEIGHT: u32 = 640;
 const MIN_HEIGHT: u32 = 60;
 /// How long the helper may take to read a message, also while it starts.
 const PATIENCE: Duration = Duration::from_secs(15);
+/// Chromium shows nothing at all beyond 2 MB.
+const MAX_PAGE: usize = 2_000_000;
 const MARGIN: i64 = 24;
 const GAP: i64 = 12;
 const TITLE_PREFIX: &str = "reca-panel:";
@@ -224,8 +226,16 @@ impl Panels {
             None => None,
         };
         let html = request["html"].as_str();
-        if html.is_some_and(|html| html.len() > 1_500_000) {
-            bail!("the HTML is too large (over 1.5 MB); reference images by file path instead");
+        let page = html.map(|html| wrap_html(html, &self.accent()));
+        if let Some(size) = page
+            .as_deref()
+            .map(page_size)
+            .filter(|size| *size > MAX_PAGE)
+        {
+            bail!(
+                "the HTML is too large: {:.1} MB, counting symbols and spaces three times, and 2 MB is the limit. Put images and data into files and refer to those (file:///…), or show less at once",
+                size as f64 / 1e6
+            );
         }
         let wait = request["wait_seconds"]
             .as_f64()
@@ -311,7 +321,7 @@ impl Panels {
                         "op": "show",
                         "id": id,
                         "title": format!("{TITLE_PREFIX}{id}"),
-                        "html": html.map(|html| wrap_html(html, &self.accent())),
+                        "html": page,
                         "width": panel.width,
                         "height": panel.height,
                     }),
@@ -649,6 +659,13 @@ impl Panels {
             )));
         }
     }
+}
+
+/// How long a page is as the address Qt turns it into, where most characters
+/// that aren't letters or digits take up three.
+fn page_size(html: &str) -> usize {
+    let plain = |b: &u8| b.is_ascii_alphanumeric() || b"-._~".contains(b);
+    html.len() + 2 * html.bytes().filter(|b| !plain(b)).count()
 }
 
 fn valid_id(id: &str) -> Result<String> {
@@ -1087,6 +1104,28 @@ mod tests {
         assert!(body_only.starts_with("<!doctype html><script>"));
         let accented = wrap_html("<body>İstanbul</body>", "");
         assert!(accented.starts_with("<script>"));
+    }
+
+    #[tokio::test]
+    async fn pages_chromium_wouldnt_show_are_refused() {
+        assert_eq!(page_size("<p>é</p>"), 3 + 1 + 3 + 6 + 3 + 3 + 1 + 3);
+        let (commands, _received) = mpsc::unbounded_channel();
+        let panels = Panels::new(commands, String::new());
+        let caller = ipc::Caller::test();
+        let show = |html: String| {
+            let (panels, caller) = (&panels, &caller);
+            async move {
+                // Stops before anything opens: that position doesn't exist.
+                let request = json!({"html": html, "position": "moon"});
+                panels.show(&request, caller).await.unwrap_err().to_string()
+            }
+        };
+        assert!(
+            show("<p>a b</p>".repeat(100_000))
+                .await
+                .contains("too large")
+        );
+        assert!(show("QUJD".repeat(450_000)).await.contains("position"));
     }
 
     #[test]

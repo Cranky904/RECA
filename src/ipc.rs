@@ -85,6 +85,12 @@ pub struct Services {
 pub struct Caller(OwnedWriteHalf);
 
 impl Caller {
+    #[cfg(test)]
+    pub fn test() -> Self {
+        let (ours, _) = UnixStream::pair().expect("a pair of sockets");
+        Self(ours.into_split().1)
+    }
+
     /// Resolves once they are gone (a cancelled task's tools are stopped).
     /// One that only finished sending is still there.
     pub async fn gone(&self) {

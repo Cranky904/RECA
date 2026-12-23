@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.58 — 2026-12-23
+
+### Fixed
+
+- A panel whose HTML is too large for Chromium is refused with the reason and what to do instead. It used to come up empty while RECA thought it was fine, and pages of about 700 KB could be affected already, because symbols and spaces count three times.
+
 ## 2.9.57 — 2026-12-23
 
 ### Fixed
