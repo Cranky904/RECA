@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.66 — 2026-12-23
+
+### Changed
+
+- RECA knows what time it is when you speak or write to it on Discord. "Remind me in ten minutes" used to need an extra step to look at the clock, or a guess.
+
 ## 2.9.65 — 2026-12-23
 
 ### Changed

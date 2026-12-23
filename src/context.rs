@@ -1,5 +1,5 @@
-//! What the user is looking at when they speak: the focused window and, if
-//! they highlighted something shortly before, the selected text. Spoken
+//! What the user is looking at when they speak: the clock, the focused window
+//! and, if they highlighted something shortly before, the selected text. Spoken
 //! requests carry it, so "translate this" or "explain this error" work
 //! without a screenshot.
 //!
@@ -67,8 +67,7 @@ impl Watcher {
         }
     }
 
-    /// The context block for a request spoken now, or `None` when there is
-    /// nothing worth attaching.
+    /// The context block for a request spoken now.
     pub async fn capture(self) -> Option<String> {
         let settings = self.settings.lock().ok()?.clone();
         let max_age = Duration::from_secs(settings.selection_seconds);
@@ -77,8 +76,9 @@ impl Watcher {
             .filter(|selected| !selected.private)
             .map(|selected| selected.at.elapsed())
             .filter(|age| !max_age.is_zero() && *age <= max_age);
+        let now = clock();
         if !settings.window && selection_age.is_none() {
-            return None;
+            return Some(block(&now, None, None));
         }
 
         let window = tokio::task::spawn_blocking(|| windows::find("active").ok())
@@ -112,19 +112,23 @@ impl Watcher {
             _ => None,
         };
         let window = (settings.window && !class.is_empty()).then_some((class, title));
-        block(window, selection)
+        Some(block(&now, window, selection))
     }
+}
+
+/// The time, which the agent would otherwise have to look up for every
+/// "in ten minutes" or "tonight" (Claude Code only tells it the date).
+pub fn clock() -> String {
+    chrono::Local::now().format("%a %Y-%m-%d %H:%M").to_string()
 }
 
 /// Formats the context block that follows the transcript.
 fn block(
+    now: &str,
     window: Option<(String, String)>,
     selection: Option<(String, usize, Duration)>,
-) -> Option<String> {
-    if window.is_none() && selection.is_none() {
-        return None;
-    }
-    let mut out = String::from("[Context]");
+) -> String {
+    let mut out = format!("[Context] Now: {now}.");
     if let Some((class, title)) = window {
         let title: String = title.chars().take(MAX_TITLE_CHARS).collect();
         out.push_str(&format!(" Focused window: {class} {title:?}."));
@@ -140,7 +144,7 @@ fn block(
             age.as_secs()
         ));
     }
-    Some(out)
+    out
 }
 
 fn is_private(class: &str) -> bool {
@@ -240,22 +244,27 @@ mod tests {
 
     #[test]
     fn blocks_name_the_window_and_quote_the_selection() {
-        assert_eq!(block(None, None), None);
+        let now = "Wed 2026-12-23 05:41";
         assert_eq!(
-            block(Some(("kitty".into(), "fish ~/x".into())), None).unwrap(),
-            "[Context] Focused window: kitty \"fish ~/x\"."
+            block(now, None, None),
+            "[Context] Now: Wed 2026-12-23 05:41."
+        );
+        assert_eq!(clock().len(), now.len());
+        assert_eq!(
+            block(now, Some(("kitty".into(), "fish ~/x".into())), None),
+            "[Context] Now: Wed 2026-12-23 05:41. Focused window: kitty \"fish ~/x\"."
         );
         let both = block(
+            now,
             Some(("firefox".into(), "Docs".into())),
             Some(("hello".into(), 5, Duration::from_secs(7))),
-        )
-        .unwrap();
+        );
         assert_eq!(
             both,
-            "[Context] Focused window: firefox \"Docs\".\n\
+            "[Context] Now: Wed 2026-12-23 05:41. Focused window: firefox \"Docs\".\n\
              Selected text (highlighted 7 s ago):\n\"\"\"\nhello\n\"\"\""
         );
-        let cut = block(None, Some(("ab".into(), 9000, Duration::from_secs(1)))).unwrap();
+        let cut = block(now, None, Some(("ab".into(), 9000, Duration::from_secs(1))));
         assert!(cut.contains("cut to the first 4000 of 9000 characters"));
     }
 

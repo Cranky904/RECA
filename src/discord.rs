@@ -9,6 +9,7 @@
 use crate::{
     agent::{Current, Origin},
     config::{self, Access},
+    context,
     friends::{Admission, Friends},
     transcribe::Transcriber,
     web,
@@ -406,7 +407,8 @@ impl Discord {
     }
 
     async fn admin_text(&self, name: &str, user: u64, message: &Message) -> Result<String> {
-        let mut parts = vec![format!("[Discord DM from {name}, user ID {user}]")];
+        let now = context::clock();
+        let mut parts = vec![format!("[Discord DM from {name}, user ID {user}, {now}]")];
         parts.extend(quoted(message));
         if !message.content.trim().is_empty() {
             parts.push(message.content.trim().to_owned());
