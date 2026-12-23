@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.33 — 2026-12-23
+
+### Fixed
+
+- Notification triggers see the whole text of a notification. It used to end at the first line that closes with a quotation mark.
+
 ## 2.9.32 — 2026-12-23
 
 ### Fixed

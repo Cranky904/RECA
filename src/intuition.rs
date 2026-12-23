@@ -1651,23 +1651,25 @@ impl NotifyParser {
         if !self.active {
             return None;
         }
-        if let Some(partial) = self.partial.as_mut() {
-            partial.push('\n');
-            partial.push_str(line);
-            if line.ends_with('"') {
-                let value = self.partial.take().unwrap_or_default();
-                self.args.push(unquote(&value));
+        let string = line.strip_prefix("   string ");
+        let number = line.strip_prefix("   uint32 ");
+        let next = string.is_some() || number.is_some() || line.starts_with("   array [");
+        match self.partial.take() {
+            // Quotes inside a text aren't marked, so a line that ends with
+            // one ends the text only if another argument follows.
+            Some(text) if next && text.len() > 1 && text.ends_with('"') => {
+                self.args.push(unquote(&text));
             }
-        } else if let Some(rest) = line.strip_prefix("   string \"") {
-            if rest.ends_with('"') {
-                self.args.push(unquote(&format!("\"{rest}")));
-            } else {
-                self.partial = Some(format!("\"{rest}"));
+            Some(text) => {
+                self.partial = Some(format!("{text}\n{line}"));
+                return None;
             }
-        } else if line.starts_with("   uint32 ") {
-            self.args
-                .push(line.trim().trim_start_matches("uint32 ").to_owned());
+            None => {}
         }
+        if let Some(number) = number {
+            self.args.push(number.trim().to_owned());
+        }
+        self.partial = string.map(str::to_owned);
         if self.args.len() >= 5 {
             self.active = false;
             let args = std::mem::take(&mut self.args);
@@ -2074,7 +2076,9 @@ mod tests {
             "   string \"\"",
             "   string \"phrolova\"",
             "   string \"two",
-            "lines\"",
+            "called \"lines\"",
+            "",
+            "and more\"",
             "   array [",
         ];
         let mut found = None;
@@ -2088,7 +2092,7 @@ mod tests {
             Some(Observed::Notification {
                 app: "vesktop".into(),
                 summary: "phrolova".into(),
-                body: "two\nlines".into()
+                body: "two\ncalled \"lines\"\n\nand more".into()
             })
         );
     }
