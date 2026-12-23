@@ -2,6 +2,13 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.11 — 2026-12-23
+
+### Fixed
+
+- A damaged data file (after a power cut or a full disk) no longer keeps RECA from starting, or triggers from working. It's put aside as `….broken`, and RECA's files are now safely on disk before they replace the old ones.
+- Long messages forwarded from other people on Discord are quoted in full in every part. The later parts of a split message used to lose the quote marks, so a stranger's words could look like RECA's own.
+
 ## 2.9.10 — 2026-12-23
 
 ### Changed

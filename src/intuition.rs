@@ -589,12 +589,7 @@ impl Intuition {
         fired: mpsc::UnboundedSender<String>,
     ) -> Result<Self> {
         let path = config::data_dir()?.join("triggers.json");
-        let triggers: Vec<Trigger> = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .with_context(|| format!("reading {}", path.display()))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
-        };
+        let triggers: Vec<Trigger> = config::read_json(&path)?;
         let (requests, receiver) = mpsc::unbounded_channel();
         if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
             tokio::spawn(watch_windows(requests.clone()));

@@ -3,7 +3,7 @@
 //! (by hand or by the agent's settings tools) apply without a restart.
 
 use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use std::{
     collections::BTreeMap,
     io::Write,
@@ -603,9 +603,41 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
             .and_then(|name| name.to_str())
             .unwrap_or("reca")
     ));
-    std::fs::write(&temporary, bytes)
+    // On disk before it replaces the old file: after a power cut, some file
+    // systems otherwise leave an empty one.
+    std::fs::File::create(&temporary)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_data()
+        })
         .with_context(|| format!("writing {}", temporary.display()))?;
     std::fs::rename(&temporary, path).with_context(|| format!("replacing {}", path.display()))
+}
+
+/// Reads one of RECA's own JSON files; a missing one is empty. A damaged one
+/// is put aside (`….broken`) rather than keeping RECA from starting.
+pub fn read_json<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            let mut aside = path.as_os_str().to_owned();
+            aside.push(".broken");
+            let aside = PathBuf::from(aside);
+            std::fs::rename(path, &aside)
+                .with_context(|| format!("putting aside {}", path.display()))?;
+            eprintln!(
+                "reca: {} is damaged ({error}); starting without it (kept as {})",
+                path.display(),
+                aside.display()
+            );
+            Ok(T::default())
+        }
+    }
 }
 
 pub fn modified(path: &Path) -> Option<SystemTime> {
@@ -757,6 +789,21 @@ mod tests {
         assert_eq!(undeleted(odd.clone()), odd);
         std::fs::remove_file(odd).unwrap();
         assert!(executable().unwrap().exists());
+    }
+
+    #[test]
+    fn damaged_files_are_put_aside() {
+        let path = std::env::temp_dir().join(format!("reca-json-{}", std::process::id()));
+        let read = || read_json::<Vec<u32>>(&path).unwrap();
+        assert!(read().is_empty());
+        write_atomic(&path, b"[1, 2]").unwrap();
+        assert_eq!(read(), [1, 2]);
+        // As a power cut can leave it.
+        std::fs::write(&path, "").unwrap();
+        assert!(read().is_empty());
+        let aside = PathBuf::from(format!("{}.broken", path.display()));
+        assert!(!path.exists() && aside.exists());
+        std::fs::remove_file(aside).unwrap();
     }
 
     #[test]

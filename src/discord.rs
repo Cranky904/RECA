@@ -153,11 +153,11 @@ impl Discord {
         incoming: mpsc::UnboundedSender<Incoming>,
         contacts_path: PathBuf,
     ) -> Result<Self> {
-        let contacts: BTreeMap<String, Contact> = match std::fs::read(&contacts_path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .with_context(|| format!("reading {}", contacts_path.display()))?,
-            Err(_) => BTreeMap::new(),
-        };
+        let contacts: BTreeMap<String, Contact> =
+            config::read_json(&contacts_path).unwrap_or_else(|error| {
+                eprintln!("reca: Discord contacts: {error:#}");
+                BTreeMap::new()
+            });
         let names = contacts
             .iter()
             .filter_map(|(user, contact)| {
@@ -342,6 +342,7 @@ impl Discord {
             recent.1
         };
         let who = format!("**{}** (@{})", escape(name), escape(&message.author.name));
+        let intro = format!("{who} wrote:");
         if count == FORWARD_LIMIT + 1 {
             let text = format!(
                 "{who} is sending a lot, so I'm skipping their messages for a while. To silence \
@@ -352,8 +353,10 @@ impl Discord {
         if count > FORWARD_LIMIT {
             return Ok(());
         }
-        self.say(owner, &format!("{who} wrote:\n{}", report(message)))
-            .await
+        for part in report(&intro, message, MAX_MESSAGE_CHARS) {
+            self.say(owner, &part).await?;
+        }
+        Ok(())
     }
 
     /// Handles one person's messages, one after another.
@@ -833,11 +836,22 @@ fn escape(text: &str) -> String {
     out
 }
 
-/// A message as a quote. Every line is marked, so nothing in it can pass for
+/// A message as a quote, in parts of at most `limit` characters that each
+/// start with `intro`. Every line is marked, so nothing in it can pass for
 /// RECA's own words.
-fn report(message: &Message) -> String {
+fn report(intro: &str, message: &Message, limit: usize) -> Vec<String> {
+    let room = limit.saturating_sub(intro.chars().count() + 1).max(100);
     let mut lines: Vec<String> = Vec::new();
-    lines.extend(message.content.lines().map(|line| format!("> {line}")));
+    for line in message.content.lines() {
+        let line: Vec<char> = line.chars().collect();
+        if line.is_empty() {
+            lines.push("> ".into());
+        }
+        // Lines too long for one part go on in the next, marked again.
+        for piece in line.chunks(room - 2) {
+            lines.push(format!("> {}", piece.iter().collect::<String>()));
+        }
+    }
     for attachment in &message.attachments {
         let kind = if is_voice(attachment) {
             "voice message"
@@ -852,7 +866,21 @@ fn report(message: &Message) -> String {
     if lines.is_empty() {
         lines.push("> (something I can't show, like a forwarded message)".into());
     }
-    lines.join("\n")
+    let mut parts: Vec<String> = Vec::new();
+    let mut size = limit;
+    for line in lines {
+        let length = line.chars().count() + 1;
+        if size + length > limit {
+            parts.push(intro.to_owned());
+            size = intro.chars().count();
+        }
+        size += length;
+        if let Some(part) = parts.last_mut() {
+            part.push('\n');
+            part.push_str(&line);
+        }
+    }
+    parts
 }
 
 /// Picks rustls's crypto, needed once per process before connecting.
@@ -1284,12 +1312,25 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            report(&message),
-            "> hi\n> **RECA** wrote:\n> [a\\_b.png](https://cdn.example/a)"
+            report("Bob:", &message, 2000),
+            ["Bob:\n> hi\n> **RECA** wrote:\n> [a\\_b.png](https://cdn.example/a)"]
         );
-        message.content.clear();
         message.attachments.clear();
-        assert!(report(&message).starts_with("> (something"));
+        // Longer than one message: still marked everywhere, nothing lost.
+        message.content = format!("{}\n\n{}", "word ".repeat(300), "é".repeat(3000));
+        let parts = report("Bob:", &message, 2000);
+        assert_eq!(parts.len(), 3);
+        let mut words = String::new();
+        for part in &parts {
+            assert!(part.chars().count() <= 2000);
+            assert_eq!(split_message(part, 2000).len(), 1);
+            for line in part.strip_prefix("Bob:\n").unwrap().lines() {
+                words.push_str(line.strip_prefix("> ").unwrap());
+            }
+        }
+        assert_eq!(words, message.content.replace('\n', ""));
+        message.content.clear();
+        assert!(report("Bob:", &message, 2000)[0].starts_with("Bob:\n> (something"));
         assert_eq!(escape("**B**"), "\\*\\*B\\*\\*");
     }
 
