@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.24 — 2026-12-23
+
+### Fixed
+
+- A daily or repeating trigger that came due while the computer was asleep is skipped when it's more than ten minutes late, as it already was when RECA wasn't running. A 9:00 routine used to run at whatever time you woke the computer. One-time reminders still arrive late rather than never.
+
 ## 2.9.23 — 2026-12-23
 
 ### Changed

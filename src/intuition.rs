@@ -34,6 +34,8 @@ pub const DISABLED: &str = "Intuition is disabled in RECA's settings ([intuition
 const MIN_EVERY_MINUTES: u64 = 5;
 const MAX_EVERY_MINUTES: u64 = 366 * 24 * 60;
 const MAX_TRIGGERS: usize = 50;
+/// A repeat missed by more than this many seconds isn't worth firing late.
+const MAX_LATE: i64 = 10 * 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -309,6 +311,11 @@ fn matches(pattern: &Option<String>, value: &str) -> bool {
 }
 
 impl Trigger {
+    /// Set for one moment, so it fires however late RECA gets to it.
+    fn is_reminder(&self) -> bool {
+        matches!(&self.when, When::Time { at: Some(_), .. })
+    }
+
     fn accepts(&self, observed: &Observed) -> bool {
         match (&self.when, observed) {
             (
@@ -731,12 +738,10 @@ impl Engine {
             let Some(next) = trigger.next_at else {
                 continue;
             };
-            if next > now_local.timestamp() {
+            if trigger.is_reminder() {
                 continue;
             }
-            let is_once_moment = matches!(&trigger.when, When::Time { at: Some(_), .. });
-            if !is_once_moment && now_local.timestamp() - next > 10 * 60 {
-                // A missed repeat isn't worth firing late; move on.
+            if now_local.timestamp() - next > MAX_LATE {
                 trigger.next_at = next_time(&trigger.when, now_local, trigger.created_at)
                     .ok()
                     .flatten();
@@ -939,18 +944,25 @@ impl Engine {
             let late = now - next;
             let detail = match Local.timestamp_opt(next, 0).single() {
                 Some(at) if late > 120 => format!(
-                    "it is now {}; it was due at {} (RECA wasn't running then)",
+                    "it is now {}; it was due at {} (RECA wasn't running then, or the computer slept)",
                     Local::now().format("%H:%M"),
                     at.format("%a %H:%M")
                 ),
                 _ => format!("it is now {}", Local::now().format("%a %Y-%m-%d %H:%M")),
             };
             // Schedule the next occurrence before firing (once-triggers are removed).
-            if let Some(trigger) = self.triggers.iter_mut().find(|t| t.id == id) {
-                trigger.next_at = next_time(&trigger.when, Local::now(), trigger.created_at)
-                    .ok()
-                    .flatten()
-                    .filter(|_| !matches!(&trigger.when, When::Time { at: Some(_), .. }));
+            let Some(trigger) = self.triggers.iter_mut().find(|t| t.id == id) else {
+                continue;
+            };
+            let reminder = trigger.is_reminder();
+            trigger.next_at = next_time(&trigger.when, Local::now(), trigger.created_at)
+                .ok()
+                .flatten()
+                .filter(|_| !reminder);
+            if !reminder && late > MAX_LATE {
+                // The computer slept through it.
+                self.save();
+                continue;
             }
             self.fire(&id, detail);
         }
@@ -972,7 +984,7 @@ impl Engine {
             self.recent.pop_front();
         }
         // A reminder fires only once, so noisy triggers can't use up its turn.
-        let reminder = matches!(&trigger.when, When::Time { at: Some(_), .. });
+        let reminder = trigger.is_reminder();
         if !reminder && self.recent.len() >= self.settings.max_per_hour as usize {
             eprintln!(
                 "reca: Intuition skipped {:?}: hourly limit reached",
@@ -1861,6 +1873,42 @@ mod tests {
                 .contains("late.txt was created.")
         );
         std::fs::remove_dir_all(folder).unwrap();
+        let _ = std::fs::remove_file(&engine.path);
+    }
+
+    #[test]
+    fn repeats_the_computer_slept_through_are_skipped() {
+        let every = When::Time {
+            at: None,
+            daily: None,
+            days: Vec::new(),
+            every_minutes: Some(30),
+        };
+        let at = When::Time {
+            at: Some("2026-01-01T06:00".into()),
+            daily: None,
+            days: Vec::new(),
+            every_minutes: None,
+        };
+        let due = |id: &str, when: &When, ago: i64| Trigger {
+            id: id.into(),
+            name: id.into(),
+            next_at: Some(now() - ago),
+            once: matches!(when, When::Time { at: Some(_), .. }),
+            ..trigger(when.clone())
+        };
+        let (mut engine, mut messages) = engine(vec![
+            due("on time", &every, 1),
+            due("slept through", &every, 3 * 3600),
+            due("reminder", &at, 3 * 3600),
+        ]);
+        engine.check_time();
+        assert!(messages.try_recv().unwrap().contains("\"on time\""));
+        assert!(messages.try_recv().unwrap().contains("\"reminder\""));
+        assert!(messages.try_recv().is_err());
+        // Both repeats go on from here; the reminder is done.
+        assert_eq!(engine.triggers.len(), 2);
+        assert!(engine.triggers.iter().all(|t| t.next_at > Some(now())));
         let _ = std::fs::remove_file(&engine.path);
     }
 
