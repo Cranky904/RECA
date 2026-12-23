@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.46 — 2026-12-23
+
+### Fixed
+
+- Saving `config.toml` in an editor no longer makes RECA switch to the default settings for a moment. Editors empty the file before they write it, and when RECA looked just then, it changed the hotkey and the popup, restarted Claude Code and loaded another speech model, then did it all again to go back. Changes now apply within a second.
+
 ## 2.9.45 — 2026-12-23
 
 ### Fixed

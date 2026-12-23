@@ -320,7 +320,7 @@ impl Manager {
         let limit = self.config.new_session_after_idle_minutes;
         limit > 0
             && self.state.session_id.is_some()
-            && now().saturating_sub(self.state.last_activity) > limit * 60
+            && now().saturating_sub(self.state.last_activity) > limit.saturating_mul(60)
     }
 
     /// Whether the next request should start a new conversation instead of

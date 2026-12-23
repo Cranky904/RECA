@@ -664,6 +664,35 @@ pub fn modified(path: &Path) -> Option<SystemTime> {
         .ok()
 }
 
+/// Tells when a file has changed and the change is complete. Editors empty or
+/// replace a file and then write it, and what's there in between is no more
+/// than the defaults.
+pub struct Watched {
+    used: Option<SystemTime>,
+    seen: Option<SystemTime>,
+}
+
+impl Watched {
+    pub fn new(modified: Option<SystemTime>) -> Self {
+        Self {
+            used: modified,
+            seen: modified,
+        }
+    }
+
+    /// Called every now and then with when the file was modified (`None` while
+    /// it's missing). True once a new state has lasted from one call to the
+    /// next.
+    pub fn changed(&mut self, modified: Option<SystemTime>) -> bool {
+        let settled = std::mem::replace(&mut self.seen, modified) == modified;
+        let changed = settled && modified != self.used;
+        if changed {
+            self.used = modified;
+        }
+        changed
+    }
+}
+
 /// The commented default configuration, written on first start so the file
 /// is easy to discover and edit.
 pub const DEFAULT_FILE: &str = r##"# RECA configuration. Every setting is optional; these are the defaults.
@@ -794,6 +823,24 @@ mod tests {
         expected.computer.cursor_theme = "Bibata-Modern-Classic".into();
         expected.computer.cursor_size = 24;
         assert_eq!(parsed, expected);
+    }
+
+    #[test]
+    fn half_saved_settings_are_left_alone() {
+        let at = |second| Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(second));
+        let mut file = Watched::new(at(1));
+        // Emptied, then written: once, when it's done.
+        let calls = [at(1), at(2), at(3), at(3), at(3)].map(|time| file.changed(time));
+        assert_eq!(calls, [false, false, false, true, false]);
+        // Replaced by another file.
+        let calls = [None, at(4), at(4)].map(|time| file.changed(time));
+        assert_eq!(calls, [false, false, true]);
+        // Deleted for good, which means the defaults.
+        let calls = [None, None, None].map(|time| file.changed(time));
+        assert_eq!(calls, [false, true, false]);
+        // Back to what is used already.
+        let calls = [at(5), None, None].map(|time| file.changed(time));
+        assert_eq!(calls, [false, false, false]);
     }
 
     #[test]

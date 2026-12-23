@@ -268,7 +268,7 @@ pub async fn run() -> Result<()> {
         daemon.show_notice("Speech model missing: run `reca download-models`".into());
     }
 
-    let mut config_modified = config::modified(&config_path);
+    let mut settings_file = config::Watched::new(config::modified(&config_path));
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     eprintln!(
@@ -297,9 +297,7 @@ pub async fn run() -> Result<()> {
             _ = tick.tick() => {
                 daemon.expire();
                 daemon.watch_computer().await;
-                let modified = config::modified(&config_path);
-                if modified != config_modified {
-                    config_modified = modified;
+                if settings_file.changed(config::modified(&config_path)) {
                     daemon.reload();
                 }
                 daemon.discord.sync_token();

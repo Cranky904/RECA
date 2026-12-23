@@ -133,7 +133,7 @@ impl Friends {
         let token = config::read_secret(config::FRIENDS_TOKEN)
             .context("friends' chats need a Claude token first: run `reca friends-token`")?;
         let _slot = self.running.acquire().await?;
-        let idle = config.new_session_after_idle_minutes * 60;
+        let idle = config.new_session_after_idle_minutes.saturating_mul(60);
         let session = self.update(user, |friend| {
             if idle > 0 && now().saturating_sub(friend.last_activity) > idle {
                 friend.session = None;
