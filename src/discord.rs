@@ -1138,7 +1138,11 @@ fn split_message(text: &str, limit: usize) -> Vec<String> {
             .find(|at| *at > half)
             .unwrap_or(window.len());
         let mut part = window[..cut].trim_end().to_owned();
-        let mut next = rest[cut..].trim_start_matches([' ', '\n']).to_owned();
+        // A new line keeps its indentation, which code needs.
+        let mut next = match rest[cut..].strip_prefix('\n') {
+            Some(line) => line.trim_start_matches('\n').to_owned(),
+            None => rest[cut..].trim_start_matches(' ').to_owned(),
+        };
         let fences: Vec<&str> = part
             .lines()
             .filter(|line| line.trim_start().starts_with(FENCE))
@@ -1222,6 +1226,14 @@ mod tests {
             assert_eq!(part.matches("```").count() % 2, 0, "{part}");
         }
         assert!(parts[1].starts_with("```rust\nlet x"));
+        // Every line keeps its indentation, also the first after a cut.
+        let text = format!("```py\n{}```", "    pass\n".repeat(600));
+        let lines: Vec<String> = split_message(&text, 2000)
+            .iter()
+            .flat_map(|part| part.lines().map(str::to_owned).collect::<Vec<_>>())
+            .filter(|line| !line.starts_with("```"))
+            .collect();
+        assert_eq!(lines, vec!["    pass"; 600]);
     }
 
     /// Runs in the Nix shell, whose ffmpeg RECA is built with.

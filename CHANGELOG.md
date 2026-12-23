@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.38 — 2026-12-23
+
+### Fixed
+
+- Code that's too long for one Discord message keeps its indentation where it's split. The first line of each further part lost it.
+
 ## 2.9.37 — 2026-12-23
 
 ### Changed
