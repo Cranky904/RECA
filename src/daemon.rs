@@ -322,10 +322,15 @@ pub async fn run() -> Result<()> {
     daemon.recorder.cancel();
     daemon.release_computer().await;
     daemon.popup.show(View::hidden());
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    if let Some(transcriber) = &daemon.transcriber {
-        transcriber.stop().await;
-    }
+    tokio::join!(
+        tokio::time::sleep(Duration::from_millis(100)),
+        daemon.agent.stop(),
+        async {
+            if let Some(transcriber) = &daemon.transcriber {
+                transcriber.stop().await;
+            }
+        }
+    );
     Ok(())
 }
 

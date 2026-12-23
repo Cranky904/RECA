@@ -168,6 +168,19 @@ async fn focused_class() -> String {
         .unwrap_or_default()
 }
 
+/// Has the kernel end a helper when RECA dies without getting to it. Ones that
+/// only wait for something to happen would otherwise never notice.
+pub fn end_with_reca(command: &mut Command) -> &mut Command {
+    unsafe {
+        command.pre_exec(
+            || match libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            },
+        )
+    }
+}
+
 /// Records when the primary selection last changed, for as long as RECA
 /// runs. wl-paste runs `echo` on every change, so each output line is one.
 /// A selection made in a password manager stays private even after the
@@ -176,7 +189,7 @@ async fn watch(selected: Arc<Mutex<Option<Selected>>>) {
     let mut failures = 0u32;
     loop {
         let started = Instant::now();
-        let child = Command::new("wl-paste")
+        let child = end_with_reca(&mut Command::new("wl-paste"))
             .args(["--primary", "--watch", "echo"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -244,6 +257,34 @@ mod tests {
         );
         let cut = block(None, Some(("ab".into(), 9000, Duration::from_secs(1)))).unwrap();
         assert!(cut.contains("cut to the first 4000 of 9000 characters"));
+    }
+
+    #[tokio::test]
+    async fn helpers_dont_outlive_reca() {
+        // The thread that starts the helper stands in for RECA.
+        let mut child = std::thread::spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let mut command = Command::new("sleep");
+                end_with_reca(command.arg("30")).spawn().unwrap()
+            })
+        })
+        .join()
+        .unwrap();
+        let pid = child.id().unwrap() as i32;
+        for _ in 0..100 {
+            // Gone, or only waiting to be collected.
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
+            if stat.is_err() || stat.is_ok_and(|stat| stat.contains(") Z ")) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let _ = child.start_kill();
+        panic!("the helper is still there");
     }
 
     #[test]

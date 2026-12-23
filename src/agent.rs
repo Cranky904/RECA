@@ -25,7 +25,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, Command},
-    sync::mpsc,
+    sync::{mpsc, oneshot},
 };
 
 const PERSONA: &str = include_str!("persona.md");
@@ -79,6 +79,8 @@ enum Request {
     /// Requests from one place, or all of them.
     Cancel(Option<Origin>),
     Reload(AgentConfig),
+    /// Shut Claude Code down and say when that's done.
+    Stop(oneshot::Sender<()>),
 }
 
 #[derive(Clone)]
@@ -130,6 +132,15 @@ impl Agent {
 
     pub fn reload(&self, config: AgentConfig) {
         let _ = self.commands.send(Request::Reload(config));
+    }
+
+    /// Ends Claude Code before RECA exits. Merely killed, it would leave the
+    /// commands it runs in the background behind.
+    pub async fn stop(&self) {
+        let (stopped, done) = oneshot::channel();
+        if self.commands.send(Request::Stop(stopped)).is_ok() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), done).await;
+        }
     }
 }
 
@@ -286,6 +297,11 @@ impl Manager {
                         Request::Send(origin, text) => self.send(origin, text, &output_tx).await,
                         Request::Cancel(origin) => self.cancel(origin, &output_tx).await,
                         Request::Reload(config) => self.reload(config, &output_tx).await,
+                        Request::Stop(stopped) => {
+                            self.stop().await;
+                            let _ = stopped.send(());
+                            return;
+                        }
                     }
                 }
                 Some(line) = output.recv() => self.output(line, &output_tx).await,
@@ -1317,6 +1333,34 @@ while read -r line; do echo "{\"type\":\"echo\",\"got\":$line}"; done"#,
         assert!(received.try_recv().is_err(), "nobody hears of it");
         manager.stop().await;
         let _ = std::fs::remove_file(claude);
+    }
+
+    #[tokio::test]
+    async fn claude_code_can_clean_up_before_reca_exits() {
+        let file = std::env::temp_dir().join(format!("reca-cleaned-up-{}", std::process::id()));
+        let claude = fake_claude(
+            "stop",
+            &format!(
+                "trap 'echo done > {0}; exit' TERM\necho ready > {0}\nwhile :; do sleep 0.05; done",
+                file.display()
+            ),
+        );
+        let (manager, _received) = manager(claude.to_str().unwrap());
+        let (commands, receiver) = mpsc::unbounded_channel();
+        let agent = Agent { commands };
+        tokio::spawn(manager.run(receiver));
+        let said = || std::fs::read_to_string(&file).unwrap_or_default();
+        for _ in 0..100 {
+            if said() == "ready\n" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        agent.stop().await;
+        assert_eq!(said(), "done\n");
+        // Nobody left to stop.
+        agent.stop().await;
+        let _ = (std::fs::remove_file(claude), std::fs::remove_file(file));
     }
 
     #[tokio::test]

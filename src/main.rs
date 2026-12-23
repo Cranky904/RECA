@@ -271,10 +271,11 @@ fn read_hidden(prompt: &str) -> Result<String> {
     Ok(secret.to_owned())
 }
 
-fn install_service() -> Result<()> {
-    let exe = config::executable()?;
-    let path = std::env::var("PATH").unwrap_or_default();
-    let unit = format!(
+/// Programs RECA opens for the user belong to its service, too. They stay
+/// open when RECA stops or restarts (`KillMode`), and one that runs out of
+/// memory doesn't take RECA along (`OOMPolicy`).
+fn service_unit(exe: &std::path::Path, path: &str) -> String {
+    format!(
         "[Unit]\n\
          Description=RECA voice assistant\n\
          PartOf=graphical-session.target\n\
@@ -284,12 +285,19 @@ fn install_service() -> Result<()> {
          ExecStart={exe}\n\
          Restart=on-failure\n\
          RestartSec=3\n\
+         KillMode=process\n\
+         OOMPolicy=continue\n\
          Environment=PATH={path}\n\
          \n\
          [Install]\n\
          WantedBy=graphical-session.target\n",
         exe = exe.display(),
-    );
+    )
+}
+
+fn install_service() -> Result<()> {
+    let path = std::env::var("PATH").unwrap_or_default();
+    let unit = service_unit(&config::executable()?, &path);
     let dir = dirs::config_dir()
         .context("no user config directory")?
         .join("systemd/user");

@@ -2,6 +2,14 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.44 — 2026-12-23
+
+### Fixed
+
+- Programs RECA opened for you stay open when its service stops or restarts. systemd closed them all along with it, and it stopped RECA altogether when one of them ran out of memory. Run `reca install-service` again once to get this.
+- `reca quit` ends Claude Code properly, so commands it was running in the background don't stay behind.
+- Small helper programs no longer stay behind when RECA crashes.
+
 ## 2.9.43 — 2026-12-23
 
 ### Fixed

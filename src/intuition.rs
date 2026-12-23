@@ -11,6 +11,7 @@
 use crate::{
     approval::parent_of,
     config::{self, expand_home},
+    context,
     input::hyprland_request,
     media, screenshot, windows,
 };
@@ -1648,7 +1649,7 @@ impl Windows {
 
 /// Watches desktop notifications with dbus-monitor.
 fn watch_notifications(requests: mpsc::UnboundedSender<Request>) -> Result<Child> {
-    let mut child = Command::new("dbus-monitor")
+    let mut child = context::end_with_reca(&mut Command::new("dbus-monitor"))
         .args([
             "--session",
             "type='method_call',interface='org.freedesktop.Notifications',member='Notify'",
