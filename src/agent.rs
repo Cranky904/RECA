@@ -441,16 +441,18 @@ impl Manager {
             self.report_busy();
             return;
         }
-        // Killing and resuming is deterministic, unlike interrupting a turn
-        // that may have more queued messages behind it.
-        self.stop().await;
-        let _ = self.events.send(Event::Stopped);
+        // Nothing comes of it any more, so say that before Claude Code has
+        // shut down, which takes it half a second or more.
         self.pending.clear();
         self.reply = None;
         self.restart_after_turn = false;
         self.clear_tools();
-        self.set_origin(Origin::Desktop);
         self.report_busy();
+        // Killing and resuming is deterministic, unlike interrupting a turn
+        // that may have more queued messages behind it.
+        self.stop().await;
+        let _ = self.events.send(Event::Stopped);
+        self.set_origin(Origin::Desktop);
         if let Err(error) = self.ensure_running(output) {
             eprintln!("reca: {error:#}");
         }
@@ -1131,6 +1133,14 @@ mod tests {
         assert_eq!(
             received.try_recv(),
             Ok(Event::Cancelled(Origin::Discord(7)))
+        );
+        // The popup doesn't wait for Claude Code to shut down.
+        assert_eq!(
+            received.try_recv(),
+            Ok(Event::Busy {
+                any: false,
+                here: false
+            })
         );
         // Only that ends what Claude Code was doing on the computer.
         assert_eq!(received.try_recv(), Ok(Event::Stopped));

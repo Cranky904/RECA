@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.22 — 2026-12-23
+
+### Changed
+
+- Cancelling a task takes the spark off the screen right away. It used to stay until Claude Code had shut down, half a second to two seconds later.
+
 ## 2.9.21 — 2026-12-23
 
 ### Fixed
