@@ -195,6 +195,8 @@ impl Score {
             let drums = track["drums"].as_bool().unwrap_or(false);
             let program = match &track["instrument"] {
                 serde_json::Value::Null => 0,
+                // "drums", "standard kit": the notes name the drums.
+                serde_json::Value::String(name) if drums => instrument(name).unwrap_or(0),
                 serde_json::Value::Number(number) => number
                     .as_u64()
                     .filter(|n| *n < 128)
@@ -685,6 +687,9 @@ mod tests {
         assert!(
             Score::parse(&json!({"tracks": [{"instrument": "kazoo", "notes": "C4"}]})).is_err()
         );
+        let kit =
+            json!({"tracks": [{"instrument": "standard_kit", "drums": true, "notes": "kick"}]});
+        assert_eq!(Score::parse(&kit).unwrap().tracks[0].program, 0);
         assert!(Score::parse(&json!({"tracks": []})).is_err());
         assert_eq!(instrument("String Ensemble 1"), Some(48));
         assert_eq!(instrument("gunshot"), Some(127));

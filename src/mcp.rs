@@ -687,7 +687,10 @@ async fn mouse_tool(arguments: &Value) -> Result<Value> {
         .lock()
         .ok()
         .and_then(|last| last.as_ref().map(|(mapping, _)| *mapping));
-    for (x, y) in [("x", "y"), ("to_x", "to_y")] {
+    // Only a drag goes anywhere else.
+    let drag = arguments["action"].as_str() == Some("drag");
+    let points = [("x", "y"), ("to_x", "to_y")];
+    for (x, y) in points.into_iter().take(if drag { 2 } else { 1 }) {
         let (Some(px), Some(py)) = (arguments[x].as_f64(), arguments[y].as_f64()) else {
             if arguments[x].is_null() != arguments[y].is_null() {
                 bail!("{x} and {y} must be given together");

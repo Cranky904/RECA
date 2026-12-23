@@ -2,6 +2,13 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.31 — 2026-12-23
+
+### Fixed
+
+- Music with a drum track that also names its instrument ("drums", "standard kit") plays instead of failing.
+- A click isn't refused because of a leftover drag target.
+
 ## 2.9.30 — 2026-12-23
 
 ### Fixed
