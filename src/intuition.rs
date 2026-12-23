@@ -889,17 +889,38 @@ impl Engine {
     }
 
     fn observe(&mut self, observed: Observed) {
-        if observed.is_ours() || !self.settings.enabled {
+        self.observe_together(&[observed]);
+    }
+
+    /// Things that happened at the same time wake the agent once per trigger:
+    /// a program that starts ten helpers, or an archive unpacked into a
+    /// watched folder.
+    fn observe_together(&mut self, observed: &[Observed]) {
+        const NAMED: usize = 10;
+        if !self.settings.enabled {
             return;
         }
-        let ids: Vec<String> = self
+        let firing: Vec<(String, String)> = self
             .triggers
             .iter()
-            .filter(|trigger| trigger.accepts(&observed))
-            .map(|trigger| trigger.id.clone())
+            .filter_map(|trigger| {
+                let mut accepted = observed
+                    .iter()
+                    .filter(|observed| !observed.is_ours() && trigger.accepts(observed));
+                let mut named: Vec<String> = accepted
+                    .by_ref()
+                    .take(NAMED)
+                    .map(Observed::describe)
+                    .collect();
+                let more = accepted.count();
+                if more > 0 {
+                    named.push(format!("and {more} more like that at the same time"));
+                }
+                (!named.is_empty()).then(|| (trigger.id.clone(), named.join("; ")))
+            })
             .collect();
-        for id in ids {
-            self.fire(&id, observed.describe());
+        for (id, detail) in firing {
+            self.fire(&id, detail);
         }
     }
 
@@ -1009,9 +1030,11 @@ impl Engine {
                 });
             }
         }
-        for event in events {
-            self.observe(event);
-        }
+        events.sort_by_key(|event| match event {
+            Observed::Process { pid, .. } => *pid,
+            _ => 0,
+        });
+        self.observe_together(&events);
     }
 
     fn poll_files(&mut self) {
@@ -1047,15 +1070,17 @@ impl Engine {
                     events.push((FileEvent::Deleted, file.clone()));
                 }
             }
-            for (event, file) in events {
-                if wanted == FileEvent::Any || wanted == event {
-                    self.observe(Observed::File {
-                        trigger: id.clone(),
-                        event,
-                        path: file.display().to_string(),
-                    });
-                }
-            }
+            events.sort_by(|(_, a), (_, b)| a.cmp(b));
+            let events: Vec<Observed> = events
+                .into_iter()
+                .filter(|(event, _)| wanted == FileEvent::Any || wanted == *event)
+                .map(|(event, file)| Observed::File {
+                    trigger: id.clone(),
+                    event,
+                    path: file.display().to_string(),
+                })
+                .collect();
+            self.observe_together(&events);
         }
     }
 
@@ -1783,6 +1808,60 @@ mod tests {
         engine.fire("t1", "too soon".into());
         assert_eq!(count(), 0);
         let _ = std::fs::remove_file(path);
+    }
+
+    fn engine(triggers: Vec<Trigger>) -> (Engine, mpsc::UnboundedReceiver<String>) {
+        let (fired, messages) = mpsc::unbounded_channel();
+        let (requests, _) = mpsc::unbounded_channel();
+        static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("reca-engine-{}-{count}", std::process::id());
+        let engine = Engine {
+            path: std::env::temp_dir().join(name),
+            triggers,
+            settings: config::Intuition::default(),
+            fired,
+            requests,
+            recent: VecDeque::new(),
+            processes: None,
+            files: HashMap::new(),
+            notifications: NotificationWatch::default(),
+            screens: HashMap::new(),
+        };
+        (engine, messages)
+    }
+
+    #[test]
+    fn a_burst_of_files_fires_once() {
+        let folder = std::env::temp_dir().join(format!("reca-burst-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut watch = trigger(When::File {
+            path: folder.display().to_string(),
+            event: FileEvent::Created,
+        });
+        watch.cooldown_seconds = 0;
+        let (mut engine, mut messages) = engine(vec![watch]);
+        engine.poll_files();
+        for index in 10..35 {
+            std::fs::write(folder.join(format!("{index}.txt")), "x").unwrap();
+        }
+        engine.poll_files();
+        let message = messages.try_recv().unwrap();
+        assert!(message.contains("10.txt was created; ") && message.contains("19.txt"));
+        assert!(!message.contains("20.txt") && message.contains("and 15 more"));
+        assert!(messages.try_recv().is_err());
+        assert_eq!((engine.recent.len(), engine.triggers[0].fire_count), (1, 1));
+        // The next one is news again.
+        std::fs::write(folder.join("late.txt"), "x").unwrap();
+        engine.poll_files();
+        assert!(
+            messages
+                .try_recv()
+                .unwrap()
+                .contains("late.txt was created.")
+        );
+        std::fs::remove_dir_all(folder).unwrap();
+        let _ = std::fs::remove_file(&engine.path);
     }
 
     #[test]

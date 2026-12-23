@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.23 — 2026-12-23
+
+### Changed
+
+- When many things a trigger waits for happen at the same moment, it fires once and names them together. Starting a program with a dozen processes, or unpacking an archive into a watched folder, used to wake Claude separately for each one until the hourly cap.
+
 ## 2.9.22 — 2026-12-23
 
 ### Changed
