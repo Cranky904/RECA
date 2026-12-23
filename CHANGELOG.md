@@ -2,6 +2,13 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.59 — 2026-12-23
+
+### Fixed
+
+- "What did I copy?" gives RECA the text when a program offers both a picture and text, as spreadsheets do. It got the picture, which costs more and is harder to read. Copied pictures stay pictures.
+- Text copied from a web page is read as plain text also when the page's code is offered first.
+
 ## 2.9.58 — 2026-12-23
 
 ### Fixed

@@ -71,6 +71,24 @@ fn image_type(types: &[String]) -> Option<&String> {
         .find_map(|wanted| types.iter().find(|t| t == wanted))
 }
 
+fn text_type(types: &[String]) -> Option<&String> {
+    let starts = |start: &str| types.iter().find(|t| t.starts_with(start));
+    let is = |name: &str| types.iter().find(|t| t.as_str() == name);
+    starts("text/plain;charset=utf-8")
+        .or_else(|| is("text/uri-list"))
+        .or_else(|| is("text/plain"))
+        .or_else(|| starts("text/"))
+        .or_else(|| is("UTF8_STRING"))
+}
+
+/// Whether there's nothing in a text but a link or a path.
+fn is_address(text: &str) -> bool {
+    let text = text.trim();
+    text.is_empty()
+        || !text.contains(char::is_whitespace)
+            && (text.contains("://") || text.starts_with(['/', '~']) || text.starts_with("data:"))
+}
+
 pub async fn get(max_chars: usize) -> Result<Contents> {
     let types = types().await?;
     if types.is_empty() {
@@ -79,28 +97,35 @@ pub async fn get(max_chars: usize) -> Result<Contents> {
     if is_secret(&types) {
         return Ok(Contents::Secret);
     }
-    if let Some(mime) = image_type(&types) {
+    let image = image_type(&types);
+    let read_image = async |mime: &String| {
         let bytes = paste(&["--no-newline", "--type", mime]).await?;
-        return Ok(Contents::Image {
+        anyhow::Ok(Contents::Image {
             mime: mime.clone(),
             bytes,
-        });
+        })
+    };
+    let text_type = text_type(&types);
+    if let Some(mime) = image
+        && !text_type.is_some_and(|text| text.starts_with("text/plain"))
+    {
+        return read_image(mime).await;
     }
-    let text_type = types
-        .iter()
-        .find(|t| t.starts_with("text/plain;charset=utf-8"))
-        .or_else(|| types.iter().find(|t| t.as_str() == "text/uri-list"))
-        .or_else(|| types.iter().find(|t| t.starts_with("text/")))
-        .or_else(|| types.iter().find(|t| t.as_str() == "UTF8_STRING"))
-        .cloned();
     let Some(text_type) = text_type else {
         bail!(
             "the clipboard holds no text or image (types: {})",
             types.join(", ")
         );
     };
-    let bytes = paste(&["--no-newline", "--type", &text_type]).await?;
+    let bytes = paste(&["--no-newline", "--type", text_type]).await?;
     let text = String::from_utf8_lossy(&bytes);
+    // Spreadsheets offer a picture of the cells as well; the words say more.
+    // Browsers offer a copied picture's address.
+    if let Some(mime) = image
+        && is_address(&text)
+    {
+        return read_image(mime).await;
+    }
     let total_chars = text.chars().count();
     Ok(Contents::Text {
         text: text.chars().take(max_chars).collect(),
@@ -211,6 +236,28 @@ mod tests {
             .collect();
         assert_eq!(image_type(&types).map(String::as_str), Some("image/png"));
         assert_eq!(image_type(&types[..1]), None);
+    }
+
+    #[test]
+    fn plain_text_is_preferred_and_addresses_recognised() {
+        let best = |types: &[&str]| {
+            let types: Vec<String> = types.iter().map(|t| t.to_string()).collect();
+            text_type(&types).cloned().unwrap_or_default()
+        };
+        assert_eq!(best(&["text/html", "text/plain"]), "text/plain");
+        assert_eq!(best(&["text/plain", "text/uri-list"]), "text/uri-list");
+        assert_eq!(
+            best(&["text/uri-list", "text/plain;charset=utf-8"]),
+            "text/plain;charset=utf-8"
+        );
+        assert_eq!(best(&["text/html", "image/png"]), "text/html");
+        assert_eq!(best(&["image/png"]), "");
+        for address in ["https://x.y/cat.png\n", "/home/me/cat.png", "", " "] {
+            assert!(is_address(address), "{address:?}");
+        }
+        for text in ["Apple\t3", "Apple", "see https://x.y", "/ or \\"] {
+            assert!(!is_address(text), "{text:?}");
+        }
     }
 
     #[test]
