@@ -201,7 +201,7 @@ async fn parent_exit() {
 }
 
 /// The parent of a process, as the kernel tells it in `/proc/PID/stat`.
-fn parent_of(pid: i32) -> Option<i32> {
+pub fn parent_of(pid: i32) -> Option<i32> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // `PID (NAME) STATE PARENT …`, and a name may contain anything.
     let (_, rest) = stat.rsplit_once(')')?;

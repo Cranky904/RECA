@@ -2,6 +2,20 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.37 — 2026-12-23
+
+### Changed
+
+- Triggers for failed commands ignore those you stop with Ctrl+C.
+- RECA can replace a trigger by its name, too. It used to end up with two.
+
+### Fixed
+
+- File and process triggers notice what happens right after they're set. RECA first looked up to two seconds later and took what it found then as the starting point, so a quick build or download went unnoticed.
+- A trigger for a program starting doesn't fire for commands RECA runs itself.
+- In folders with more than 5,000 files, triggers no longer report files that weren't created or deleted. Folders where only new or removed files matter are cheaper to watch.
+- The bash hook reports a command that's run twice in a row both times, doesn't report the last command of an earlier shell when a terminal opens, and tells how long commands took. If you use it in bash, open a new terminal to get it.
+
 ## 2.9.36 — 2026-12-23
 
 ### Fixed

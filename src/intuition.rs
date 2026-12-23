@@ -9,6 +9,7 @@
 //! optional cooldown) keeps a noisy trigger from eating the user's limits.
 
 use crate::{
+    approval::parent_of,
     config::{self, expand_home},
     input::hyprland_request,
     media, screenshot, windows,
@@ -34,6 +35,11 @@ pub const DISABLED: &str = "Intuition is disabled in RECA's settings ([intuition
 const MIN_EVERY_MINUTES: u64 = 5;
 const MAX_EVERY_MINUTES: u64 = 366 * 24 * 60;
 const MAX_TRIGGERS: usize = 50;
+/// The exit status of a command stopped with Ctrl+C.
+const INTERRUPTED: i32 = 130;
+/// In folders with more entries than this, changed contents go unnoticed;
+/// looking at every file again and again would take too long.
+const MAX_DETAILED: usize = 5000;
 /// A repeat missed by more than this many seconds isn't worth firing late.
 const MAX_LATE: i64 = 10 * 60;
 
@@ -360,7 +366,8 @@ impl Trigger {
                 },
             ) => {
                 matches(contains, line)
-                    && (!failed_only || *status != 0)
+                    // Ctrl+C isn't a failure; the user stopped it themselves.
+                    && (!failed_only || !matches!(*status, 0 | INTERRUPTED))
                     && min_duration_seconds.is_none_or(|min| *duration_ms / 1000 >= min)
             }
             (When::File { .. }, Observed::File { trigger, .. })
@@ -593,6 +600,10 @@ enum Request {
     Frame(String, String, Result<Frame>),
 }
 
+/// A watched file or a watched folder's entries, with when each was modified
+/// and its size where that matters.
+type Snapshot = HashMap<PathBuf, Option<(SystemTime, u64)>>;
+
 /// A tiny grayscale picture of a watched screen area.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Frame {
@@ -666,7 +677,7 @@ struct Engine {
     /// Fire times in the last hour, for the hourly cap.
     recent: VecDeque<i64>,
     processes: Option<HashMap<u32, String>>,
-    files: HashMap<String, HashMap<PathBuf, (SystemTime, u64)>>,
+    files: HashMap<String, Snapshot>,
     notifications: NotificationWatch,
     screens: HashMap<String, ScreenWatch>,
 }
@@ -850,7 +861,12 @@ impl Engine {
 
         let existing = request["id"]
             .as_str()
-            .and_then(|id| self.triggers.iter().position(|t| t.id == id));
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .and_then(|id| {
+                let by_id = self.triggers.iter().position(|t| t.id == id);
+                by_id.or_else(|| self.triggers.iter().position(|t| t.name == id))
+            });
         let trigger = Trigger {
             id: existing
                 .map(|index| self.triggers[index].id.clone())
@@ -867,6 +883,19 @@ impl Engine {
         };
         let description = trigger.describe();
         let id = trigger.id.clone();
+        self.files.remove(&id);
+        self.screens.remove(&id);
+        // What counts is what changes from now on, not from the next look.
+        match &trigger.when {
+            When::File { path, event } => {
+                let now = snapshot(&expand_home(path), *event);
+                self.files.insert(id.clone(), now);
+            }
+            When::Process { .. } if self.processes.is_none() => {
+                self.processes = Some(scan_processes());
+            }
+            _ => {}
+        }
         match existing {
             Some(index) => self.triggers[index] = trigger,
             None => {
@@ -876,8 +905,6 @@ impl Engine {
                 self.triggers.push(trigger);
             }
         }
-        self.files.remove(&id);
-        self.screens.remove(&id);
         self.save();
         let mut result = json!({"id": id, "trigger": description});
         if self
@@ -1025,7 +1052,8 @@ impl Engine {
         };
         let mut events = Vec::new();
         for (pid, name) in &current {
-            if !previous.contains_key(pid) {
+            // A command the agent runs itself is no news to it.
+            if !previous.contains_key(pid) && !is_descendant(*pid, std::process::id()) {
                 events.push(Observed::Process {
                     event: ProcessEvent::Start,
                     name: name.clone(),
@@ -1061,17 +1089,15 @@ impl Engine {
         let ids: HashSet<&String> = watched.iter().map(|(id, ..)| id).collect();
         self.files.retain(|id, _| ids.contains(id));
         for (id, path, wanted) in watched {
-            let current = snapshot(&expand_home(&path));
+            let current = snapshot(&expand_home(&path), wanted);
             let Some(previous) = self.files.insert(id.clone(), current.clone()) else {
                 continue;
             };
             let mut events = Vec::new();
-            for (file, (modified, size)) in &current {
+            for (file, details) in &current {
                 match previous.get(file) {
                     None => events.push((FileEvent::Created, file.clone())),
-                    Some((old_modified, old_size))
-                        if old_modified != modified || old_size != size =>
-                    {
+                    Some(old) if old.is_some() && details.is_some() && old != details => {
                         events.push((FileEvent::Modified, file.clone()))
                     }
                     _ => {}
@@ -1474,26 +1500,43 @@ fn scan_processes() -> HashMap<u32, String> {
     processes
 }
 
-/// A file's (modified, size), or a folder's entries.
-fn snapshot(path: &Path) -> HashMap<PathBuf, (SystemTime, u64)> {
-    let mut entries = HashMap::new();
-    let describe = |path: &Path| {
-        std::fs::metadata(path)
-            .ok()
-            .map(|meta| (meta.modified().unwrap_or(UNIX_EPOCH), meta.len()))
-    };
-    if path.is_dir() {
-        if let Ok(listing) = std::fs::read_dir(path) {
-            for entry in listing.flatten().take(5000) {
-                if let Some(info) = describe(&entry.path()) {
-                    entries.insert(entry.path(), info);
-                }
-            }
+/// Whether `ancestor` started a process, directly or through others that are
+/// still running.
+fn is_descendant(pid: u32, ancestor: u32) -> bool {
+    let mut pid = pid as i32;
+    // Deeper than any real process tree.
+    for _ in 0..64 {
+        match parent_of(pid) {
+            Some(parent) if parent == ancestor as i32 => return true,
+            Some(parent) if parent > 1 => pid = parent,
+            _ => return false,
         }
-    } else if let Some(info) = describe(path) {
-        entries.insert(path.to_path_buf(), info);
     }
+    false
+}
+
+/// What a trigger that waits for `wanted` has to know about a file or folder.
+fn snapshot(path: &Path, wanted: FileEvent) -> Snapshot {
+    let details = |path: &Path| {
+        let meta = std::fs::metadata(path).ok()?;
+        Some((meta.modified().unwrap_or(UNIX_EPOCH), meta.len()))
+    };
+    let Ok(listing) = std::fs::read_dir(path) else {
+        return match details(path) {
+            Some(found) => HashMap::from([(path.to_path_buf(), Some(found))]),
+            None => HashMap::new(),
+        };
+    };
+    let entries: Vec<PathBuf> = listing.flatten().map(|entry| entry.path()).collect();
+    let detailed =
+        matches!(wanted, FileEvent::Modified | FileEvent::Any) && entries.len() <= MAX_DETAILED;
     entries
+        .into_iter()
+        .map(|path| {
+            let found = if detailed { details(&path) } else { None };
+            (path, found)
+        })
+        .collect()
 }
 
 /// Follows Hyprland's event socket.
@@ -1711,15 +1754,21 @@ pub fn shell_hook(shell: &str) -> Result<String> {
         "bash" => format!(
             "# RECA Intuition: report finished commands (only matching triggers see them).\n\
              __reca_prompt() {{\n\
-             \x20 local reca_status=$? reca_line\n\
-             \x20 reca_line=$(HISTTIMEFORMAT= history 1 | sed 's/^ *[0-9]* *//')\n\
-             \x20 if [[ -n $reca_line && $reca_line != \"$__reca_last\" && -S $XDG_RUNTIME_DIR/reca.sock ]]; then\n\
-             \x20   __reca_last=$reca_line\n\
-             \x20   ({exe} hook command --status \"$reca_status\" --cwd \"$PWD\" -- \"$reca_line\" >/dev/null 2>&1 &)\n\
+             \x20 local reca_status=$? reca_line reca_seconds=$((SECONDS - ${{__reca_started:-SECONDS}}))\n\
+             \x20 # With its number, so the same command counts each time.\n\
+             \x20 reca_line=$(HISTTIMEFORMAT= history 1)\n\
+             \x20 # What's there at the first prompt ran in an earlier shell.\n\
+             \x20 if [[ -n ${{__reca_ready-}} && $reca_line != \"$__reca_last\" && -S $XDG_RUNTIME_DIR/reca.sock\n\
+             \x20       && $reca_line =~ ^\\ *[0-9]+\\*?\\ *(.+)$ ]]; then\n\
+             \x20   ({exe} hook command --status \"$reca_status\" --duration-ms \"$((reca_seconds * 1000))\" --cwd \"$PWD\" -- \"${{BASH_REMATCH[1]}}\" >/dev/null 2>&1 &)\n\
              \x20 fi\n\
+             \x20 __reca_last=$reca_line __reca_ready=1\n\
+             \x20 unset __reca_started\n\
              \x20 return $reca_status\n\
              }}\n\
-             PROMPT_COMMAND=\"__reca_prompt${{PROMPT_COMMAND:+; $PROMPT_COMMAND}}\"\n"
+             PROMPT_COMMAND=\"__reca_prompt${{PROMPT_COMMAND:+; $PROMPT_COMMAND}}\"\n\
+             # Shown before each command; it only notes the time and shows nothing.\n\
+             PS0=\"${{PS0-}}\"'${{SHELLOPTS:$((__reca_started = SECONDS, 0)):0}}'\n"
         ),
         other => bail!("unsupported shell {other:?}; use fish or bash"),
     })
@@ -1879,6 +1928,131 @@ mod tests {
     }
 
     #[test]
+    fn triggers_count_from_the_moment_theyre_set() {
+        let folder = std::env::temp_dir().join(format!("reca-set-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("old.txt"), "x").unwrap();
+        let (mut engine, mut messages) = engine(Vec::new());
+        let set = |engine: &mut Engine, id: Value, event: &str| {
+            let request = json!({"id": id, "name": "build done", "prompt": "Say so.",
+                "when": {"type": "file", "path": folder, "event": event}});
+            engine.set(&request).unwrap()["id"].clone()
+        };
+        let id = set(&mut engine, Value::Null, "created");
+        // Before RECA has looked at the folder even once.
+        std::fs::write(folder.join("new.txt"), "x").unwrap();
+        std::fs::write(folder.join("old.txt"), "changed").unwrap();
+        engine.poll_files();
+        let message = messages.try_recv().unwrap();
+        assert!(message.contains("new.txt was created.") && !message.contains("old.txt"));
+        // Names only: nothing here waits for contents.
+        assert!(
+            engine
+                .files
+                .values()
+                .flat_map(HashMap::values)
+                .all(Option::is_none)
+        );
+
+        // By name works too, as it does for deleting; no second trigger.
+        assert_eq!(set(&mut engine, json!("build done"), "modified"), id);
+        assert_eq!(set(&mut engine, id.clone(), "modified"), id);
+        assert_eq!(engine.triggers.len(), 1);
+        std::fs::write(folder.join("old.txt"), "changed again").unwrap();
+        std::fs::remove_file(folder.join("new.txt")).unwrap();
+        engine.poll_files();
+        let message = messages.try_recv().unwrap();
+        assert!(message.contains("old.txt was modified.") && !message.contains("new.txt"));
+        engine.poll_files();
+        assert!(messages.try_recv().is_err());
+        std::fs::remove_dir_all(folder).unwrap();
+        let _ = std::fs::remove_file(&engine.path);
+    }
+
+    #[test]
+    fn processes_the_agent_starts_are_no_news() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("5")
+            .spawn()
+            .unwrap();
+        assert!(is_descendant(child.id(), std::process::id()));
+        assert!(!is_descendant(std::process::id(), child.id()));
+        assert!(!is_descendant(u32::MAX, std::process::id()));
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    /// Runs the hook in a real interactive bash, reporting to a script.
+    #[test]
+    fn the_bash_hook_reports_each_command_once() {
+        let folder = std::env::temp_dir().join(format!("reca-bash-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(folder.join("reca.sock")).unwrap();
+        let exe = config::executable().unwrap().display().to_string();
+        let hook = shell_hook("bash").unwrap();
+        // In place of RECA: note the arguments.
+        let hook = hook.replace(&exe, "note");
+        let script = format!(
+            "note() {{ printf '%s|' \"${{@:3}}\" >> {0}/seen; echo >> {0}/seen; }}\n\
+             history -s 'from another shell'\n{hook}",
+            folder.display()
+        );
+        std::fs::write(folder.join("rc"), script).unwrap();
+        let mut bash = std::process::Command::new("bash")
+            .args(["--noprofile", "--rcfile"])
+            .arg(folder.join("rc"))
+            .arg("-i")
+            .env("XDG_RUNTIME_DIR", &folder)
+            .env("HISTFILE", "")
+            .env_remove("PROMPT_COMMAND")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut input = bash.stdin.take().unwrap();
+        for line in [
+            "cd /",
+            "false",
+            "",
+            "false",
+            "sleep 1.1",
+            "echo '7 up' && (exit 3)",
+        ] {
+            std::io::Write::write_all(&mut input, format!("{line}\n").as_bytes()).unwrap();
+        }
+        drop(input);
+        bash.wait().unwrap();
+        let mut seen = String::new();
+        for _ in 0..50 {
+            seen = std::fs::read_to_string(folder.join("seen")).unwrap_or_default();
+            if seen.lines().count() == 5 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // They report in the background, so in any order.
+        let mut lines: Vec<&str> = seen.lines().collect();
+        lines.sort();
+        let slept = lines.remove(1);
+        assert!(slept.starts_with("--status|0|--duration-ms|"), "{seen}");
+        assert!(
+            ["1000", "2000"].contains(&slept.split('|').nth(3).unwrap()),
+            "{seen}"
+        );
+        assert_eq!(
+            lines,
+            [
+                "--status|0|--duration-ms|0|--cwd|/|--|cd /|",
+                "--status|1|--duration-ms|0|--cwd|/|--|false|",
+                "--status|1|--duration-ms|0|--cwd|/|--|false|",
+                "--status|3|--duration-ms|0|--cwd|/|--|echo '7 up' && (exit 3)|",
+            ]
+        );
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
     fn repeats_the_computer_slept_through_are_skipped() {
         let every = When::Time {
             at: None,
@@ -1998,6 +2172,7 @@ mod tests {
             cwd: "/tmp".into(),
         };
         assert!(failing.accepts(&run(101)));
+        assert!(!failing.accepts(&run(130)));
         assert!(!failing.accepts(&run(0)));
     }
 
