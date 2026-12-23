@@ -14,6 +14,8 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 
 pub const SAMPLE_RATE: u32 = 16_000;
+/// The sound server may hang; RECA shouldn't along with it.
+const PATIENCE: Duration = Duration::from_secs(4);
 
 enum Command {
     Start {
@@ -53,9 +55,7 @@ impl Recorder {
                 reply,
             })
             .map_err(|_| anyhow!("the audio thread stopped"))?;
-        result
-            .await
-            .map_err(|_| anyhow!("the audio thread stopped"))?
+        answer(result, PATIENCE).await
     }
 
     /// Records for `tail` more, closes the microphone and returns 16 kHz mono audio.
@@ -64,14 +64,19 @@ impl Recorder {
         self.commands
             .send(Command::Stop { tail, reply })
             .map_err(|_| anyhow!("the audio thread stopped"))?;
-        result
-            .await
-            .map_err(|_| anyhow!("the audio thread stopped"))?
+        answer(result, tail + PATIENCE).await
     }
 
     pub fn cancel(&self) {
         let _ = self.commands.send(Command::Cancel);
     }
+}
+
+async fn answer<T>(result: oneshot::Receiver<Result<T>>, patience: Duration) -> Result<T> {
+    tokio::time::timeout(patience, result)
+        .await
+        .map_err(|_| anyhow!("it doesn't respond (is PipeWire running?)"))?
+        .map_err(|_| anyhow!("the audio thread stopped"))?
 }
 
 struct Capture {
@@ -99,7 +104,10 @@ fn run(commands: std_mpsc::Receiver<Command>) {
                 let result = open(&device, levels).map(|opened| {
                     active = Some(opened);
                 });
-                let _ = reply.send(result);
+                if reply.send(result).is_err() {
+                    // It took so long that nobody waits any more.
+                    active = None;
+                }
             }
             Command::Stop { tail, reply } => {
                 let Some(recording) = active.take() else {
@@ -312,6 +320,16 @@ mod tests {
         assert_eq!(out.len(), 16_000);
         assert!(out[100..].iter().all(|s| (s - 0.25).abs() < 1e-4));
         assert_eq!(resample(&second, 16_000, 16_000).len(), 48_000);
+    }
+
+    #[tokio::test]
+    async fn a_hung_sound_server_is_an_error() {
+        let (_stuck, result) = oneshot::channel::<Result<()>>();
+        let error = answer(result, Duration::from_millis(20)).await.unwrap_err();
+        assert!(error.to_string().contains("doesn't respond"), "{error}");
+        let (reply, result) = oneshot::channel();
+        reply.send(Ok(7)).unwrap();
+        assert_eq!(answer(result, PATIENCE).await.unwrap(), 7);
     }
 
     #[test]

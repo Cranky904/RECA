@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.45 — 2026-12-23
+
+### Fixed
+
+- When PipeWire hangs, RECA says that the microphone doesn't respond after four seconds and goes on. It used to freeze on the listening bubble: no hotkey, no replies and no `reca quit` until it was killed.
+
 ## 2.9.44 — 2026-12-23
 
 ### Fixed
