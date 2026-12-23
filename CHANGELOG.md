@@ -2,6 +2,13 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.42 — 2026-12-23
+
+### Fixed
+
+- After a usage window has reset, RECA says so instead of naming how much was used before as if it still counted.
+- The battery of a wireless mouse or headset isn't taken for the computer's.
+
 ## 2.9.41 — 2026-12-23
 
 ### Fixed

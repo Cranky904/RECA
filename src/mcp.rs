@@ -879,7 +879,7 @@ async fn desktop_status() -> Result<String> {
         Ok(preview) => lines.push(format!("Clipboard: {preview}")),
         Err(error) => lines.push(format!("Clipboard: unavailable ({error:#})")),
     }
-    if let Some(battery) = battery() {
+    if let Some(battery) = battery("/sys/class/power_supply".as_ref()) {
         lines.push(format!("Battery: {battery}"));
     }
     if let Ok(status) = services {
@@ -896,8 +896,10 @@ async fn desktop_status() -> Result<String> {
     Ok(lines.join("\n"))
 }
 
-fn battery() -> Option<String> {
-    let entries = std::fs::read_dir("/sys/class/power_supply").ok()?;
+/// The computer's batteries, and those of a wireless mouse or headset, which
+/// Linux lists in the same place, with their names.
+fn battery(supplies: &std::path::Path) -> Option<String> {
+    let entries = std::fs::read_dir(supplies).ok()?;
     let batteries: Vec<String> = entries
         .flatten()
         .filter(|entry| {
@@ -906,12 +908,15 @@ fn battery() -> Option<String> {
         .filter_map(|entry| {
             let read = |name: &str| std::fs::read_to_string(entry.path().join(name)).ok();
             let capacity = read("capacity")?;
-            let status = read("status").unwrap_or_default();
-            Some(format!(
-                "{}% {}",
-                capacity.trim(),
-                status.trim().to_lowercase()
-            ))
+            let status = read("status").unwrap_or_default().trim().to_lowercase();
+            let charge = format!("{}% {status}", capacity.trim());
+            let charge = charge.trim_end();
+            if read("scope").is_none_or(|scope| scope.trim() != "Device") {
+                return Some(charge.to_owned());
+            }
+            let name = read("model_name").filter(|name| !name.trim().is_empty());
+            let name = name.map_or("a wireless device".into(), |name| name.trim().to_owned());
+            Some(format!("{name} {charge}"))
         })
         .collect();
     (!batteries.is_empty()).then(|| batteries.join(", "))
@@ -1113,6 +1118,38 @@ mod tests {
             let response = handle(request, Some(7)).await.unwrap();
             assert_eq!(response["result"]["isError"], true, "{name}");
         }
+    }
+
+    #[test]
+    fn a_mouse_isnt_the_computers_battery() {
+        let folder = std::env::temp_dir().join(format!("reca-power-{}", std::process::id()));
+        let supply = |name: &str, fields: &[(&str, &str)]| {
+            std::fs::create_dir_all(folder.join(name)).unwrap();
+            for (field, value) in fields {
+                std::fs::write(folder.join(name).join(field), format!("{value}\n")).unwrap();
+            }
+        };
+        supply("AC", &[("type", "Mains")]);
+        assert_eq!(battery(&folder), None);
+        let mouse = [("type", "Battery"), ("scope", "Device"), ("capacity", "55")];
+        supply("hidpp_battery_0", &mouse);
+        assert_eq!(battery(&folder).unwrap(), "a wireless device 55%");
+        supply(
+            "hidpp_battery_0",
+            &[("status", "Discharging"), ("model_name", "MX Master 3")],
+        );
+        assert_eq!(battery(&folder).unwrap(), "MX Master 3 55% discharging");
+        std::fs::remove_dir_all(folder.join("hidpp_battery_0")).unwrap();
+        supply(
+            "BAT0",
+            &[
+                ("type", "Battery"),
+                ("capacity", "80"),
+                ("status", "Charging"),
+            ],
+        );
+        assert_eq!(battery(&folder).unwrap(), "80% charging");
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

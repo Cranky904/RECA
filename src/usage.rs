@@ -102,21 +102,25 @@ fn describe_window(name: &str, window: &Value, now: i64) -> String {
         });
     }
     let mut details: Vec<String> = used.into_iter().collect();
+    // What was used before a reset says nothing about now.
+    if window["resetsAt"].as_i64().is_some_and(|at| at <= now) {
+        let before = details.pop().unwrap_or_else(|| "in use".into());
+        return format!(
+            "- {}: has reset since; nothing newer is known (before: {before})",
+            label(name)
+        );
+    }
     if let Some(resets) = window["resetsAt"].as_i64().and_then(local) {
         let left = resets.timestamp() - now;
-        details.push(if left > 0 {
-            format!(
-                "resets {} (in {})",
-                resets.format(if left < 20 * 3600 {
-                    "%H:%M"
-                } else {
-                    "%a %H:%M"
-                }),
-                duration(left)
-            )
-        } else {
-            "has reset since".to_owned()
-        });
+        details.push(format!(
+            "resets {} (in {})",
+            resets.format(if left < 20 * 3600 {
+                "%H:%M"
+            } else {
+                "%a %H:%M"
+            }),
+            duration(left)
+        ));
     }
     format!("- {}: {}", label(name), details.join(", "))
 }
@@ -190,7 +194,7 @@ mod tests {
             json!({"info": {"rateLimitType": "five_hour", "resetsAt": 100, "status": "rejected"}});
         assert_eq!(
             describe(&saved, 200),
-            "- 5-hour window: limit reached, has reset since"
+            "- 5-hour window: has reset since; nothing newer is known (before: limit reached)"
         );
     }
 }
