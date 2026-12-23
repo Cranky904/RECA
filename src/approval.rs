@@ -1142,14 +1142,16 @@ fn check(
             }
             _ => {}
         },
-        "hyprctl"
-            if args.first().is_some_and(|w| w == "dispatch")
-                && args[1..]
-                    .iter()
-                    .any(|w| w == "exit" || w.contains("dsp.exit")) =>
-        {
-            reasons.push(SESSION)
+        carrier if CARRIERS.contains(&carrier) => {
+            for (at, word) in args.iter().enumerate() {
+                if word.contains(char::is_whitespace) {
+                    check_line(word, ours, reasons, depth);
+                } else if !word.starts_with('-') {
+                    check(&args[at..], ours, reasons, depth + 1);
+                }
+            }
         }
+        "hyprctl" => hyprctl(&args.join(" "), ours, reasons, depth),
         "kill" => {
             if !kill_targets_ours(args, ours) {
                 reasons.push(KILL);
@@ -1189,6 +1191,90 @@ fn is_temporary(path: &str) -> bool {
                 let first = inside.split('/').find(|part| !matches!(*part, "" | "."));
                 first.is_some_and(|name| name.contains(|c| !"*?.".contains(c)))
             })
+}
+
+/// Programs that run another one given somewhere among their arguments, as
+/// words or as one text: terminals (`kitty --class x sh -c '…'`),
+/// multiplexers (`tmux new -d 'rm x'`) and the like.
+const CARRIERS: [&str; 18] = [
+    "kitty",
+    "foot",
+    "footclient",
+    "alacritty",
+    "ghostty",
+    "wezterm",
+    "konsole",
+    "xterm",
+    "tmux",
+    "screen",
+    "script",
+    "uwsm",
+    "uwsm-app",
+    "app2unit",
+    "direnv",
+    "dbus-run-session",
+    "systemd-inhibit",
+    "firejail",
+];
+
+/// What Hyprland is told to do, in Lua (`hl.dsp.exit()`) or the older way
+/// (`dispatch exit`), including the shell commands it runs.
+fn hyprctl(
+    request: &str,
+    ours: &dyn Fn(i32) -> bool,
+    reasons: &mut Vec<&'static str>,
+    depth: usize,
+) {
+    let words: Vec<&str> = request
+        .split(|c: char| c.is_whitespace() || c == ';')
+        .collect();
+    let dispatches = |name: &str| words.windows(2).any(|pair| pair == ["dispatch", name]);
+    if request.contains("dsp.exit") || dispatches("exit") {
+        reasons.push(SESSION);
+    }
+    if request.contains("window.kill") || dispatches("killwindow") || words.first() == Some(&"kill")
+    {
+        reasons.push(KILL);
+    }
+    for call in ["exec_cmd(", "exec_raw("] {
+        for (at, _) in request.match_indices(call) {
+            check_line(&lua_text(&request[at + call.len()..]), ours, reasons, depth);
+        }
+    }
+    for call in ["dispatch exec ", "dispatch execr "] {
+        for (at, _) in request.match_indices(call) {
+            // `[workspace 5 silent] kitty`: rules for the window come first.
+            let command = request[at + call.len()..].trim_start();
+            let command = match command.strip_prefix('[') {
+                Some(rules) => rules.split_once(']').map_or("", |(_, command)| command),
+                None => command,
+            };
+            check_line(command, ours, reasons, depth);
+        }
+    }
+}
+
+/// The string a piece of Lua starts with: `"…"`, `'…'` or `[[…]]`.
+fn lua_text(lua: &str) -> String {
+    let lua = lua.trim_start();
+    if let Some(text) = lua.strip_prefix("[[") {
+        return text.split("]]").next().unwrap_or_default().to_owned();
+    }
+    let mut chars = lua.chars();
+    let Some(quote @ ('"' | '\'')) = chars.next() else {
+        return String::new();
+    };
+    let mut text = String::new();
+    while let Some(c) = chars.next().filter(|c| *c != quote) {
+        match c {
+            '\\' => match chars.next() {
+                Some('n') => text.push('\n'),
+                other => text.extend(other),
+            },
+            c => text.push(c),
+        }
+    }
+    text
 }
 
 fn systemctl(args: &[String], reasons: &mut Vec<&'static str>) {
@@ -1359,6 +1445,12 @@ mod tests {
             r#"strace -f -o t rm x"#,
             r#"systemd-run --user --unit x rm y"#,
             r#"unshare -r rm x"#,
+            r#"kitty --class x sh -c 'rm x; read'"#,
+            r#"setsid -f foot rm x >/dev/null"#,
+            r#"tmux new-session -d -s work 'cd x && rm -r y'"#,
+            r#"tmux send-keys -t work 'rm x' Enter"#,
+            r#"uwsm app -- rm x"#,
+            r#"script -qc 'rm x' log"#,
             r#"ls | xargs -i rm {}"#,
             r#"ls | xargs -0 -l --max-chars 99 rm"#,
             r#"stdbuf -o L rm x"#,
@@ -1389,6 +1481,9 @@ mod tests {
             r#"systemd-run --user --unit rm ls"#,
             r#"strace -e trace=file ls"#,
             r#"env -u rm ls"#,
+            r#"setsid -f kitty --title 'my notes' nvim ~/rm.md"#,
+            r#"tmux kill-session -t work"#,
+            r#"alacritty -e htop"#,
             r#"command -v rm"#,
             r#"command -V rm"#,
             r#"command"#,
@@ -1475,6 +1570,47 @@ mod tests {
             "echo \"$(case a in a) ls;; esac)\"; ls",
         ] {
             assert_eq!(reasons(line), Vec::<&str>::new(), "{line}");
+        }
+    }
+
+    #[test]
+    fn commands_for_hyprland_are_checked() {
+        let cases: [(&str, &[&str]); 14] = [
+            (r#"hyprctl dispatch 'hl.dsp.exit()'"#, &[SESSION]),
+            (
+                r#"hyprctl --batch "dispatch workspace 2; dispatch exit""#,
+                &[SESSION],
+            ),
+            (r#"hyprctl -i 0 dispatch exit"#, &[SESSION]),
+            (r#"hyprctl eval 'hl.dispatch(hl.dsp.exit())'"#, &[SESSION]),
+            (
+                r#"hyprctl dispatch 'hl.dsp.exec_cmd("rm -rf ~/x")'"#,
+                &[DELETE],
+            ),
+            (
+                r#"hyprctl dispatch "hl.dsp.exec_cmd('sh -c \\'rm x\\'')""#,
+                &[DELETE],
+            ),
+            (r#"hyprctl eval 'hl.exec_cmd([[sudo ls]])'"#, &[ROOT]),
+            (
+                r#"hyprctl dispatch exec '[workspace 5 silent] rm x'"#,
+                &[DELETE],
+            ),
+            (r#"hyprctl dispatch 'hl.dsp.window.kill()'"#, &[KILL]),
+            (r#"hyprctl kill"#, &[KILL]),
+            (
+                r#"hyprctl dispatch 'hl.dsp.exec_cmd("kitty", { workspace = "5 silent" })'"#,
+                &[],
+            ),
+            (r#"hyprctl dispatch exec '[float] kitty nvim'"#, &[]),
+            (
+                r#"hyprctl dispatch 'hl.dsp.window.close({ window = "title:exit" })'"#,
+                &[],
+            ),
+            (r#"hyprctl clients -j | grep exit"#, &[]),
+        ];
+        for (line, expected) in cases {
+            assert_eq!(reasons(line), expected.to_vec(), "{line}");
         }
     }
 

@@ -2,6 +2,16 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.47 — 2026-12-23
+
+### Fixed
+
+- Risky commands are found when Hyprland, a terminal or tmux is asked to run them (`hyprctl dispatch 'hl.dsp.exec_cmd("rm …")'`, `kitty sh -c '…'`, `tmux new -d '…'`). They ran without asking. So did logging out through `hyprctl --batch` or `hyprctl eval`, and killing a window's program.
+
+### Changed
+
+- RECA knows how to open a program on another workspace with Hyprland's Lua commands; it used to try the old way first, which fails.
+
 ## 2.9.46 — 2026-12-23
 
 ### Fixed
