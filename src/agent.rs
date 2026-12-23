@@ -1250,10 +1250,20 @@ mod tests {
 
     /// A stand-in for Claude Code that stays open until its stdin closes.
     fn fake_claude(name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = std::env::temp_dir().join(format!("reca-test-{name}-{}", std::process::id()));
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Another process writes it: a file this one has open for writing may
+        // be inherited by what other tests start, and can't be run until then.
+        let written = std::process::Command::new("sh")
+            .args([
+                "-c",
+                r#"printf '#!/bin/sh\n%s\n' "$2" > "$1" && chmod 755 "$1""#,
+                "sh",
+            ])
+            .arg(&path)
+            .arg(body)
+            .status()
+            .unwrap();
+        assert!(written.success());
         path
     }
 

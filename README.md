@@ -40,7 +40,7 @@ The first transcription after a build is slow while Vulkan compiles its shaders;
 | Hotkey + another key | Treated as a normal shortcut; the recording is discarded |
 | Hold the hotkey while RECA works | Add a follow-up |
 | Double-tap the hotkey while RECA works | Cancel the task |
-| Click the bubble | Dismiss the reply |
+| Click the bubble | Dismiss the reply (an earlier one you have not read yet comes back) |
 | Scroll over the bubble | Read the rest of a long reply |
 
 Spoken requests tell the agent which window was focused, and if you highlighted text in the last two minutes, they carry that too. So you can select a paragraph and say "translate this" or "explain this error" without a screenshot. Selections in password managers are never sent, and neither are passwords you copy from one (RECA honours the hint KeePassXC and others put on the clipboard).

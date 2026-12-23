@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.48 — 2026-12-23
+
+### Fixed
+
+- When a trigger answers while an earlier reply is still on screen (two reminders while you're away, for example), the earlier one comes back after you click the newer one. It was lost. Up to ten are kept, the same text only once, and asking RECA something new clears them.
+
 ## 2.9.47 — 2026-12-23
 
 ### Fixed
