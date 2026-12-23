@@ -183,16 +183,29 @@ async fn ask(id: &str, command: &str, description: &str, reasons: &[&str]) -> De
     decision
 }
 
-/// Resolves once the process that ran the hook is gone (we get reparented).
+/// Resolves once Claude Code is gone. It runs the hook through a shell, which
+/// stays and waits for us, so what counts is that the shell gets a new parent.
 async fn parent_exit() {
-    let parent = unsafe { libc::getppid() };
+    let ancestors = || {
+        let parent = unsafe { libc::getppid() };
+        (parent, parent_of(parent))
+    };
+    let started_by = ancestors();
     let mut tick = tokio::time::interval(Duration::from_millis(300));
     loop {
         tick.tick().await;
-        if unsafe { libc::getppid() } != parent {
+        if ancestors() != started_by {
             return;
         }
     }
+}
+
+/// The parent of a process, as the kernel tells it in `/proc/PID/stat`.
+fn parent_of(pid: i32) -> Option<i32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // `PID (NAME) STATE PARENT …`, and a name may contain anything.
+    let (_, rest) = stat.rsplit_once(')')?;
+    rest.split_whitespace().nth(1)?.parse().ok()
 }
 
 fn approval_html(command: &str, description: &str, reasons: &[&str]) -> String {
@@ -742,7 +755,14 @@ fn check(
         let rest = &words[1..];
         words = match name(first) {
             "!" | "{" | "}" | "then" | "else" | "do" | "if" | "elif" | "while" | "until"
-            | "exec" | "command" | "builtin" | "noglob" | "busybox" | "toybox" => rest,
+            | "builtin" | "noglob" | "busybox" | "toybox"
+            // Fish's own.
+            | "and" | "or" | "not" | "begin" => rest,
+            "exec" => skip_options(rest, &["-a"]),
+            // `command -v rm` only looks it up.
+            "command" if short_flag(&rest[..rest.len().min(1)], 'v')
+                || short_flag(&rest[..rest.len().min(1)], 'V') => return,
+            "command" => skip_options(rest, &[]),
             "for" | "case" | "select" | "done" | "fi" | "esac" => return,
             // `function NAME { …`
             "function" => rest.get(1..).unwrap_or_default(),
@@ -784,9 +804,18 @@ fn check(
                 let skip = rest.iter().take_while(|w| is_assignment(w)).count();
                 &rest[skip..]
             }
-            "nohup" | "stdbuf" | "unbuffer" => skip_options(rest, &[]),
-            "setsid" => skip_options(rest, &[]),
-            "nice" | "ionice" | "chrt" | "taskset" => skip_options(rest, &["-n", "-c", "-p"]),
+            "nohup" | "unbuffer" | "setsid" => skip_options(rest, &[]),
+            "stdbuf" => skip_options(rest, &["-i", "--input", "-o", "--output", "-e", "--error"]),
+            "nice" => skip_options(rest, &["-n", "--adjustment"]),
+            "ionice" => skip_options(rest, &["-c", "--class", "-n", "--classdata"]),
+            // The priority may be left out.
+            "chrt" => {
+                let rest = skip_options(rest, &["-T", "-P", "-D"]);
+                let number = rest.first().is_some_and(|w| w.parse::<u32>().is_ok());
+                &rest[usize::from(number)..]
+            }
+            // The CPUs come first (`-c` only says how they're written).
+            "taskset" => skip_options(rest, &[]).get(1..).unwrap_or_default(),
             "timeout" => {
                 let rest = skip_options(rest, &["-s", "--signal", "-k", "--kill-after"]);
                 rest.get(1..).unwrap_or_default()
@@ -794,19 +823,19 @@ fn check(
             "xargs" => skip_options(
                 rest,
                 &[
+                    // Not -i, -l and -e: their values are attached, if any.
                     "-I",
-                    "-i",
                     "-n",
                     "-P",
                     "-d",
                     "-L",
-                    "-l",
                     "-s",
                     "-E",
-                    "-e",
                     "-a",
                     "--max-args",
+                    "--max-chars",
                     "--max-procs",
+                    "--process-slot-var",
                     "--delimiter",
                     "--arg-file",
                 ],
@@ -894,6 +923,13 @@ fn check(
                 check_line(&rest.join(" "), ours, reasons, depth);
                 return;
             }
+            // `trap 'rm x' EXIT` runs it later.
+            "trap" => {
+                if let Some(script) = skip_options(rest, &[]).first() {
+                    check_line(script, ours, reasons, depth);
+                }
+                return;
+            }
             "nix-shell" => {
                 if let Some(at) = rest.iter().position(|w| w == "--run" || w == "--command")
                     && let Some(script) = rest.get(at + 1)
@@ -945,6 +981,23 @@ fn check(
                     i = end;
                 }
                 i += 1;
+            }
+        }
+        "fd" | "fdfind" => {
+            // `-x COMMAND`, also at the end of flags written together (`-Hx`).
+            let at = args.iter().position(|w| {
+                matches!(w.as_str(), "--exec" | "--exec-batch")
+                    || (w.starts_with('-') && !w.starts_with("--") && w.ends_with(['x', 'X']))
+            });
+            if let Some(at) = at {
+                let command = &args[at + 1..];
+                let end = command.iter().position(|w| w == ";");
+                check(
+                    &command[..end.unwrap_or(command.len())],
+                    ours,
+                    reasons,
+                    depth + 1,
+                );
             }
         }
         "wipefs" | "fdisk" | "sfdisk" | "parted" | "sgdisk" | "blkdiscard" => reasons.push(DISK),
@@ -1005,14 +1058,20 @@ fn check_line(
     }
 }
 
-/// Scratch files: deleting them needs no approval.
+/// Scratch files: deleting them needs no approval, unless it's everything
+/// there is (`/tmp/*`), which other programs are using.
 fn is_temporary(path: &str) -> bool {
     let runtime = std::env::var("XDG_RUNTIME_DIR").ok();
+    let folders = ["/tmp", "/dev/shm"].into_iter().chain(runtime.as_deref());
     !path.contains("..")
         && !path.contains('\0')
-        && (path.starts_with("/tmp/")
-            || path.starts_with("/dev/shm/")
-            || runtime.is_some_and(|dir| !dir.is_empty() && path.starts_with(&format!("{dir}/"))))
+        && folders
+            .filter(|folder| !folder.is_empty())
+            .filter_map(|folder| path.strip_prefix(folder)?.strip_prefix('/'))
+            .any(|inside| {
+                let first = inside.split('/').find(|part| !matches!(*part, "" | "."));
+                first.is_some_and(|name| name.contains(|c| !"*?.".contains(c)))
+            })
 }
 
 fn systemctl(args: &[String], reasons: &mut Vec<&'static str>) {
@@ -1142,6 +1201,7 @@ mod tests {
             "cargo build 2>&1 | tail -n 20",
             "rm /tmp/reca-shot.png",
             "rm -f /tmp/a /tmp/b 2>/dev/null",
+            "rm -rf /tmp/shots/* /tmp/reca-*.png /dev/shm/x",
             "git push origin main",
             "git branch --list",
             "systemctl --user restart reca",
@@ -1182,6 +1242,21 @@ mod tests {
             r#"strace -f -o t rm x"#,
             r#"systemd-run --user --unit x rm y"#,
             r#"unshare -r rm x"#,
+            r#"ls | xargs -i rm {}"#,
+            r#"ls | xargs -0 -l --max-chars 99 rm"#,
+            r#"stdbuf -o L rm x"#,
+            r#"taskset -c 0-3 rm x"#,
+            r#"taskset 0x1 rm x"#,
+            r#"chrt -r 10 rm x"#,
+            r#"chrt --idle rm x"#,
+            r#"nice -n 5 ionice -c 3 rm x"#,
+            r#"command -p rm x"#,
+            r#"exec -a ls rm x"#,
+            r#"trap 'rm -rf ~/x' EXIT"#,
+            r#"fd -e log -x rm"#,
+            r#"fd -HX rm -f {} \;"#,
+            r#"fd --exec sh -c 'rm {}'"#,
+            r#"fish -c 'test -e x; and rm x'"#,
         ] {
             assert_eq!(reasons(line), [DELETE], "{line}");
         }
@@ -1197,6 +1272,15 @@ mod tests {
             r#"systemd-run --user --unit rm ls"#,
             r#"strace -e trace=file ls"#,
             r#"env -u rm ls"#,
+            r#"command -v rm"#,
+            r#"command -V rm"#,
+            r#"command"#,
+            r#"taskset -p 1234"#,
+            r#"chrt"#,
+            r#"trap - EXIT"#,
+            r#"trap 'echo bye' EXIT"#,
+            r#"fd rm -x wc -l"#,
+            r#"fd rm"#,
             r#"time"#,
         ] {
             assert_eq!(reasons(line), Vec::<&str>::new(), "{line}");
@@ -1205,8 +1289,12 @@ mod tests {
 
     #[test]
     fn risky_commands_are_caught() {
-        let cases: [(&str, &[&str]); 22] = [
+        let cases: [(&str, &[&str]); 26] = [
             ("rm -rf ~/Projects/old", &[DELETE]),
+            ("rm -rf /tmp/*", &[DELETE]),
+            ("rm -rf /tmp/./.*", &[DELETE]),
+            ("rm -rf /tmp/", &[DELETE]),
+            ("rm -rf /tmpfoo/x", &[DELETE]),
             ("cd /tmp && rm x", &[DELETE]),
             ("rm /tmp/../home/me/x", &[DELETE]),
             ("ls; /usr/bin/rm notes.txt", &[DELETE]),
@@ -1327,6 +1415,30 @@ mod tests {
         assert_eq!(run("/nonexistent/it's reca"), (Some(2), true));
         assert_eq!(run("false"), (Some(2), true));
         assert_eq!(run("true"), (Some(0), false));
+    }
+
+    /// As when a stuck or crashed Claude Code is killed: its shell stays.
+    #[tokio::test]
+    async fn a_hook_notices_that_claude_code_is_gone() {
+        assert_eq!(
+            parent_of(std::process::id() as i32),
+            Some(unsafe { libc::getppid() })
+        );
+        let mut outer = std::process::Command::new("sh")
+            .args(["-c", "sh -c 'echo $$; sleep 5; :' & wait"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        let mut output = std::io::BufReader::new(outer.stdout.take().unwrap());
+        std::io::BufRead::read_line(&mut output, &mut line).unwrap();
+        let shell: i32 = line.trim().parse().unwrap();
+        assert_eq!(parent_of(shell), Some(outer.id() as i32));
+        outer.kill().unwrap();
+        outer.wait().unwrap();
+        assert_ne!(parent_of(shell), Some(outer.id() as i32));
+        unsafe { libc::kill(shell, libc::SIGKILL) };
+        assert_eq!(parent_of(i32::MAX), None);
     }
 
     #[test]

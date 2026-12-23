@@ -2,6 +2,14 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.35 — 2026-12-23
+
+### Fixed
+
+- Risky shell commands are also found in `xargs -i`, `stdbuf -o L`, `taskset`, `chrt`, `exec -a`, `command -p`, `trap '…' EXIT`, `fd -x` and fish's `and`/`or`/`not`. They ran without asking.
+- Deleting everything in `/tmp` (`rm -rf /tmp/*`) asks first. Single scratch files and folders still don't.
+- The approval panel closes when Claude Code crashes or has to be killed. It used to stay for up to two minutes with nothing behind it.
+
 ## 2.9.34 — 2026-12-23
 
 ### Fixed
