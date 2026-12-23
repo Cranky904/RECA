@@ -106,6 +106,9 @@ struct State {
 #[derive(Clone)]
 pub struct Panels {
     inner: Arc<Mutex<State>>,
+    /// Held while a panel opens and finds its place, so that two at once
+    /// don't take the same one.
+    placing: Arc<Mutex<()>>,
     commands: mpsc::UnboundedSender<ipc::Command>,
     /// `[popup] accent`, for buttons and focus rings in RECA's panel style.
     accent: Arc<std::sync::Mutex<String>>,
@@ -117,6 +120,7 @@ impl Panels {
         apply_window_rule();
         Self {
             inner: Arc::new(Mutex::new(State::default())),
+            placing: Arc::default(),
             commands,
             accent: Arc::new(std::sync::Mutex::new(accent)),
         }
@@ -212,7 +216,7 @@ impl Panels {
 
     /// Opens a panel, or updates one by id (content, size, position, pin,
     /// actions). With `wait_seconds`, waits for the user's answer.
-    pub async fn show(&self, request: &Value) -> Result<Value> {
+    pub async fn show(&self, request: &Value, caller: &ipc::Caller) -> Result<Value> {
         let requested_id = match request["id"].as_str() {
             Some(id) => Some(valid_id(id)?),
             None => None,
@@ -227,6 +231,7 @@ impl Panels {
             .map(|seconds| Duration::from_secs_f64(seconds.min(900.0)));
         let position = position_request(request)?;
 
+        let placing = self.placing.lock().await;
         let (id, is_new, previous, panel, waiter) = {
             let mut state = self.inner.lock().await;
             let id = match requested_id {
@@ -340,19 +345,31 @@ impl Panels {
         let resized = previous
             .as_ref()
             .is_none_or(|p| (p.width, p.height) != (panel.width, panel.height));
-        if resized {
-            windows::dispatch(&format!(
-                "hl.dsp.window.resize({{ x = {}, y = {}, window = {target} }})",
-                panel.width, panel.height
-            ))?;
-        }
+        let size = (panel.width as i64, panel.height as i64);
         if is_new || position.is_some() || resized {
-            let others = self.others(&id).await;
-            let (x, y) = place(&panel.anchor, panel.width, panel.height, &others)?;
+            let clients = windows::clients()?;
+            let (x, y) = match clients.iter().find(|client| has_address(client, &address)) {
+                // It only changes size: it stays where the user may have put it.
+                Some(client) if !is_new && position.is_none() => {
+                    let old = Rect::of(client);
+                    fitted(&panel.anchor, old, size)
+                }
+                _ => {
+                    let others = self.others(&id, &address, &clients).await;
+                    place(&panel.anchor, size, &others)?
+                }
+            };
+            if resized {
+                windows::dispatch(&format!(
+                    "hl.dsp.window.resize({{ x = {}, y = {}, window = {target} }})",
+                    size.0, size.1
+                ))?;
+            }
             windows::dispatch(&format!(
                 "hl.dsp.window.move({{ x = {x}, y = {y}, window = {target} }})"
             ))?;
         }
+        drop(placing);
         let was_pinned = previous.as_ref().is_some_and(|p| p.pinned);
         if panel.pinned != was_pinned {
             windows::dispatch(&format!("hl.dsp.window.pin({{ window = {target} }})"))?;
@@ -379,7 +396,12 @@ impl Panels {
             "pinned": panel.pinned,
         });
         if let (Some(waiter), Some(wait)) = (waiter, wait) {
-            match tokio::time::timeout(wait, waiter).await {
+            let answer = tokio::select! {
+                answer = tokio::time::timeout(wait, waiter) => answer,
+                // The task was cancelled. An answer now is a new request.
+                () = caller.gone() => bail!("nobody is waiting for the answer any more"),
+            };
+            match answer {
                 Ok(Ok(answer)) => result["answer"] = answer,
                 Ok(Err(_)) => result["answer"] = json!({"closed": true}),
                 Err(_) => result["timed_out"] = json!(true),
@@ -411,16 +433,18 @@ impl Panels {
         bail!("the panel window didn't appear (is reca-panel built? see RECA's log)")
     }
 
-    /// Other panels' anchors and sizes, for stacking.
-    async fn others(&self, id: &str) -> Vec<(String, u32, u32)> {
-        self.inner
-            .lock()
-            .await
+    /// The other panels with the same anchor that are in view together with
+    /// this one, where they really are.
+    async fn others(&self, id: &str, address: &str, clients: &[Value]) -> Vec<Rect> {
+        let state = self.inner.lock().await;
+        let anchor = state.panels.get(id).map(|panel| &panel.anchor);
+        let same_spot: Vec<&str> = state
             .panels
             .iter()
-            .filter(|(other, _)| other.as_str() != id)
-            .map(|(_, panel)| (panel.anchor.clone(), panel.width, panel.height))
-            .collect()
+            .filter(|(other, panel)| other.as_str() != id && Some(&panel.anchor) == anchor)
+            .filter_map(|(_, panel)| panel.address.as_deref())
+            .collect();
+        in_view(address, &same_spot, clients)
     }
 
     pub async fn close(&self, id: &str) -> Result<Value> {
@@ -574,27 +598,19 @@ impl Panels {
             return Self::send(state, &message).await;
         };
         // From where the window is now, since the user may have moved it.
-        let Some(client) = windows::clients()?
-            .into_iter()
-            .find(|client| client["address"].as_str() == Some(address.as_str()))
-        else {
+        let clients = windows::clients()?;
+        let Some(client) = clients.iter().find(|client| has_address(client, &address)) else {
             return Ok(());
         };
-        let number = |field: &str, index: usize| client[field][index].as_i64().unwrap_or(0);
-        let y = fitted_y(
-            &panel.anchor,
-            number("at", 1),
-            number("size", 1),
-            height as i64,
-        );
+        let old = Rect::of(client);
+        let (x, y) = fitted(&panel.anchor, old, (old.w, height as i64));
         let target = lua_string(&format!("address:{address}"));
         windows::dispatch(&format!(
             "hl.dsp.window.resize({{ x = {}, y = {height}, window = {target} }})",
-            number("size", 0)
+            old.w
         ))?;
         windows::dispatch(&format!(
-            "hl.dsp.window.move({{ x = {}, y = {y}, window = {target} }})",
-            number("at", 0)
+            "hl.dsp.window.move({{ x = {x}, y = {y}, window = {target} }})"
         ))
     }
 
@@ -669,24 +685,68 @@ fn position_request(request: &Value) -> Result<Option<String>> {
     }
 }
 
-/// Where a panel's top goes when its height changes, so that the edge it is
-/// anchored to (or its middle) stays put.
-fn fitted_y(anchor: &str, y: i64, old_height: i64, height: i64) -> i64 {
-    match anchor {
-        "bottom_left" | "bottom" | "bottom_right" => y + old_height - height,
-        "left" | "right" | "center" => y + (old_height - height) / 2,
-        _ => y,
+/// A window's place on the desktop.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Rect {
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+}
+
+impl Rect {
+    fn of(client: &Value) -> Self {
+        let number = |field: &str, index: usize| client[field][index].as_i64().unwrap_or(0);
+        Self {
+            x: number("at", 0),
+            y: number("at", 1),
+            w: number("size", 0),
+            h: number("size", 1),
+        }
     }
+}
+
+fn has_address(client: &Value, address: &str) -> bool {
+    client["address"].as_str() == Some(address)
+}
+
+/// Where those of `wanted` are that show up together with the window at
+/// `address`: on its workspace, or pinned to every one.
+fn in_view(address: &str, wanted: &[&str], clients: &[Value]) -> Vec<Rect> {
+    let workspace = clients
+        .iter()
+        .find(|client| has_address(client, address))
+        .map(|client| &client["workspace"]["id"]);
+    clients
+        .iter()
+        .filter(|client| wanted.iter().any(|other| has_address(client, other)))
+        .filter(|client| {
+            client["pinned"] == true
+                || workspace.is_none_or(|workspace| client["workspace"]["id"] == *workspace)
+        })
+        .map(Rect::of)
+        .collect()
+}
+
+/// Where a panel goes when its size changes, so that the edges it is anchored
+/// to (or its middle) stay put.
+fn fitted(anchor: &str, old: Rect, (w, h): (i64, i64)) -> (i64, i64) {
+    let x = match anchor {
+        "top_right" | "right" | "bottom_right" => old.x + old.w - w,
+        "top" | "center" | "bottom" => old.x + (old.w - w) / 2,
+        _ => old.x,
+    };
+    let y = match anchor {
+        "bottom_left" | "bottom" | "bottom_right" => old.y + old.h - h,
+        "left" | "right" | "center" => old.y + (old.h - h) / 2,
+        _ => old.y,
+    };
+    (x, y)
 }
 
 /// Desktop coordinates for a panel at `anchor` on the focused monitor,
 /// below or above other panels in the same spot.
-fn place(
-    anchor: &str,
-    width: u32,
-    height: u32,
-    others: &[(String, u32, u32)],
-) -> Result<(i64, i64)> {
+fn place(anchor: &str, size: (i64, i64), others: &[Rect]) -> Result<(i64, i64)> {
     if let Some((x, y)) = anchor.split_once(',')
         && let (Ok(x), Ok(y)) = (x.parse::<i64>(), y.parse::<i64>())
     {
@@ -715,7 +775,7 @@ fn place(
     };
     Ok(compute_place(
         anchor,
-        (width as i64, height as i64),
+        size,
         (
             monitor.x,
             monitor.y,
@@ -734,7 +794,7 @@ fn compute_place(
     (mx, my, mw, mh): (i64, i64, i64, i64),
     [left, top, right, bottom]: [i64; 4],
     cursor: Option<(i64, i64)>,
-    others: &[(String, u32, u32)],
+    others: &[Rect],
 ) -> (i64, i64) {
     let x0 = mx + left + MARGIN;
     let y0 = my + top + MARGIN;
@@ -742,25 +802,36 @@ fn compute_place(
     let y1 = my + mh - bottom - MARGIN - h;
     let cx = mx + (mw - w) / 2;
     let cy = my + (mh - h) / 2;
-    let stacked: i64 = others
-        .iter()
-        .filter(|(other, ..)| other == anchor)
-        .map(|(_, _, height)| *height as i64 + GAP)
-        .sum();
+    // The first free spot from the edge inwards.
+    let stack = |x: i64, mut y: i64, down: bool| {
+        while let Some(other) = others.iter().find(|other| {
+            x < other.x + other.w
+                && other.x < x + w
+                && y < other.y + other.h + GAP
+                && other.y < y + h + GAP
+        }) {
+            y = if down {
+                other.y + other.h + GAP
+            } else {
+                other.y - GAP - h
+            };
+        }
+        (x, y)
+    };
     let (x, y) = match anchor {
         "center" => (cx, cy),
-        "top_left" => (x0, y0 + stacked),
-        "top" => (cx, y0 + stacked),
+        "top_left" => stack(x0, y0, true),
+        "top" => stack(cx, y0, true),
         "left" => (x0, cy),
         "right" => (x1, cy),
-        "bottom_left" => (x0, y1 - stacked),
-        "bottom" => (cx, y1 - stacked),
-        "bottom_right" => (x1, y1 - stacked),
+        "bottom_left" => stack(x0, y1, false),
+        "bottom" => stack(cx, y1, false),
+        "bottom_right" => stack(x1, y1, false),
         "cursor" => {
             let (px, py) = cursor.unwrap_or((cx, cy));
             (px + 16, py + 16)
         }
-        _ => (x1, y0 + stacked), // top_right
+        _ => stack(x1, y0, true), // top_right
     };
     // Stay on the monitor.
     (
@@ -1027,11 +1098,17 @@ mod tests {
 
     #[test]
     fn fitting_keeps_the_anchored_edge() {
-        assert_eq!(fitted_y("top_right", 50, 300, 120), 50);
-        assert_eq!(fitted_y("bottom_left", 700, 300, 120), 880);
-        assert_eq!(fitted_y("center", 400, 300, 120), 490);
-        assert_eq!(fitted_y("cursor", 400, 120, 300), 400);
-        assert_eq!(fitted_y("10,20", 20, 300, 120), 20);
+        let old = |y, h| Rect {
+            x: 100,
+            y,
+            w: 400,
+            h,
+        };
+        assert_eq!(fitted("top_right", old(50, 300), (300, 120)), (200, 50));
+        assert_eq!(fitted("bottom_left", old(700, 300), (400, 120)), (100, 880));
+        assert_eq!(fitted("center", old(400, 300), (300, 120)), (150, 490));
+        assert_eq!(fitted("cursor", old(400, 120), (300, 300)), (100, 400));
+        assert_eq!(fitted("10,20", old(20, 300), (400, 120)), (100, 20));
     }
 
     #[test]
@@ -1076,18 +1153,32 @@ mod tests {
             compute_place("top_right", (400, 300), monitor, reserved, None, &[]),
             (1920 - 24 - 400, 64)
         );
-        let others = vec![
-            ("top_right".to_owned(), 400, 200),
-            ("center".to_owned(), 300, 300),
-        ];
+        let place = |anchor: &str, others: &[Rect]| {
+            compute_place(anchor, (400, 300), monitor, reserved, None, others)
+        };
+        let at = |y, h| Rect {
+            x: 1496,
+            y,
+            w: 400,
+            h,
+        };
+        assert_eq!(place("top_right", &[at(64, 200)]), (1496, 64 + 212));
+        assert_eq!(place("bottom_right", &[at(856, 200)]), (1496, 856 - 312));
+        // The first of two closed: a panel that fits takes its spot, one that
+        // doesn't goes below the second.
+        assert_eq!(place("top_right", &[at(400, 300)]), (1496, 64));
+        assert_eq!(place("top_right", &[at(276, 300)]), (1496, 588));
         assert_eq!(
-            compute_place("top_right", (400, 300), monitor, reserved, None, &others),
-            (1496, 64 + 212)
+            place("top_right", &[at(276, 100), at(64, 200)]),
+            (1496, 388)
         );
-        assert_eq!(
-            compute_place("center", (400, 300), monitor, reserved, None, &others),
-            (760, 390)
-        );
+        // One the user moved away is in nobody's way.
+        let moved = Rect {
+            x: 30,
+            ..at(64, 200)
+        };
+        assert_eq!(place("top_right", &[moved]), (1496, 64));
+        assert_eq!(place("center", &[at(64, 200)]), (760, 390));
         // Off-screen requests are pulled back onto the monitor.
         assert_eq!(
             compute_place(
@@ -1100,5 +1191,24 @@ mod tests {
             ),
             (1520, 780)
         );
+    }
+
+    #[test]
+    fn only_panels_in_view_take_up_room() {
+        let client = |address: &str, workspace: i64, pinned: bool| {
+            json!({"address": address, "at": [workspace, 5], "size": [40, 30],
+                "workspace": {"id": workspace}, "pinned": pinned})
+        };
+        let clients = [
+            client("0x1", 1, false),
+            client("0x2", 1, false),
+            client("0x3", 2, false),
+            client("0x4", 3, true),
+            client("0x5", 1, false),
+        ];
+        let seen = in_view("0x1", &["0x2", "0x3", "0x4", "0x9"], &clients);
+        let places: Vec<i64> = seen.iter().map(|rect| rect.x).collect();
+        assert_eq!(places, [1, 3]);
+        assert_eq!((seen[0].y, seen[0].w, seen[0].h), (5, 40, 30));
     }
 }

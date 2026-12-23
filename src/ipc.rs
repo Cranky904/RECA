@@ -5,10 +5,10 @@
 use crate::{computer::Computer, config, desktop::Desktop, discord::Discord, intuition::Intuition};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::{UnixListener, UnixStream},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Interest},
+    net::{UnixListener, UnixStream, unix::OwnedWriteHalf},
     sync::mpsc,
 };
 
@@ -72,6 +72,22 @@ pub struct Services {
     pub discord: Option<Discord>,
 }
 
+/// Whoever sent a request, as long as they wait for the reply.
+pub struct Caller(OwnedWriteHalf);
+
+impl Caller {
+    /// Resolves once they are gone (a cancelled task's tools are stopped).
+    /// One that only finished sending is still there.
+    pub async fn gone(&self) {
+        while let Ok(ready) = self.0.ready(Interest::WRITABLE).await {
+            if ready.is_write_closed() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }
+}
+
 pub async fn serve(
     listener: UnixListener,
     commands: mpsc::UnboundedSender<Command>,
@@ -81,7 +97,8 @@ pub async fn serve(
         let commands = commands.clone();
         let services = services.clone();
         tokio::spawn(async move {
-            let (read, mut write) = stream.into_split();
+            let (read, write) = stream.into_split();
+            let mut caller = Caller(write);
             let mut lines = BufReader::new(read).lines();
             if let Ok(Some(line)) = lines.next_line().await {
                 let json_request = ["computer", "intuition", "desktop", "discord"]
@@ -92,8 +109,8 @@ pub async fn serve(
                             .map(|request| (service, request))
                     });
                 if let Some((service, request)) = json_request {
-                    let reply = json_reply(&services, service, request).await;
-                    let _ = write.write_all(format!("{reply}\n").as_bytes()).await;
+                    let reply = json_reply(&services, service, request, &caller).await;
+                    let _ = caller.0.write_all(format!("{reply}\n").as_bytes()).await;
                     return;
                 }
                 let reply = match Command::parse(&line) {
@@ -103,13 +120,13 @@ pub async fn serve(
                     }
                     None => format!("unknown command {:?}\n", line.trim()),
                 };
-                let _ = write.write_all(reply.as_bytes()).await;
+                let _ = caller.0.write_all(reply.as_bytes()).await;
             }
         });
     }
 }
 
-async fn json_reply(services: &Services, service: &str, request: &str) -> Value {
+async fn json_reply(services: &Services, service: &str, request: &str, caller: &Caller) -> Value {
     let request = match serde_json::from_str::<Value>(request) {
         Ok(request) => request,
         Err(error) => return json!({"ok": false, "error": format!("malformed request: {error}")}),
@@ -122,7 +139,7 @@ async fn json_reply(services: &Services, service: &str, request: &str) -> Value 
             )),
         },
         "desktop" => match &services.desktop {
-            Some(desktop) => desktop.handle(&request).await,
+            Some(desktop) => desktop.handle(&request, caller).await,
             None => Err(anyhow::anyhow!("RECA's desktop services aren't running")),
         },
         "discord" => match &services.discord {
@@ -200,6 +217,18 @@ pub async fn send(command: Command) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn callers_are_gone_only_when_they_hang_up() {
+        let (mut theirs, ours) = UnixStream::pair().unwrap();
+        let caller = Caller(ours.into_split().1);
+        // socat and the like finish sending, then wait for the reply.
+        theirs.shutdown().await.unwrap();
+        let wait = Duration::from_millis(700);
+        assert!(tokio::time::timeout(wait, caller.gone()).await.is_err());
+        drop(theirs);
+        assert!(tokio::time::timeout(wait, caller.gone()).await.is_ok());
+    }
 
     #[test]
     fn commands_round_trip_as_single_lines() {

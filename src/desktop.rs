@@ -56,7 +56,7 @@ impl Desktop {
         sound::chime(&self.sound_settings());
     }
 
-    pub async fn handle(&self, request: &Value) -> Result<Value> {
+    pub async fn handle(&self, request: &Value, caller: &ipc::Caller) -> Result<Value> {
         match request["op"].as_str().unwrap_or_default() {
             "clipboard_set" => {
                 let file = request["file"].as_str().map(config::expand_home);
@@ -76,7 +76,7 @@ impl Desktop {
                 };
                 Ok(json!({"stopped": stopped}))
             }
-            "panel_show" => self.panels.show(request).await,
+            "panel_show" => self.panels.show(request, caller).await,
             "panel_close" => {
                 self.panels
                     .close(

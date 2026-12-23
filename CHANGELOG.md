@@ -2,6 +2,15 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.8 — 2026-12-23
+
+### Fixed
+
+- New panels no longer cover open ones after another panel was closed or moved. They take the first free spot in their corner, and panels on other workspaces don't count.
+- When a task is cancelled while it waits for your answer in a panel, answering still works: RECA gets it as a new message. It used to be lost.
+- While a question panel waits, RECA's other tools keep working, and nothing is left running if Claude Code stops in the meantime.
+- Resizing an open panel keeps it where you moved it.
+
 ## 2.9.7 — 2026-12-23
 
 ### Fixed

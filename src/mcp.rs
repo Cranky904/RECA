@@ -20,31 +20,63 @@ static LAST_SHOT: Mutex<Option<(Mapping, Target)>> = Mutex::new(None);
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+    task::JoinSet,
+};
 
 /// `friend`: serve only what that friend's Discord chat may use.
 pub async fn serve(friend: Option<u64>) -> Result<()> {
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    let mut stdout = tokio::io::stdout();
-    while let Some(line) = lines.next_line().await? {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let response = match serde_json::from_str::<Value>(&line) {
-            Ok(request) => handle(request, friend).await,
-            Err(error) => Some(json!({
-                "jsonrpc": "2.0", "id": null,
-                "error": {"code": -32700, "message": format!("parse error: {error}")}
-            })),
+    answer(tokio::io::stdin(), tokio::io::stdout(), friend).await
+}
+
+/// Answers requests in order, so key presses and clicks stay in theirs. Only
+/// a panel that waits for the user doesn't hold the others up.
+async fn answer(
+    input: impl AsyncRead + Unpin,
+    mut output: impl AsyncWrite + Unpin,
+    friend: Option<u64>,
+) -> Result<()> {
+    let mut lines = BufReader::new(input).lines();
+    let mut waiting = JoinSet::new();
+    loop {
+        let response = tokio::select! {
+            line = lines.next_line() => {
+                let Some(line) = line? else {
+                    // Claude Code is gone; what still waits ends too.
+                    return Ok(());
+                };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<Value>(&line) {
+                    Ok(request) if waits_for_the_user(&request) => {
+                        waiting.spawn(handle(request, friend));
+                        continue;
+                    }
+                    Ok(request) => handle(request, friend).await,
+                    Err(error) => Some(json!({
+                        "jsonrpc": "2.0", "id": null,
+                        "error": {"code": -32700, "message": format!("parse error: {error}")}
+                    })),
+                }
+            }
+            Some(response) = waiting.join_next() => response?,
         };
         if let Some(response) = response {
             let mut bytes = serde_json::to_vec(&response)?;
             bytes.push(b'\n');
-            stdout.write_all(&bytes).await?;
-            stdout.flush().await?;
+            output.write_all(&bytes).await?;
+            output.flush().await?;
         }
     }
-    Ok(())
+}
+
+fn waits_for_the_user(request: &Value) -> bool {
+    let params = &request["params"];
+    request["method"] == "tools/call"
+        && params["name"] == "panel"
+        && params["arguments"]["wait_seconds"].as_f64().unwrap_or(0.0) > 0.0
 }
 
 async fn handle(request: Value, friend: Option<u64>) -> Option<Value> {
@@ -1038,6 +1070,18 @@ mod tests {
             let response = handle(request, Some(7)).await.unwrap();
             assert_eq!(response["result"]["isError"], true, "{name}");
         }
+    }
+
+    #[test]
+    fn only_question_panels_wait_for_the_user() {
+        let call = |name: &str, seconds: Value| {
+            waits_for_the_user(&json!({"id": 1, "method": "tools/call", "params":
+                {"name": name, "arguments": {"wait_seconds": seconds}}}))
+        };
+        assert!(call("panel", json!(60)));
+        assert!(!call("panel", json!(0)));
+        assert!(!call("panel", Value::Null));
+        assert!(!call("key", json!(60)));
     }
 
     #[test]
