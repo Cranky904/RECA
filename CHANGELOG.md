@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.19 — 2026-12-23
+
+### Fixed
+
+- A trigger for a window being focused fires when you switch to that window, not again every time its title changes (each browser tab, or a terminal that shows its progress). Hyprland announces both the same way. Switching to a tab whose title a trigger waits for still counts.
+
 ## 2.9.18 — 2026-12-23
 
 ### Fixed

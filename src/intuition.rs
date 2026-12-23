@@ -166,6 +166,9 @@ pub enum Observed {
         event: WindowEvent,
         class: String,
         title: String,
+        /// The class and title it had before, if this window was focused
+        /// already: Hyprland says "focused" again whenever they change.
+        before: Option<(String, String)>,
     },
     Process {
         event: ProcessEvent,
@@ -214,6 +217,7 @@ impl Observed {
                 event,
                 class,
                 title,
+                ..
             } => format!(
                 "a window {} (class {class}, title {title:?})",
                 match event {
@@ -317,8 +321,16 @@ impl Trigger {
                     event: seen,
                     class: seen_class,
                     title: seen_title,
+                    before,
                 },
-            ) => event == seen && matches(class, seen_class) && matches(title, seen_title),
+            ) => {
+                let wanted = |(seen_class, seen_title): (&str, &str)| {
+                    matches(class, seen_class) && matches(title, seen_title)
+                };
+                event == seen
+                    && wanted((seen_class, seen_title))
+                    && !before.as_ref().is_some_and(|(c, t)| wanted((c, t)))
+            }
             (
                 When::Process { name, event },
                 Observed::Process {
@@ -1449,14 +1461,13 @@ fn snapshot(path: &Path) -> HashMap<PathBuf, (SystemTime, u64)> {
 /// Follows Hyprland's event socket.
 async fn watch_windows(requests: mpsc::UnboundedSender<Request>) {
     loop {
-        // Remember window classes so close events can be matched by class.
-        let mut windows: HashMap<String, (String, String)> = HashMap::new();
+        let mut windows = Windows::default();
         if let Ok(reply) = hyprland_request("j/clients")
             && let Ok(Value::Array(clients)) = serde_json::from_str::<Value>(&reply)
         {
             for client in clients {
                 if let Some(address) = client["address"].as_str() {
-                    windows.insert(
+                    windows.known.insert(
                         address.trim_start_matches("0x").to_owned(),
                         (
                             client["class"].as_str().unwrap_or_default().to_owned(),
@@ -1466,10 +1477,15 @@ async fn watch_windows(requests: mpsc::UnboundedSender<Request>) {
                 }
             }
         }
+        if let Some(address) = windows::active_address() {
+            let address = address.trim_start_matches("0x").to_owned();
+            let named = windows.known.get(&address).cloned();
+            windows.focused = named.map(|(class, title)| (address, class, title));
+        }
         match windows::events().await {
             Ok(mut lines) => {
                 while let Ok(Some(line)) = lines.next_line().await {
-                    if let Some(observed) = parse_window_event(&line, &mut windows)
+                    if let Some(observed) = windows.event(&line)
                         && requests.send(Request::Observe(observed)).is_err()
                     {
                         return;
@@ -1482,55 +1498,70 @@ async fn watch_windows(requests: mpsc::UnboundedSender<Request>) {
     }
 }
 
-fn parse_window_event(
-    line: &str,
-    windows: &mut HashMap<String, (String, String)>,
-) -> Option<Observed> {
-    let (event, data) = line.split_once(">>")?;
-    match event {
-        "openwindow" => {
-            let mut parts = data.splitn(4, ',');
-            let address = parts.next()?.to_owned();
-            let _workspace = parts.next()?;
-            let class = parts.next()?.to_owned();
-            let title = parts.next().unwrap_or_default().to_owned();
-            windows.insert(address, (class.clone(), title.clone()));
-            Some(Observed::Window {
-                event: WindowEvent::Open,
-                class,
-                title,
-            })
-        }
-        "closewindow" => {
-            let (class, title) = windows.remove(data.trim())?;
-            Some(Observed::Window {
-                event: WindowEvent::Close,
-                class,
-                title,
-            })
-        }
-        "activewindow" => {
-            let (class, title) = data.split_once(',')?;
-            if class.is_empty() {
+/// What Hyprland's events said about the windows so far.
+#[derive(Default)]
+struct Windows {
+    /// Address → class and title, so close events can be matched by them.
+    known: HashMap<String, (String, String)>,
+    /// `activewindow` tells the class and title; the address follows in an
+    /// event of its own.
+    named: Option<(String, String)>,
+    /// The focused window's address, class and title.
+    focused: Option<(String, String, String)>,
+}
+
+impl Windows {
+    fn event(&mut self, line: &str) -> Option<Observed> {
+        let (event, data) = line.split_once(">>")?;
+        let (event, (class, title), before) = match event {
+            "openwindow" => {
+                let mut parts = data.splitn(4, ',');
+                let address = parts.next()?.to_owned();
+                let _workspace = parts.next()?;
+                let class = parts.next()?.to_owned();
+                let title = parts.next().unwrap_or_default().to_owned();
+                self.known.insert(address, (class.clone(), title.clone()));
+                (WindowEvent::Open, (class, title), None)
+            }
+            "closewindow" => {
+                let window = self.known.remove(data.trim())?;
+                (WindowEvent::Close, window, None)
+            }
+            "activewindow" => {
+                let (class, title) = data.split_once(',')?;
+                self.named = Some((class.to_owned(), title.to_owned()));
                 return None;
             }
-            Some(Observed::Window {
-                event: WindowEvent::Focus,
-                class: class.to_owned(),
-                title: title.to_owned(),
-            })
-        }
-        "windowtitlev2" => {
-            let (address, title) = data.split_once(',')?;
-            let entry = windows.get_mut(address)?;
-            entry.1 = title.to_owned();
-            Some(Observed::Window {
-                event: WindowEvent::Title,
-                class: entry.0.clone(),
-                title: title.to_owned(),
-            })
-        }
-        _ => None,
+            "activewindowv2" => {
+                // Without a class there's no window, or not one to tell yet.
+                let Some((class, title)) = self.named.take().filter(|(class, _)| !class.is_empty())
+                else {
+                    self.focused = None;
+                    return None;
+                };
+                let address = data.trim().to_owned();
+                let last = self
+                    .focused
+                    .replace((address.clone(), class.clone(), title.clone()));
+                let before = last
+                    .filter(|(last, ..)| *last == address)
+                    .map(|(_, class, title)| (class, title));
+                (WindowEvent::Focus, (class, title), before)
+            }
+            "windowtitlev2" => {
+                let (address, title) = data.split_once(',')?;
+                let entry = self.known.get_mut(address)?;
+                entry.1 = title.to_owned();
+                (WindowEvent::Title, entry.clone(), None)
+            }
+            _ => return None,
+        };
+        Some(Observed::Window {
+            event,
+            class,
+            title,
+            before,
+        })
     }
 }
 
@@ -1764,6 +1795,7 @@ mod tests {
             event: WindowEvent::Open,
             class: class.into(),
             title: String::new(),
+            before: None,
         };
         assert!(notification(media::NOTIFIER).is_ours() && window("reca-panel").is_ours());
         assert!(!notification("vesktop").is_ours() && !window("firefox").is_ours());
@@ -1815,12 +1847,14 @@ mod tests {
         assert!(window.accepts(&Observed::Window {
             event: WindowEvent::Open,
             class: "steam".into(),
-            title: "Steam".into()
+            title: "Steam".into(),
+            before: None,
         }));
         assert!(!window.accepts(&Observed::Window {
             event: WindowEvent::Close,
             class: "steam".into(),
-            title: String::new()
+            title: String::new(),
+            before: None,
         }));
         let failing = trigger(When::Command {
             contains: Some("cargo".into()),
@@ -1839,20 +1873,18 @@ mod tests {
 
     #[test]
     fn hyprland_events_are_parsed() {
-        let mut windows = HashMap::new();
-        let open = parse_window_event(
-            "openwindow>>abc123,2,firefox,Mozilla Firefox, again",
-            &mut windows,
-        );
+        let mut windows = Windows::default();
+        let open = windows.event("openwindow>>abc123,2,firefox,Mozilla Firefox, again");
         assert_eq!(
             open,
             Some(Observed::Window {
                 event: WindowEvent::Open,
                 class: "firefox".into(),
-                title: "Mozilla Firefox, again".into()
+                title: "Mozilla Firefox, again".into(),
+                before: None,
             })
         );
-        let title = parse_window_event("windowtitlev2>>abc123,New tab", &mut windows);
+        let title = windows.event("windowtitlev2>>abc123,New tab");
         assert!(matches!(
             title,
             Some(Observed::Window {
@@ -1860,16 +1892,48 @@ mod tests {
                 ..
             })
         ));
-        let close = parse_window_event("closewindow>>abc123", &mut windows);
+        let close = windows.event("closewindow>>abc123");
         assert_eq!(
             close,
             Some(Observed::Window {
                 event: WindowEvent::Close,
                 class: "firefox".into(),
-                title: "New tab".into()
+                title: "New tab".into(),
+                before: None,
             })
         );
-        assert_eq!(parse_window_event("workspace>>2", &mut windows), None);
+        assert_eq!(windows.event("workspace>>2"), None);
+    }
+
+    #[test]
+    fn focus_triggers_dont_fire_for_every_new_title() {
+        let focus = |class: Option<&str>, title: Option<&str>| {
+            trigger(When::Window {
+                event: WindowEvent::Focus,
+                class: class.map(str::to_owned),
+                title: title.map(str::to_owned),
+            })
+        };
+        let (firefox, youtube) = (focus(Some("firefox"), None), focus(None, Some("youtube")));
+        let mut windows = Windows::default();
+        // Hyprland repeats both events when the focused window's title changes.
+        let mut fires = |address: &str, named: &str| {
+            assert_eq!(windows.event(&format!("activewindow>>{named}")), None);
+            let seen = windows.event(&format!("activewindowv2>>{address}"));
+            [&firefox, &youtube].map(|t| seen.as_ref().is_some_and(|seen| t.accepts(seen)))
+        };
+        assert_eq!(fires("a1", "firefox,News"), [true, false]);
+        assert_eq!(fires("a1", "firefox,News (1)"), [false, false]);
+        // Switching to a tab that a trigger waits for still counts, once.
+        assert_eq!(fires("a1", "firefox,Cats - YouTube"), [false, true]);
+        assert_eq!(fires("a1", "firefox,Dogs, too - YouTube"), [false, false]);
+        assert_eq!(fires("b2", "kitty,fish"), [false, false]);
+        assert_eq!(fires("a1", "firefox,Dogs, too - YouTube"), [true, true]);
+        // Nothing has focus for a while.
+        assert_eq!(fires("", ","), [false, false]);
+        assert_eq!(fires("a1", "firefox,News"), [true, false]);
+        // Another window of the same program.
+        assert_eq!(fires("c3", "firefox,News"), [true, false]);
     }
 
     #[test]
