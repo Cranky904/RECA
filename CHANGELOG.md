@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.76 — 2026-12-23
+
+### Added
+
+- When Claude can't be reached, a notification tells you after a few seconds, and why (no internet, overloaded). The spark used to turn for three minutes before you heard anything. RECA still keeps trying, and a double tap stops it.
+
 ## 2.9.75 — 2026-12-23
 
 ### Fixed

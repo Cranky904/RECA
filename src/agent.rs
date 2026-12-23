@@ -37,6 +37,10 @@ pub const NO_CONVERSATION: &str = "No conversation found";
 /// How long Claude Code may take to read a message, also while it starts.
 const PATIENCE: Duration = Duration::from_secs(15);
 
+/// After this many tries to reach Claude, which take a few seconds, the user
+/// should know. Claude Code goes on for minutes.
+const QUIET_RETRIES: u64 = 3;
+
 /// How often to look whether the conversation has been idle for too long.
 const IDLE_CHECK: Duration = Duration::from_secs(30);
 
@@ -69,6 +73,8 @@ pub enum Event {
     Cancelled(Origin),
     /// Claude has read this request and is on it.
     Underway(String),
+    /// Claude can't be reached, for this reason. It isn't given up yet.
+    Unreachable(String),
     /// Claude Code ended in the middle of a task, and with it whatever it was
     /// still doing on this computer.
     Stopped,
@@ -122,6 +128,7 @@ impl Agent {
             tools: Vec::new(),
             activity: None,
             own_turn: false,
+            unreachable: false,
             tasks: HashMap::new(),
             finished_for: None,
         };
@@ -295,6 +302,8 @@ struct Manager {
     /// A turn is running that nobody asked for: Claude Code goes on by itself
     /// when something it left running in the background is done.
     own_turn: bool,
+    /// The user knows that Claude can't be reached right now.
+    unreachable: bool,
     /// Who asked for what runs in the background, by Claude Code's task IDs.
     tasks: HashMap<String, Origin>,
     /// Who asked for the task that finished last, and so for the turn that
@@ -686,6 +695,19 @@ impl Manager {
                     self.goes_on_by_itself();
                 }
             }
+            Some("system") if value["subtype"] == "api_retry" => {
+                if value["attempt"].as_u64() > Some(QUIET_RETRIES)
+                    && self.origin == Origin::Desktop
+                    && !std::mem::replace(&mut self.unreachable, true)
+                {
+                    let reason = match value["error_status"].as_u64() {
+                        None => "Is the internet down?".into(),
+                        Some(529) => "Too many people are using it.".into(),
+                        Some(status) => format!("It answers with error {status}."),
+                    };
+                    let _ = self.events.send(Event::Unreachable(reason));
+                }
+            }
             Some("system") if value["subtype"] == "background_tasks_changed" => {
                 if let Some(running) = value["tasks"].as_array() {
                     self.tasks
@@ -718,6 +740,7 @@ impl Manager {
             Some("rate_limit_event") => usage::save(&value["rate_limit_info"]),
             Some("assistant") => {
                 // Subagents may go on in the background after a turn.
+                self.unreachable = false;
                 if value["parent_tool_use_id"].is_null() {
                     self.goes_on_by_itself();
                     self.report_underway();
@@ -988,6 +1011,7 @@ impl Manager {
         };
         self.generation += 1;
         self.tasks.clear();
+        self.unreachable = false;
         self.finished_for = None;
         if let Some(pid) = running.child.id() {
             // The whole group: subagents, shells and MCP servers included.
@@ -1269,6 +1293,7 @@ mod tests {
             tools: Vec::new(),
             activity: None,
             own_turn: false,
+            unreachable: false,
             tasks: HashMap::new(),
             finished_for: None,
         };
@@ -1440,6 +1465,28 @@ mod tests {
                 here: false
             })
         );
+    }
+
+    #[tokio::test]
+    async fn the_user_hears_once_that_claude_cant_be_reached() {
+        let (mut manager, mut received) = manager("/nonexistent/claude");
+        let (output, _lines) = mpsc::unbounded_channel();
+        let retry = |attempt: u64, status: Value| {
+            json!({"type": "system", "subtype": "api_retry",
+                "attempt": attempt, "error_status": status})
+        };
+        manager.pending = vec![sent("1")];
+        for attempt in 1..=6 {
+            manager.handle(retry(attempt, Value::Null), &output).await;
+            assert_eq!(received.try_recv().is_ok(), attempt == 4, "{attempt}");
+        }
+        // It works again, and later it doesn't.
+        let words = json!({"type": "assistant", "message": {"content": []}});
+        manager.handle(words, &output).await;
+        while received.try_recv().is_ok() {}
+        manager.handle(retry(5, json!(500)), &output).await;
+        let reason = "It answers with error 500.".into();
+        assert_eq!(received.try_recv(), Ok(Event::Unreachable(reason)));
     }
 
     #[tokio::test]

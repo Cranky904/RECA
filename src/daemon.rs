@@ -649,6 +649,12 @@ impl Daemon {
                 return;
             }
             agent::Event::Cancelled(Origin::Desktop) => self.reminders.clear(),
+            agent::Event::Unreachable(reason) => {
+                eprintln!("reca: can't reach Claude: {reason}");
+                let text = format!("{reason} RECA keeps trying for a few minutes.");
+                notify("Can't reach Claude", &text, None);
+                return;
+            }
             agent::Event::Underway(message) => {
                 for reminder in &mut self.reminders {
                     if reminder.message == message {
@@ -750,12 +756,7 @@ impl Daemon {
         for text in overdue(&mut self.reminders, Instant::now()) {
             // The bubble shows that RECA is working.
             self.desktop.chime();
-            tokio::spawn(async move {
-                let notification = json!({"title": "Reminder", "body": text, "timeout_seconds": 0});
-                if let Err(error) = media::notify(&notification).await {
-                    eprintln!("reca: could not show a reminder: {error:#}");
-                }
-            });
+            notify("Reminder", &text, Some(0));
         }
     }
 
@@ -871,6 +872,16 @@ impl Daemon {
             self.popup.show(view);
         }
     }
+}
+
+/// Tells the user something while the bubble shows that RECA is working.
+fn notify(title: &str, text: &str, seconds: Option<u32>) {
+    let notification = json!({"title": title, "body": text, "timeout_seconds": seconds});
+    tokio::spawn(async move {
+        if let Err(error) = media::notify(&notification).await {
+            eprintln!("reca: could not show a notification: {error:#}");
+        }
+    });
 }
 
 /// Used by `reca download-models`.
