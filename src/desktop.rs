@@ -68,7 +68,7 @@ impl Desktop {
                 .await?;
                 Ok(json!({"message": message}))
             }
-            "music" => self.music(request).await,
+            "music" => self.music(request, caller).await,
             "stop_sound" => {
                 let stopped = match self.music.lock().await.take() {
                     Some(mut child) => child.try_wait().ok().flatten().is_none(),
@@ -101,7 +101,7 @@ impl Desktop {
         }
     }
 
-    async fn music(&self, request: &Value) -> Result<Value> {
+    async fn music(&self, request: &Value, caller: &ipc::Caller) -> Result<Value> {
         let score = Score::parse(&request["score"])?;
         let settings = self.sound_settings();
         let soundfont = sound::soundfont(&settings)?;
@@ -113,7 +113,10 @@ impl Desktop {
             .with_context(|| format!("writing {}", midi.display()))?;
         // Not over the file that may still be playing.
         let rendered = dir.join("next.wav");
-        sound::render(&midi, &rendered, &soundfont).await?;
+        tokio::select! {
+            result = sound::render(&midi, &rendered, &soundfont) => result?,
+            () = caller.gone() => bail!("the task was cancelled while the music was rendered"),
+        }
         std::fs::rename(&rendered, &wav).with_context(|| format!("saving {}", wav.display()))?;
 
         let mut saved = None;

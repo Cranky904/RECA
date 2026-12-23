@@ -3,7 +3,7 @@ members = [".", "reca-popup"]
 
 [package]
 name = "reca"
-version = "2.9.27"
+version = "2.9.28"
 description = "A voice-summoned personal computer assistant"
 license = "MIT"
 edition = "2024"

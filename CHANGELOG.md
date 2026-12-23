@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.28 — 2026-12-23
+
+### Fixed
+
+- Cancelling while RECA is still rendering music stops it. The music used to start playing a moment later anyway.
+
 ## 2.9.27 — 2026-12-23
 
 ### Fixed
