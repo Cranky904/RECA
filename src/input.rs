@@ -13,7 +13,11 @@ use std::{
     collections::BTreeSet,
     io::{Read, Write},
     os::{fd::AsFd, unix::net::UnixStream},
-    sync::mpsc as std_mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc as std_mpsc,
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
@@ -273,6 +277,7 @@ fn char_keysym(character: char) -> String {
 }
 
 /// The generated keymap: modifiers first, then keysyms as they are needed.
+#[derive(Debug, Clone)]
 struct Keymap {
     keysyms: Vec<String>,
     uploaded: bool,
@@ -302,6 +307,34 @@ impl Keymap {
         self.keysyms.push(keysym.to_owned());
         self.uploaded = false;
         Ok(self.keysyms.len() as u32)
+    }
+
+    /// The keycodes that type `text`, each run with the keymap it needs.
+    /// Text with more distinct characters than fit in one keymap takes
+    /// several; `fixed` forbids that, because keys of the current one are
+    /// held down.
+    fn runs(&self, text: &str, fixed: bool) -> Result<Vec<(Self, Vec<u32>)>> {
+        let mut runs = Vec::new();
+        let mut keymap = self.clone();
+        let mut codes = Vec::new();
+        for character in text.chars() {
+            // Other control characters have no key.
+            if character.is_control() && !matches!(character, '\n' | '\t') {
+                continue;
+            }
+            let keysym = char_keysym(character);
+            let code = match keymap.code(&keysym) {
+                Err(_) if !fixed => {
+                    let full = std::mem::replace(&mut keymap, Self::new());
+                    runs.push((full, std::mem::take(&mut codes)));
+                    keymap.code(&keysym)?
+                }
+                code => code?,
+            };
+            codes.push(code);
+        }
+        runs.push((keymap, codes));
+        Ok(runs)
     }
 
     fn text(&self) -> String {
@@ -416,9 +449,16 @@ pub struct Held {
     pub buttons: Vec<String>,
 }
 
+/// A job, how many interruptions there had been when it was given, and where
+/// its result goes.
+type Submitted = (Job, u64, oneshot::Sender<Result<Held>>);
+
 #[derive(Clone)]
 pub struct VirtualInput {
-    jobs: std_mpsc::Sender<(Job, oneshot::Sender<Result<Held>>)>,
+    jobs: std_mpsc::Sender<Submitted>,
+    interruptions: Arc<AtomicU64>,
+    /// How many there had been when the request behind the jobs came in.
+    known: Option<u64>,
 }
 
 impl VirtualInput {
@@ -426,17 +466,41 @@ impl VirtualInput {
     /// missing compositor feature surfaces as a tool error, not a crash.
     pub fn spawn() -> Result<Self> {
         let (jobs, receiver) = std_mpsc::channel();
+        let interruptions = Arc::new(AtomicU64::new(0));
+        let seen = interruptions.clone();
         std::thread::Builder::new()
             .name("reca-input".into())
-            .spawn(move || run(receiver))
+            .spawn(move || run(receiver, seen))
             .context("starting the input thread")?;
-        Ok(Self { jobs })
+        Ok(Self {
+            jobs,
+            interruptions,
+            known: None,
+        })
+    }
+
+    /// For the jobs of one request: once interrupted, the rest of them are
+    /// dropped too, so a click never follows a move that was cancelled.
+    pub fn for_one_request(&self) -> Self {
+        Self {
+            known: Some(self.interruptions.load(Ordering::SeqCst)),
+            ..self.clone()
+        }
+    }
+
+    /// Stops what is being typed, held or dragged right now, and everything
+    /// waiting after it. All keys and buttons are let go.
+    pub fn interrupt(&self) {
+        self.interruptions.fetch_add(1, Ordering::SeqCst);
     }
 
     async fn submit(&self, job: Job) -> Result<Held> {
         let (reply, result) = oneshot::channel();
+        let known = self
+            .known
+            .unwrap_or_else(|| self.interruptions.load(Ordering::SeqCst));
         self.jobs
-            .send((job, reply))
+            .send((job, known, reply))
             .map_err(|_| anyhow!("the input thread stopped"))?;
         result
             .await
@@ -545,13 +609,26 @@ struct Devices {
     held_keys: BTreeSet<u32>,
     held_modifiers: BTreeSet<Modifier>,
     held_buttons: BTreeSet<Button>,
+    /// Everything pressed at this moment, also in the middle of a job.
+    down_keys: BTreeSet<u32>,
+    down_buttons: BTreeSet<u32>,
+    interruptions: Arc<AtomicU64>,
+    /// How many of them the current job already knows about.
+    known: u64,
 }
 
-fn run(jobs: std_mpsc::Receiver<(Job, oneshot::Sender<Result<Held>>)>) {
+const INTERRUPTED: &str = "stopped, because the task was cancelled";
+
+fn run(jobs: std_mpsc::Receiver<Submitted>, interruptions: Arc<AtomicU64>) {
     let mut devices: Option<Devices> = None;
-    while let Ok((job, reply)) = jobs.recv() {
+    while let Ok((job, known, reply)) = jobs.recv() {
+        let interrupted = || interruptions.load(Ordering::SeqCst) != known;
+        if interrupted() && !matches!(job, Job::ReleaseAll | Job::Status) {
+            let _ = reply.send(Err(anyhow!(INTERRUPTED)));
+            continue;
+        }
         if devices.is_none() {
-            match Devices::connect() {
+            match Devices::connect(interruptions.clone()) {
                 Ok(connected) => devices = Some(connected),
                 Err(error) => {
                     let _ = reply.send(Err(error));
@@ -562,9 +639,14 @@ fn run(jobs: std_mpsc::Receiver<(Job, oneshot::Sender<Result<Held>>)>) {
         let Some(active) = devices.as_mut() else {
             continue;
         };
+        active.known = known;
         let result = active.execute(job).and_then(|()| active.sync());
-        let held = active.held();
         if result.is_err() {
+            // It may have stopped halfway through a key press or a drag.
+            active.release_all();
+        }
+        let held = active.held();
+        if result.is_err() && active.sync().is_err() {
             // A broken connection is rebuilt on the next request.
             devices = None;
         }
@@ -573,7 +655,7 @@ fn run(jobs: std_mpsc::Receiver<(Job, oneshot::Sender<Result<Held>>)>) {
 }
 
 impl Devices {
-    fn connect() -> Result<Self> {
+    fn connect(interruptions: Arc<AtomicU64>) -> Result<Self> {
         let connection =
             Connection::connect_to_env().context("could not connect to the Wayland display")?;
         let (globals, queue) =
@@ -601,6 +683,10 @@ impl Devices {
             held_keys: BTreeSet::new(),
             held_modifiers: BTreeSet::new(),
             held_buttons: BTreeSet::new(),
+            down_keys: BTreeSet::new(),
+            down_buttons: BTreeSet::new(),
+            interruptions,
+            known: 0,
         };
         devices.upload_keymap()?;
         devices.sync()?;
@@ -663,12 +749,17 @@ impl Devices {
         self.keyboard.modifiers(mask, 0, 0, 0);
     }
 
-    fn key_event(&self, code: u32, down: bool) {
+    fn key_event(&mut self, code: u32, down: bool) {
+        if down {
+            self.down_keys.insert(code);
+        } else {
+            self.down_keys.remove(&code);
+        }
         self.keyboard.key(self.time(), code, u32::from(down));
     }
 
     /// Presses modifiers not already held, returning the ones it pressed.
-    fn press_modifiers(&self, modifiers: &[Modifier]) -> Vec<Modifier> {
+    fn press_modifiers(&mut self, modifiers: &[Modifier]) -> Vec<Modifier> {
         let mut pressed = Vec::new();
         for &modifier in modifiers {
             if self.held_modifiers.contains(&modifier) || pressed.contains(&modifier) {
@@ -681,7 +772,7 @@ impl Devices {
         pressed
     }
 
-    fn release_modifiers(&self, pressed: &[Modifier]) {
+    fn release_modifiers(&mut self, pressed: &[Modifier]) {
         for (index, &modifier) in pressed.iter().enumerate().rev() {
             self.key_event(modifier.slot() as u32 + 1, false);
             self.send_modifiers(self.modifier_mask(&pressed[..index]));
@@ -713,9 +804,8 @@ impl Devices {
                 horizontal,
                 vertical,
             } => {
-                self.scroll(Axis::HorizontalScroll, horizontal);
-                self.scroll(Axis::VerticalScroll, vertical);
-                Ok(())
+                self.scroll(Axis::HorizontalScroll, horizontal)?;
+                self.scroll(Axis::VerticalScroll, vertical)
             }
             Job::ReleaseAll => {
                 self.release_all();
@@ -725,6 +815,17 @@ impl Devices {
         }
     }
 
+    /// The keycodes of the chords' keys, in the current keymap.
+    fn codes(&mut self, chords: &[Chord]) -> Result<Vec<Option<u32>>> {
+        chords
+            .iter()
+            .map(|chord| {
+                let keysym = chord.key.as_deref();
+                keysym.map(|keysym| self.keymap.code(keysym)).transpose()
+            })
+            .collect()
+    }
+
     fn keys(
         &mut self,
         chords: &[Chord],
@@ -732,15 +833,14 @@ impl Devices {
         repeat: u32,
         hold: Duration,
     ) -> Result<()> {
-        let mut codes = Vec::with_capacity(chords.len());
-        for chord in chords {
-            let code = chord
-                .key
-                .as_deref()
-                .map(|keysym| self.keymap.code(keysym))
-                .transpose()?;
-            codes.push(code);
-        }
+        let codes = match self.codes(chords) {
+            Err(_) if self.held_keys.is_empty() => {
+                // Earlier typing filled the keymap up.
+                self.keymap = Keymap::new();
+                self.codes(chords)?
+            }
+            codes => codes?,
+        };
         self.upload_keymap()?;
         let tap = hold.max(Duration::from_millis(12));
         for _ in 0..repeat {
@@ -787,28 +887,15 @@ impl Devices {
     }
 
     fn type_text(&mut self, text: &str, delay: Duration) -> Result<()> {
-        let mut codes = Vec::with_capacity(text.len());
-        for character in text.chars() {
-            if character == '\r' {
-                continue;
+        for (keymap, codes) in self.keymap.runs(text, !self.held_keys.is_empty())? {
+            self.keymap = keymap;
+            self.upload_keymap()?;
+            for code in codes {
+                self.key_event(code, true);
+                self.flush_wait(Duration::from_millis(2))?;
+                self.key_event(code, false);
+                self.flush_wait(delay)?;
             }
-            let keysym = char_keysym(character);
-            codes.push(match self.keymap.code(&keysym) {
-                Ok(code) => code,
-                Err(_) if self.held_keys.is_empty() => {
-                    // Start a fresh keymap for very long, varied text.
-                    self.keymap = Keymap::new();
-                    self.keymap.code(&keysym)?
-                }
-                Err(error) => return Err(error),
-            });
-        }
-        self.upload_keymap()?;
-        for code in codes {
-            self.key_event(code, true);
-            self.flush_wait(Duration::from_millis(2))?;
-            self.key_event(code, false);
-            self.flush_wait(delay)?;
         }
         Ok(())
     }
@@ -869,7 +956,7 @@ impl Devices {
             let x = from.0 + (to.0 - from.0) * step / STEPS;
             let y = from.1 + (to.1 - from.1) * step / STEPS;
             move_cursor(x, y)?;
-            std::thread::sleep(Duration::from_millis(16));
+            self.flush_wait(Duration::from_millis(16))?;
         }
         self.flush_wait(Duration::from_millis(60))?;
         self.pointer_button(button.code(), false);
@@ -877,17 +964,19 @@ impl Devices {
         Ok(())
     }
 
-    fn pointer_button(&self, code: u32, down: bool) {
+    fn pointer_button(&mut self, code: u32, down: bool) {
         let state = if down {
+            self.down_buttons.insert(code);
             ButtonState::Pressed
         } else {
+            self.down_buttons.remove(&code);
             ButtonState::Released
         };
         self.pointer.button(self.time(), code, state);
         self.pointer.frame();
     }
 
-    fn scroll(&self, axis: Axis, steps: i32) {
+    fn scroll(&self, axis: Axis, steps: i32) -> Result<()> {
         for _ in 0..steps.unsigned_abs().min(100) {
             let value = 15.0 * steps.signum() as f64;
             self.pointer.axis_source(AxisSource::Wheel);
@@ -898,30 +987,38 @@ impl Devices {
                 self.pointer.axis(self.time(), axis, value);
             }
             self.pointer.frame();
-            let _ = self.queue.flush();
-            std::thread::sleep(Duration::from_millis(12));
+            self.flush_wait(Duration::from_millis(12))?;
         }
+        Ok(())
     }
 
     fn release_all(&mut self) {
-        for code in std::mem::take(&mut self.held_keys) {
+        self.held_keys.clear();
+        self.held_modifiers.clear();
+        self.held_buttons.clear();
+        for code in self.down_keys.clone() {
             self.key_event(code, false);
         }
-        for modifier in std::mem::take(&mut self.held_modifiers) {
-            self.key_event(modifier.slot() as u32 + 1, false);
-        }
         self.send_modifiers(0);
-        for button in std::mem::take(&mut self.held_buttons) {
-            self.pointer_button(button.code(), false);
+        for code in self.down_buttons.clone() {
+            self.pointer_button(code, false);
         }
     }
 
+    /// Sends what's pending and waits, unless the job is interrupted.
     fn flush_wait(&self, wait: Duration) -> Result<()> {
         self.queue.flush().context("lost the Wayland connection")?;
-        if !wait.is_zero() {
-            std::thread::sleep(wait);
+        let until = Instant::now() + wait;
+        loop {
+            if self.interruptions.load(Ordering::SeqCst) != self.known {
+                bail!(INTERRUPTED);
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(left.min(Duration::from_millis(20)));
         }
-        Ok(())
     }
 }
 
@@ -1017,5 +1114,34 @@ mod tests {
         let text = keymap.text();
         assert!(text.contains("key <I14> { [ a ] };"));
         assert!(text.contains("modifier_map Mod4 { <I12> };"));
+    }
+
+    #[test]
+    fn text_with_many_characters_takes_several_keymaps() {
+        // 700 different characters, then one from the beginning again.
+        let mut text: String = ('\u{4e00}'..).take(700).collect();
+        text.push_str("a\u{4e00}\u{7}\r\n");
+        let mut keymap = Keymap::new();
+        keymap.code("b").unwrap();
+        let runs = keymap.runs(&text, false).unwrap();
+        assert_eq!(runs.len(), 3);
+        let typed: Vec<&str> = runs
+            .iter()
+            .flat_map(|(keymap, codes)| {
+                assert!(keymap.keysyms.len() <= MAX_KEYS);
+                codes
+                    .iter()
+                    .map(|code| keymap.keysyms[*code as usize - 1].as_str())
+            })
+            .collect();
+        let expected: Vec<String> = text
+            .chars()
+            .filter(|c| !matches!(c, '\u{7}' | '\r'))
+            .map(char_keysym)
+            .collect();
+        assert_eq!(typed, expected);
+        // Held keys belong to the current keymap.
+        assert!(keymap.runs(&text, true).is_err());
+        assert_eq!(keymap.runs("bab", true).unwrap()[0].1, [6, 7, 6]);
     }
 }

@@ -188,7 +188,7 @@ pub async fn run() -> Result<()> {
             Some(action) = actions.recv() => daemon.hotkey_action(action).await,
             Some(level) = levels.recv() => daemon.popup.level(level),
             Some(result) = transcripts.recv() => daemon.transcribed(result),
-            Some(event) = agent_events.recv() => daemon.agent_event(event),
+            Some(event) = agent_events.recv() => daemon.agent_event(event).await,
             Some(message) = fired.recv() => daemon.intuition(message),
             Some(message) = discord_messages.recv() => daemon.discord_message(message),
             Some(()) = dismissed.recv() => {
@@ -378,7 +378,7 @@ impl Daemon {
         self.agent.send(Origin::Desktop, text);
     }
 
-    fn agent_event(&mut self, event: agent::Event) {
+    async fn agent_event(&mut self, event: agent::Event) {
         match event {
             agent::Event::Busy { any, here } => {
                 self.agent_busy = any;
@@ -398,6 +398,10 @@ impl Daemon {
                 return;
             }
             agent::Event::Cancelled(Origin::Desktop) => {}
+            agent::Event::Stopped => {
+                self.release_computer().await;
+                return;
+            }
             agent::Event::Reply(Origin::Desktop, Some(text)) => {
                 self.desktop.chime();
                 self.message = Some(Message {

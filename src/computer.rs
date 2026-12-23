@@ -18,6 +18,8 @@ use std::{
 struct Session {
     cursor: Option<Cursor>,
     active: bool,
+    /// Requests being carried out right now.
+    running: usize,
     last: Instant,
 }
 
@@ -48,13 +50,15 @@ impl Computer {
             session: Mutex::new(Session {
                 cursor,
                 active: false,
+                running: 0,
                 last: Instant::now(),
             }),
         })
     }
 
-    fn mark_active(&self) {
+    fn started(&self) {
         if let Ok(mut session) = self.session.lock() {
+            session.running += 1;
             session.last = Instant::now();
             if !session.active {
                 session.active = true;
@@ -65,18 +69,29 @@ impl Computer {
         }
     }
 
-    /// How long the agent has been idle while in control, if it is.
-    pub fn idle(&self) -> Option<Duration> {
-        let session = self.session.lock().ok()?;
-        session.active.then(|| session.last.elapsed())
+    /// A request ended. Control may have been taken back in the meantime.
+    fn ended(&self) {
+        if let Ok(mut session) = self.session.lock() {
+            session.running = session.running.saturating_sub(1);
+            session.last = Instant::now();
+        }
     }
 
-    /// Gives control back: releases anything held and restores the cursor.
+    /// How long the agent has been idle while in control, if it is. Typing a
+    /// long text isn't idling.
+    pub fn idle(&self) -> Option<Duration> {
+        let session = self.session.lock().ok()?;
+        (session.active && session.running == 0).then(|| session.last.elapsed())
+    }
+
+    /// Gives control back: stops what's still going on, releases anything
+    /// held and restores the cursor.
     pub async fn finish(&self) {
         let active = self.session.lock().map(|s| s.active).unwrap_or(false);
         if !active {
             return;
         }
+        self.input.interrupt();
         if let Err(error) = self.input.release_all().await {
             eprintln!("reca: could not release keys: {error:#}");
         }
@@ -89,9 +104,9 @@ impl Computer {
     }
 
     pub async fn handle(&self, request: &Value) -> Result<Value> {
-        self.mark_active();
-        let result = self.execute(request).await;
-        self.mark_active();
+        self.started();
+        let result = Self::execute(&self.input.for_one_request(), request).await;
+        self.ended();
         let held = result?;
         let cursor = input::hyprland_request("j/cursorpos")
             .ok()
@@ -105,7 +120,7 @@ impl Computer {
         }))
     }
 
-    async fn execute(&self, request: &Value) -> Result<input::Held> {
+    async fn execute(input: &VirtualInput, request: &Value) -> Result<input::Held> {
         match request["op"].as_str().unwrap_or_default() {
             "keys" => {
                 let chords = string_list(&request["keys"])?
@@ -124,7 +139,7 @@ impl Computer {
                 let repeat = request["repeat"].as_u64().unwrap_or(1).clamp(1, 100) as u32;
                 let hold =
                     Duration::from_millis(request["hold_ms"].as_u64().unwrap_or(0).min(10_000));
-                self.input.keys(chords, action, repeat, hold).await
+                input.keys(chords, action, repeat, hold).await
             }
             "type" => {
                 let text = request["text"]
@@ -136,15 +151,15 @@ impl Computer {
                 }
                 let delay =
                     Duration::from_millis(request["delay_ms"].as_u64().unwrap_or(6).min(200));
-                self.input.type_text(text.to_owned(), delay).await
+                input.type_text(text.to_owned(), delay).await
             }
-            "mouse" => self.mouse(request).await,
-            "release" => self.input.release_all().await,
+            "mouse" => Self::mouse(input, request).await,
+            "release" => input.release_all().await,
             other => bail!("unknown computer operation {other:?}"),
         }
     }
 
-    async fn mouse(&self, request: &Value) -> Result<input::Held> {
+    async fn mouse(input: &VirtualInput, request: &Value) -> Result<input::Held> {
         let action = request["action"].as_str().unwrap_or("click");
         let button = Button::parse(request["button"].as_str().unwrap_or("left"))?;
         let modifiers = string_list(&request["modifiers"])?
@@ -161,31 +176,23 @@ impl Computer {
         if let Some((x, y)) = at
             && action != "drag"
         {
-            self.input.move_to(x, y).await?;
+            input.move_to(x, y).await?;
         }
         match action {
             "move" => {
                 if at.is_none() {
                     bail!("move needs x and y");
                 }
-                self.input.status().await
+                input.status().await
             }
-            "click" => {
-                self.input
-                    .button(button, ButtonAction::Click, modifiers)
-                    .await
-            }
+            "click" => input.button(button, ButtonAction::Click, modifiers).await,
             "double_click" => {
-                self.input
+                input
                     .button(button, ButtonAction::DoubleClick, modifiers)
                     .await
             }
-            "down" => {
-                self.input
-                    .button(button, ButtonAction::Down, modifiers)
-                    .await
-            }
-            "up" => self.input.button(button, ButtonAction::Up, modifiers).await,
+            "down" => input.button(button, ButtonAction::Down, modifiers).await,
+            "up" => input.button(button, ButtonAction::Up, modifiers).await,
             "scroll" => {
                 let horizontal = request["scroll_x"].as_i64().unwrap_or(0).clamp(-100, 100) as i32;
                 let vertical = request["scroll_y"].as_i64().unwrap_or(0).clamp(-100, 100) as i32;
@@ -194,12 +201,12 @@ impl Computer {
                         "scroll needs scroll_x or scroll_y (in wheel clicks; positive is down/right)"
                     );
                 }
-                self.input.scroll(horizontal, vertical).await
+                input.scroll(horizontal, vertical).await
             }
             "drag" => {
                 let from = at.context("drag needs x and y (the start)")?;
                 let to = point(request, "to_x", "to_y")?.context("drag needs to_x and to_y")?;
-                self.input.drag(button, from, to, modifiers).await
+                input.drag(button, from, to, modifiers).await
             }
             other => bail!(
                 "unknown mouse action {other:?}; use move, click, double_click, down, up, scroll or drag"

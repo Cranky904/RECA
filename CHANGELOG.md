@@ -2,6 +2,14 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.6 — 2026-12-23
+
+### Fixed
+
+- Cancelling a task stops RECA's typing, key repeats and drags at once, and lets go of every key and button. It used to finish them first, and RECA didn't react to anything until then. This also works for tasks cancelled from Discord.
+- Typing a long text no longer freezes RECA after 20 seconds.
+- Text with very many different characters (Chinese or Japanese, for example) is typed correctly. Beyond about 240 of them the wrong characters came out, and later key presses could fail.
+
 ## 2.9.5 — 2026-12-23
 
 ### Fixed

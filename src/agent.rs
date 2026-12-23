@@ -61,6 +61,9 @@ pub enum Event {
     Error(Origin, String),
     /// A request was dropped before it finished.
     Cancelled(Origin),
+    /// Claude Code ended in the middle of a task, and with it whatever it was
+    /// still doing on this computer.
+    Stopped,
     /// Something the user should know that doesn't end their request.
     Notice(String),
     /// The icon for the tool the agent is using right now (see
@@ -427,6 +430,7 @@ impl Manager {
         // Killing and resuming is deterministic, unlike interrupting a turn
         // that may have more queued messages behind it.
         self.stop().await;
+        let _ = self.events.send(Event::Stopped);
         self.pending.clear();
         self.reply = None;
         self.restart_after_turn = false;
@@ -507,6 +511,7 @@ impl Manager {
                     } else {
                         format!("Claude Code stopped: {detail}")
                     };
+                    let _ = self.events.send(Event::Stopped);
                     let _ = self.events.send(Event::Error(self.origin, message));
                     self.set_origin(Origin::Desktop);
                     self.report_busy();
@@ -1053,6 +1058,8 @@ mod tests {
             received.try_recv(),
             Ok(Event::Cancelled(Origin::Discord(7)))
         );
+        // Only that ends what Claude Code was doing on the computer.
+        assert_eq!(received.try_recv(), Ok(Event::Stopped));
         assert!(manager.pending.is_empty());
     }
 
