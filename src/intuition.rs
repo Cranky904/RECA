@@ -220,6 +220,10 @@ pub enum Observed {
         event: ProcessEvent,
         name: String,
         pid: u32,
+        /// The other name when one program replaced another in the same
+        /// process: what a wrapper script starts at its end, or what `cargo
+        /// run` has built.
+        swapped: Option<String>,
     },
     Command {
         line: String,
@@ -273,7 +277,9 @@ impl Observed {
                     WindowEvent::Title => "changed its title",
                 }
             ),
-            Self::Process { event, name, pid } => format!(
+            Self::Process {
+                event, name, pid, ..
+            } => format!(
                 "process {name} (pid {pid}) {}",
                 if *event == ProcessEvent::Start {
                     "started"
@@ -387,9 +393,13 @@ impl Trigger {
                 Observed::Process {
                     event: seen,
                     name: seen_name,
+                    swapped,
                     ..
                 },
-            ) => event == seen && matches(&Some(name.clone()), seen_name),
+            ) => {
+                let wanted = |seen: &str| matches(&Some(name.clone()), seen);
+                event == seen && wanted(seen_name) && !swapped.as_deref().is_some_and(wanted)
+            }
             (
                 When::Command {
                     contains,
@@ -1059,9 +1069,16 @@ impl Engine {
         while self.recent.front().is_some_and(|at| now - at > 3600) {
             self.recent.pop_front();
         }
-        // A reminder fires only once, so noisy triggers can't use up its turn.
-        let reminder = trigger.is_reminder();
-        if !reminder && self.recent.len() >= self.settings.max_per_hour as usize {
+        // Set for a time of day, it can't be noisy, and others that are mustn't
+        // use up its turn: nobody would learn that "daily at 8" was skipped.
+        let expected = matches!(
+            &trigger.when,
+            When::Time {
+                every_minutes: None,
+                ..
+            }
+        );
+        if !expected && self.recent.len() >= self.settings.max_per_hour as usize {
             eprintln!(
                 "reca: Intuition skipped {:?}: hourly limit reached",
                 trigger.name
@@ -1074,13 +1091,6 @@ impl Engine {
             trigger.name, trigger.id, trigger.prompt
         );
         eprintln!("reca: Intuition fired {:?}: {detail}", trigger.name);
-        let expected = matches!(
-            &trigger.when,
-            When::Time {
-                every_minutes: None,
-                ..
-            }
-        );
         let reminder =
             expected.then(|| format!("{}: {}", trigger.name, clip(&trigger.prompt, 300)));
         let _ = self.fired.send(Fired { message, reminder });
@@ -1108,29 +1118,8 @@ impl Engine {
         let Some(previous) = self.processes.replace(current.clone()) else {
             return; // First scan: just remember what's already running.
         };
-        let mut events = Vec::new();
-        for (pid, name) in &current {
-            // A command the agent runs itself is no news to it.
-            if !previous.contains_key(pid) && !is_descendant(*pid, std::process::id()) {
-                events.push(Observed::Process {
-                    event: ProcessEvent::Start,
-                    name: name.clone(),
-                    pid: *pid,
-                });
-            }
-        }
-        for (pid, name) in &previous {
-            if !current.contains_key(pid) {
-                events.push(Observed::Process {
-                    event: ProcessEvent::Exit,
-                    name: name.clone(),
-                    pid: *pid,
-                });
-            }
-        }
-        events.sort_by_key(|event| match event {
-            Observed::Process { pid, .. } => *pid,
-            _ => 0,
+        let events = process_events(&previous, &current, |pid| {
+            is_descendant(pid, std::process::id())
         });
         self.observe_together(&events);
     }
@@ -1516,7 +1505,47 @@ fn new_id() -> String {
     )
 }
 
-/// pid → name (comm, or argv[0]'s file name when that's more telling).
+/// What started and exited between two scans.
+fn process_events(
+    previous: &HashMap<u32, String>,
+    current: &HashMap<u32, String>,
+    is_ours: impl Fn(u32) -> bool,
+) -> Vec<Observed> {
+    let mut events = Vec::new();
+    for (pid, name) in current {
+        let before = previous.get(pid).filter(|before| *before != name);
+        // A command the agent runs itself is no news to it.
+        if (before.is_some() || !previous.contains_key(pid)) && !is_ours(*pid) {
+            events.push((
+                *pid,
+                Observed::Process {
+                    event: ProcessEvent::Start,
+                    name: name.clone(),
+                    pid: *pid,
+                    swapped: before.cloned(),
+                },
+            ));
+        }
+    }
+    for (pid, name) in previous {
+        let after = current.get(pid);
+        if after != Some(name) {
+            events.push((
+                *pid,
+                Observed::Process {
+                    event: ProcessEvent::Exit,
+                    name: name.clone(),
+                    pid: *pid,
+                    swapped: after.cloned(),
+                },
+            ));
+        }
+    }
+    events.sort_by_key(|(pid, _)| *pid);
+    events.into_iter().map(|(_, event)| event).collect()
+}
+
+/// pid → name (see [`process_name`]).
 fn scan_processes() -> HashMap<u32, String> {
     let mut processes = HashMap::new();
     let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -1531,33 +1560,67 @@ fn scan_processes() -> HashMap<u32, String> {
             continue;
         };
         let comm = std::fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
-        let argv0 = std::fs::read(entry.path().join("cmdline"))
-            .ok()
-            .and_then(|bytes| {
-                bytes
-                    .split(|b| *b == 0)
-                    .next()
-                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
-            })
-            .and_then(|arg| {
-                Path::new(&arg)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-            })
-            .unwrap_or_default();
-        let comm = comm.trim();
-        // Nix wraps programs as ".foo-wrapped".
-        let argv0 = argv0.trim_start_matches('.').trim_end_matches("-wrapped");
-        let name = if argv0.len() > comm.len() {
-            argv0
-        } else {
-            comm
-        };
+        let arguments = std::fs::read(entry.path().join("cmdline")).unwrap_or_default();
+        let name = process_name(&comm, &arguments);
         if !name.is_empty() {
-            processes.insert(pid, name.to_owned());
+            processes.insert(pid, name);
         }
     }
     processes
+}
+
+/// What a process is known as, from its `comm` and `cmdline` in /proc: the
+/// program, and the script it runs ("python3 train.py"). The kernel cuts off
+/// `comm` after 15 bytes.
+fn process_name(comm: &str, arguments: &[u8]) -> String {
+    const INTERPRETERS: [&str; 13] = [
+        "python", "node", "bash", "sh", "dash", "zsh", "fish", "perl", "ruby", "lua", "deno",
+        "bun", "java",
+    ];
+    let mut arguments = arguments
+        .split(|b| *b == 0)
+        .map(|argument| String::from_utf8_lossy(argument).into_owned());
+    let file = |path: &str| {
+        let name = Path::new(path).file_name();
+        name.map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    // Nix wraps programs as ".foo-wrapped", which may be cut off as well.
+    let plain = |name: &str| -> String {
+        let name = name.trim();
+        match name.strip_prefix('.').and_then(|n| n.rsplit_once("-wrap")) {
+            Some((wrapped, _)) => wrapped.to_owned(),
+            None => name.trim_start_matches('.').to_owned(),
+        }
+    };
+    let program = plain(&file(&arguments.next().unwrap_or_default()));
+    let comm = plain(comm);
+    let mut script = String::new();
+    // `python3.14`, `lua5.4`
+    let interpreter = program.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    if INTERPRETERS.contains(&interpreter) {
+        let mut module = false;
+        for argument in arguments {
+            match argument.as_str() {
+                "" | "-c" | "-e" | "--eval" => break,
+                "-m" | "-jar" => module = true,
+                option if option.starts_with('-') && !module => {}
+                path => {
+                    script = plain(&file(path));
+                    break;
+                }
+            }
+        }
+    }
+    // Firefox calls itself "GeckoMain", so every name counts.
+    let mut names = vec![program];
+    for name in [script, comm] {
+        if !names.iter().any(|known| known.contains(&name)) {
+            names.push(name);
+        }
+    }
+    names.retain(|name| !name.is_empty());
+    names.join(" ")
 }
 
 /// Whether `ancestor` started a process, directly or through others that are
@@ -1921,6 +1984,17 @@ mod tests {
         // A one-time reminder still gets through.
         engine.fire("t2", "it is six".into());
         assert_eq!(count(), 1);
+        // So does one for every morning.
+        let mut daily = trigger(When::Time {
+            at: None,
+            daily: Some("08:00".into()),
+            days: Vec::new(),
+            every_minutes: None,
+        });
+        daily.id = "t3".into();
+        engine.triggers.push(daily);
+        engine.fire("t3", "it is eight".into());
+        assert_eq!(count(), 1);
         // Switched off in the settings, nothing fires.
         engine.recent.clear();
         engine.settings.enabled = false;
@@ -1928,6 +2002,7 @@ mod tests {
             event: ProcessEvent::Start,
             name: "x".into(),
             pid: 1,
+            swapped: None,
         };
         engine.observe(started.clone());
         assert_eq!(count(), 0);
@@ -2117,6 +2192,79 @@ mod tests {
         assert!(messages.try_recv().is_err());
         std::fs::remove_dir_all(folder).unwrap();
         let _ = std::fs::remove_file(&engine.path);
+    }
+
+    #[test]
+    fn processes_are_known_by_program_and_script() {
+        for (comm, arguments, name) in [
+            ("firefox\n", "/usr/bin/firefox\0--new-tab\0", "firefox"),
+            (
+                "python3\n",
+                "python3\0-u\0./train.py\0--fast\0",
+                "python3 train.py",
+            ),
+            (
+                "deploy",
+                "/bin/python3.14\0/opt/deploy\0",
+                "python3.14 deploy",
+            ),
+            (
+                ".yt-dlp-wrapped",
+                "/x/python3.14\0/y/.yt-dlp-wrapped\0",
+                "python3.14 yt-dlp",
+            ),
+            (
+                "python3",
+                "python3\0-m\0http.server\0",
+                "python3 http.server",
+            ),
+            (
+                "java",
+                "java\0-Xmx4G\0-jar\0/srv/server.jar\0nogui\0",
+                "java server.jar",
+            ),
+            ("bash", "bash\0-c\0cargo build\0", "bash"),
+            ("bash", "-bash\0", "-bash"),
+            (
+                ".telegram-deskt",
+                "/nix/x/bin/.telegram-desktop-wrapped\0",
+                "telegram-desktop",
+            ),
+            ("kworker/0:1", "", "kworker/0:1"),
+            ("GeckoMain", "firefox\0", "firefox GeckoMain"),
+        ] {
+            assert_eq!(process_name(comm, arguments.as_bytes()), name);
+        }
+    }
+
+    #[test]
+    fn a_program_that_replaces_another_starts_and_ends_it() {
+        let scan = |processes: &[(u32, &str)]| -> HashMap<u32, String> {
+            let named = processes.iter().map(|(pid, name)| (*pid, name.to_string()));
+            named.collect()
+        };
+        let events = process_events(
+            &scan(&[(1, "init"), (5, "cargo"), (6, "sh game.sh"), (7, "vim")]),
+            &scan(&[
+                (1, "init"),
+                (5, "server"),
+                (6, "game"),
+                (8, "cat"),
+                (9, "ls"),
+            ]),
+            |pid| pid == 9,
+        );
+        let fires = |name: &str, event: ProcessEvent| {
+            let name = name.into();
+            let trigger = trigger(When::Process { name, event });
+            events.iter().filter(|seen| trigger.accepts(seen)).count()
+        };
+        use ProcessEvent::{Exit, Start};
+        assert_eq!((fires("cargo", Exit), fires("server", Start)), (1, 1));
+        // The script was known by the same name already.
+        assert_eq!((fires("game", Start), fires("game", Exit)), (0, 0));
+        assert_eq!((fires("vim", Exit), fires("cat", Start)), (1, 1));
+        assert_eq!((fires("init", Start), fires("ls", Start)), (0, 0));
     }
 
     #[test]

@@ -2,6 +2,13 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.69 — 2026-12-23
+
+### Fixed
+
+- Triggers for programs starting or exiting notice more of them: scripts ("tell me when train.py is done" only saw `python3`), Firefox (which calls itself `GeckoMain`), and programs that another one turns into, as wrapper scripts and `cargo run` do.
+- A trigger for a time of day ("every morning at 8") always fires. When others had used up the hourly limit, it was skipped without a word.
+
 ## 2.9.68 — 2026-12-23
 
 ### Fixed
