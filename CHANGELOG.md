@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.74 — 2026-12-23
+
+### Fixed
+
+- "Tell me when my download is done" tells you when it's done. A trigger for new files in a folder fired when a download or a copy began, with the browser's `.part` file or an empty one. It now waits until the file is complete.
+
 ## 2.9.73 — 2026-12-23
 
 ### Fixed

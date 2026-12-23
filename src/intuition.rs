@@ -42,6 +42,11 @@ const INTERRUPTED: i32 = 130;
 /// In folders with more entries than this, changed contents go unnoticed;
 /// looking at every file again and again would take too long.
 const MAX_DETAILED: usize = 5000;
+/// A new file counts once nobody has written to it for this long: that a
+/// download or a copy has begun is no news.
+const SETTLED: Duration = Duration::from_secs(3);
+/// One that is still written to after this long never ends (a log).
+const ENDLESS: Duration = Duration::from_secs(10 * 60);
 /// A repeat missed by more than this many seconds isn't worth firing late.
 const MAX_LATE: i64 = 10 * 60;
 
@@ -703,6 +708,7 @@ impl Intuition {
             recent: VecDeque::new(),
             processes: None,
             files: HashMap::new(),
+            settled: SETTLED,
             notifications: NotificationWatch::default(),
             screens: HashMap::new(),
         };
@@ -733,6 +739,8 @@ struct Engine {
     recent: VecDeque<i64>,
     processes: Option<HashMap<u32, String>>,
     files: HashMap<String, Snapshot>,
+    /// `SETTLED`, except in tests.
+    settled: Duration,
     notifications: NotificationWatch,
     screens: HashMap<String, ScreenWatch>,
 }
@@ -1136,9 +1144,16 @@ impl Engine {
         let ids: HashSet<&String> = watched.iter().map(|(id, ..)| id).collect();
         self.files.retain(|id, _| ids.contains(id));
         for (id, path, wanted) in watched {
-            let Some(current) = snapshot(&expand_home(&path), wanted) else {
+            let path = expand_home(&path);
+            let Some(mut current) = snapshot(&path, wanted) else {
                 continue;
             };
+            if let Some(previous) = self.files.get(&id) {
+                // They turn up again once they're complete.
+                current.retain(|file, _| {
+                    previous.contains_key(file) || is_complete(file, *file != path, self.settled)
+                });
+            }
             let Some(previous) = self.files.insert(id.clone(), current.clone()) else {
                 continue;
             };
@@ -1671,6 +1686,41 @@ fn snapshot(path: &Path, wanted: FileEvent) -> Option<Snapshot> {
     }
 }
 
+/// Whether a new file is all there. Browsers and others download to a file
+/// with a name of its own, some with an empty one beside it that already has
+/// the final name (`a.pdf` and `a.pdf.part`). The file the user named
+/// (`entry` is false) may be called anything.
+fn is_complete(file: &Path, entry: bool, settled: Duration) -> bool {
+    const PARTIAL: [&str; 6] = [
+        "part",
+        "crdownload",
+        "partial",
+        "download",
+        "aria2",
+        "opdownload",
+    ];
+    let extension = file.extension().and_then(|ext| ext.to_str());
+    if entry && extension.is_some_and(|ext| PARTIAL.contains(&ext)) {
+        return false;
+    }
+    let beside = |ext: &&str| {
+        let mut name = file.as_os_str().to_owned();
+        name.push(".");
+        name.push(ext);
+        Path::new(&name).exists()
+    };
+    if PARTIAL.iter().any(|ext| beside(&ext)) {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(file) else {
+        return true; // Whatever it was, it's gone or out of reach.
+    };
+    // A time in the future is no reason to wait.
+    let age = |time: std::io::Result<SystemTime>| time.ok()?.elapsed().ok();
+    age(meta.modified()).is_none_or(|age| age >= settled)
+        || age(meta.created()).is_some_and(|age| age >= ENDLESS)
+}
+
 /// Follows Hyprland's event socket.
 async fn watch_windows(requests: mpsc::UnboundedSender<Request>) {
     loop {
@@ -1971,6 +2021,7 @@ mod tests {
             recent: VecDeque::new(),
             processes: None,
             files: HashMap::new(),
+            settled: Duration::ZERO,
             notifications: NotificationWatch::default(),
             screens: HashMap::new(),
         };
@@ -2032,6 +2083,7 @@ mod tests {
             recent: VecDeque::new(),
             processes: None,
             files: HashMap::new(),
+            settled: Duration::ZERO,
             notifications: NotificationWatch::default(),
             screens: HashMap::new(),
         };
@@ -2068,6 +2120,42 @@ mod tests {
                 .message
                 .contains("late.txt was created.")
         );
+        std::fs::remove_dir_all(folder).unwrap();
+        let _ = std::fs::remove_file(&engine.path);
+    }
+
+    #[test]
+    fn unfinished_files_are_no_news() {
+        let folder = std::env::temp_dir().join(format!("reca-dl-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let at = |name: &str| folder.join(name);
+        let (mut engine, mut messages) = engine(vec![trigger(When::File {
+            path: folder.display().to_string(),
+            event: FileEvent::Created,
+        })]);
+        engine.triggers[0].cooldown_seconds = 0;
+        engine.poll_files();
+        let mut fired = |engine: &mut Engine| {
+            engine.poll_files();
+            messages.try_recv().ok().map(|fired| fired.message)
+        };
+        // As Firefox and Chromium do it.
+        for name in ["a.pdf.part", "a.pdf", "Unconfirmed 7.crdownload"] {
+            std::fs::write(at(name), "x").unwrap();
+            assert_eq!(fired(&mut engine), None, "{name}");
+        }
+        std::fs::rename(at("a.pdf.part"), at("a.pdf")).unwrap();
+        assert!(fired(&mut engine).unwrap().contains("a.pdf was created."));
+        std::fs::rename(at("Unconfirmed 7.crdownload"), at("b.zip")).unwrap();
+        assert!(fired(&mut engine).unwrap().contains("b.zip was created."));
+        // A copy that takes a while.
+        engine.settled = Duration::from_secs(3);
+        let copy = std::fs::File::create(at("c.iso")).unwrap();
+        assert_eq!(fired(&mut engine), None);
+        copy.set_modified(SystemTime::now() - Duration::from_secs(4))
+            .unwrap();
+        assert!(fired(&mut engine).unwrap().contains("c.iso was created."));
+        assert_eq!(fired(&mut engine), None);
         std::fs::remove_dir_all(folder).unwrap();
         let _ = std::fs::remove_file(&engine.path);
     }
