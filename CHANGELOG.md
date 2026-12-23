@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.34 — 2026-12-23
+
+### Fixed
+
+- Files sent to RECA on Discord are deleted after a week also when RECA keeps running. They were only cleaned up when it connected.
+
 ## 2.9.33 — 2026-12-23
 
 ### Fixed

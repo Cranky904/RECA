@@ -405,6 +405,10 @@ impl Discord {
         if !message.content.trim().is_empty() {
             parts.push(message.content.trim().to_owned());
         }
+        if !message.attachments.is_empty() {
+            // RECA may stay connected for longer than files are kept.
+            clean_inbox();
+        }
         let inbox = inbox()?.join(message.id.to_string());
         let mut files = Vec::new();
         for (index, attachment) in message.attachments.iter().enumerate() {
@@ -986,8 +990,15 @@ fn inbox() -> Result<PathBuf> {
     Ok(config::data_dir()?.join("discord-files"))
 }
 
+/// Deletes files from messages that are older than a week.
 fn clean_inbox() {
-    let Some(entries) = inbox().ok().and_then(|inbox| std::fs::read_dir(inbox).ok()) else {
+    if let Ok(inbox) = inbox() {
+        clean(&inbox);
+    }
+}
+
+fn clean(inbox: &Path) {
+    let Ok(entries) = std::fs::read_dir(inbox) else {
         return;
     };
     for entry in entries.flatten() {
@@ -1169,6 +1180,22 @@ mod tests {
         )
         .unwrap();
         (discord, received)
+    }
+
+    #[test]
+    fn files_are_kept_for_a_week() {
+        let inbox = std::env::temp_dir().join(format!("reca-inbox-{}", std::process::id()));
+        for (name, days) in [("old", 8), ("recent", 6)] {
+            let folder = inbox.join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("cat.png"), "x").unwrap();
+            let at = SystemTime::now() - Duration::from_secs(days * 24 * 3600);
+            let folder = std::fs::File::open(folder).unwrap();
+            folder.set_modified(at).unwrap();
+        }
+        clean(&inbox);
+        assert!(!inbox.join("old").exists() && inbox.join("recent/cat.png").exists());
+        std::fs::remove_dir_all(inbox).unwrap();
     }
 
     #[test]
