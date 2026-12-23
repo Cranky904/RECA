@@ -283,105 +283,67 @@ fn classify(line: &str, ours: &dyn Fn(i32) -> bool) -> Vec<&'static str> {
 
 /// Splits a shell command line into simple commands (lists of words). It
 /// follows quotes, escapes, comments, redirections, pipes and lists, and
-/// descends into `$(…)`, backticks and `<(…)`. Words that came from a
-/// substitution are marked with a NUL so they never match a command name.
+/// descends into `$(…)`, backticks, `<(…)` and heredocs. Words that came from
+/// a substitution are marked with a NUL so they never match a command name.
 fn split(line: &str, out: &mut Vec<Vec<String>>, depth: usize) {
     if depth > MAX_DEPTH {
         return;
     }
     let chars: Vec<char> = line.chars().collect();
-    let mut words: Vec<String> = Vec::new();
-    let mut word = String::new();
-    let mut in_word = false;
-    let mut redirect_target = false;
+    let first = out.len();
+    let mut line = Line::default();
+    // Heredocs whose text starts on the next line, and the texts read so far
+    // (with whether the shell expands them and whether they're only notes).
+    let mut opened: Vec<Heredoc> = Vec::new();
+    let mut texts: Vec<(String, bool, bool)> = Vec::new();
     let mut i = 0;
-
-    let end_word =
-        |word: &mut String, in_word: &mut bool, words: &mut Vec<String>, skip: &mut bool| {
-            if *in_word {
-                if *skip {
-                    *skip = false;
-                } else {
-                    words.push(std::mem::take(word));
-                }
-                word.clear();
-                *in_word = false;
-            }
-        };
-    let end_command = |words: &mut Vec<String>, out: &mut Vec<Vec<String>>| {
-        if !words.is_empty() {
-            out.push(std::mem::take(words));
-        }
-    };
 
     while i < chars.len() {
         let c = chars[i];
         match c {
-            ' ' | '\t' => end_word(&mut word, &mut in_word, &mut words, &mut redirect_target),
+            ' ' | '\t' => line.end_word(),
             '\\' => {
                 if let Some(&next) = chars.get(i + 1) {
                     if next != '\n' {
-                        word.push(next);
-                        in_word = true;
+                        line.push(next);
                     }
                     i += 1;
                 }
             }
             '\'' => {
-                in_word = true;
+                line.in_word = true;
                 i += 1;
                 while i < chars.len() && chars[i] != '\'' {
-                    word.push(chars[i]);
+                    line.push(chars[i]);
                     i += 1;
                 }
             }
             '"' => {
-                in_word = true;
+                line.in_word = true;
                 i += 1;
                 while i < chars.len() && chars[i] != '"' {
-                    match chars[i] {
-                        '\\' if i + 1 < chars.len() => {
+                    if let Some(end) = substitution(&chars, i, out, depth) {
+                        line.push('\0');
+                        i = end;
+                    } else {
+                        if chars[i] == '\\' && i + 1 < chars.len() {
                             i += 1;
-                            word.push(chars[i]);
                         }
-                        '$' if chars.get(i + 1) == Some(&'(') => {
-                            let end = closing_paren(&chars, i + 2);
-                            let inner: String = chars[i + 2..end].iter().collect();
-                            split(&inner, out, depth + 1);
-                            word.push('\0');
-                            i = end;
-                        }
-                        '`' => {
-                            let end = closing_backtick(&chars, i + 1);
-                            let inner: String = chars[i + 1..end].iter().collect();
-                            split(&inner, out, depth + 1);
-                            word.push('\0');
-                            i = end;
-                        }
-                        other => word.push(other),
+                        line.push(chars[i]);
                     }
                     i += 1;
                 }
             }
-            '$' if chars.get(i + 1) == Some(&'(') => {
-                let end = closing_paren(&chars, i + 2);
-                let inner: String = chars[i + 2..end].iter().collect();
-                split(&inner, out, depth + 1);
-                word.push('\0');
-                in_word = true;
-                i = end;
-            }
-            '`' => {
-                let end = closing_backtick(&chars, i + 1);
-                let inner: String = chars[i + 1..end].iter().collect();
-                split(&inner, out, depth + 1);
-                word.push('\0');
-                in_word = true;
-                i = end;
-            }
+            '$' | '`' => match substitution(&chars, i, out, depth) {
+                Some(end) => {
+                    line.push('\0');
+                    i = end;
+                }
+                None => line.push(c),
+            },
             '<' | '>' if chars.get(i + 1) == Some(&'(') => {
                 // Process substitution.
-                end_word(&mut word, &mut in_word, &mut words, &mut redirect_target);
+                line.end_word();
                 let end = closing_paren(&chars, i + 2);
                 let inner: String = chars[i + 2..end].iter().collect();
                 split(&inner, out, depth + 1);
@@ -389,49 +351,257 @@ fn split(line: &str, out: &mut Vec<Vec<String>>, depth: usize) {
             }
             '<' | '>' => {
                 // `2>` names a file descriptor, not an argument.
-                if in_word && word.chars().all(|c| c.is_ascii_digit()) {
-                    word.clear();
-                    in_word = false;
+                if line.in_word && line.word.chars().all(|c| c.is_ascii_digit()) {
+                    line.word.clear();
+                    line.in_word = false;
                 }
-                end_word(&mut word, &mut in_word, &mut words, &mut redirect_target);
+                line.end_word();
+                if let Some((heredoc, end)) = Heredoc::open(&chars, i) {
+                    opened.push(heredoc);
+                    i = end;
+                    continue;
+                }
+                let here_string = chars[i..].starts_with(&['<', '<', '<']);
                 while matches!(chars.get(i + 1), Some('>' | '<' | '&' | '|')) {
                     i += 1;
                 }
-                redirect_target = true;
+                line.redirect = Some(here_string);
             }
             '&' if chars.get(i + 1) == Some(&'>') => {
-                end_word(&mut word, &mut in_word, &mut words, &mut redirect_target);
+                line.end_word();
                 i += 1;
                 while matches!(chars.get(i + 1), Some('>')) {
                     i += 1;
                 }
-                redirect_target = true;
+                line.redirect = Some(false);
             }
             ';' | '&' | '|' | '\n' | '(' | ')' => {
-                end_word(&mut word, &mut in_word, &mut words, &mut redirect_target);
-                redirect_target = false;
-                end_command(&mut words, out);
+                line.end_command(out, depth);
+                if c == '\n' {
+                    let named = std::mem::take(&mut line.named);
+                    i = Heredoc::read(&mut opened, &chars, i, |heredoc, text| {
+                        texts.push((text, !heredoc.quoted, is_note(&named)));
+                    });
+                }
             }
-            '#' if !in_word => {
+            '#' if !line.in_word => {
                 while i < chars.len() && chars[i] != '\n' {
                     i += 1;
                 }
                 continue;
             }
-            other => {
-                word.push(other);
-                in_word = true;
-            }
+            other => line.push(other),
         }
         i += 1;
     }
-    end_word(&mut word, &mut in_word, &mut words, &mut redirect_target);
-    end_command(&mut words, out);
+    line.end_command(out, depth);
+
+    let runs = out[first..].iter().any(|words| runs_a_script(words));
+    for (text, expands, note) in texts {
+        if expands {
+            let chars: Vec<char> = text.chars().collect();
+            let mut i = 0;
+            while i < chars.len() {
+                match substitution(&chars, i, out, depth) {
+                    Some(end) => i = end,
+                    None if chars[i] == '\\' => i += 1,
+                    None => {}
+                }
+                i += 1;
+            }
+        }
+        // The text may be a script, now or later.
+        if runs || !note {
+            split(&text, out, depth + 1);
+        }
+    }
+}
+
+/// The command being read, and everything named on its line.
+#[derive(Default)]
+struct Line {
+    words: Vec<String>,
+    word: String,
+    in_word: bool,
+    /// The next word is a redirection's target; true: a here-string's text.
+    redirect: Option<bool>,
+    here_strings: Vec<String>,
+    /// All words since the last line break, redirection targets included.
+    named: Vec<String>,
+}
+
+impl Line {
+    fn push(&mut self, c: char) {
+        self.word.push(c);
+        self.in_word = true;
+    }
+
+    fn end_word(&mut self) {
+        if !std::mem::take(&mut self.in_word) {
+            return;
+        }
+        let word = std::mem::take(&mut self.word);
+        self.named.push(word.clone());
+        match self.redirect.take() {
+            None => self.words.push(word),
+            Some(true) => self.here_strings.push(word),
+            Some(false) => {}
+        }
+    }
+
+    fn end_command(&mut self, out: &mut Vec<Vec<String>>, depth: usize) {
+        self.end_word();
+        self.redirect = None;
+        let words = std::mem::take(&mut self.words);
+        let here_strings = std::mem::take(&mut self.here_strings);
+        if words.iter().any(|word| SHELLS.contains(&name(word))) {
+            for text in here_strings {
+                split(&text, out, depth + 1);
+            }
+        }
+        if !words.is_empty() {
+            out.push(words);
+        }
+    }
+}
+
+const SHELLS: [&str; 6] = ["bash", "sh", "zsh", "dash", "fish", "ksh"];
+
+/// Whether a command might run a script that the same command line wrote.
+fn runs_a_script(words: &[String]) -> bool {
+    words.first().is_some_and(|word| word.contains('/'))
+        || words.iter().any(|word| {
+            SHELLS.contains(&name(word)) || matches!(word.as_str(), "source" | "." | "chmod")
+        })
+}
+
+/// Whether a heredoc on a line with these words goes to a file that is
+/// plainly no shell script, so commands in it are only mentioned.
+fn is_note(named: &[String]) -> bool {
+    const NOTES: [&str; 18] = [
+        "md", "txt", "html", "css", "json", "toml", "yaml", "yml", "csv", "svg", "xml", "js", "ts",
+        "py", "rs", "qml", "lua", "nix",
+    ];
+    let mut extensions = named
+        .iter()
+        .filter_map(|word| Path::new(word).extension()?.to_str())
+        .peekable();
+    extensions.peek().is_some() && extensions.all(|extension| NOTES.contains(&extension))
+}
+
+/// `<<WORD`: the lines that follow, up to WORD, are text for a command.
+struct Heredoc {
+    delimiter: String,
+    /// `<<-`: tabs at the start of each line don't count.
+    strip_tabs: bool,
+    /// A quoted WORD keeps the shell from expanding the text.
+    quoted: bool,
+}
+
+impl Heredoc {
+    /// The heredoc that starts at `at`, if one does, and where its WORD ends.
+    fn open(chars: &[char], at: usize) -> Option<(Self, usize)> {
+        if !chars[at..].starts_with(&['<', '<']) || chars.get(at + 2) == Some(&'<') {
+            return None;
+        }
+        let mut i = at + 2;
+        let strip_tabs = chars.get(i) == Some(&'-');
+        if strip_tabs {
+            i += 1;
+        }
+        while matches!(chars.get(i), Some(' ' | '\t')) {
+            i += 1;
+        }
+        let mut delimiter = String::new();
+        let mut quoted = false;
+        while let Some(&c) = chars.get(i) {
+            match c {
+                '\'' | '"' => {
+                    quoted = true;
+                    i += 1;
+                    while i < chars.len() && chars[i] != c {
+                        delimiter.push(chars[i]);
+                        i += 1;
+                    }
+                }
+                '\\' => {
+                    quoted = true;
+                    i += 1;
+                    delimiter.extend(chars.get(i));
+                }
+                c if c.is_whitespace() || ";&|<>()".contains(c) => break,
+                c => delimiter.push(c),
+            }
+            i += 1;
+        }
+        let heredoc = Self {
+            delimiter,
+            strip_tabs,
+            quoted,
+        };
+        (!heredoc.delimiter.is_empty()).then_some((heredoc, i.min(chars.len())))
+    }
+
+    /// Reads the texts of the `opened` heredocs after the line break at
+    /// `at`. Returns the line break that ends the last one. One that never
+    /// ends (`1 << 3` isn't a heredoc) is left to be read as commands.
+    fn read(
+        opened: &mut Vec<Self>,
+        chars: &[char],
+        mut at: usize,
+        mut found: impl FnMut(&Self, String),
+    ) -> usize {
+        for heredoc in opened.drain(..) {
+            let mut text = String::new();
+            let mut start = at + 1;
+            while start < chars.len() {
+                let rest = &chars[start..];
+                let length = rest.iter().position(|c| *c == '\n').unwrap_or(rest.len());
+                let line: String = rest[..length].iter().collect();
+                let line = if heredoc.strip_tabs {
+                    line.trim_start_matches('\t')
+                } else {
+                    &line
+                };
+                start += length;
+                if line == heredoc.delimiter {
+                    at = start;
+                    found(&heredoc, text);
+                    break;
+                }
+                text.push_str(line);
+                text.push('\n');
+                start += 1;
+            }
+        }
+        at
+    }
+}
+
+/// Descends into the `$(…)` or backticks that start at `at`, if any do, and
+/// returns the index of the closing character.
+fn substitution(
+    chars: &[char],
+    at: usize,
+    out: &mut Vec<Vec<String>>,
+    depth: usize,
+) -> Option<usize> {
+    let (start, end) = if chars[at..].starts_with(&['$', '(']) {
+        (at + 2, closing_paren(chars, at + 2))
+    } else if chars[at] == '`' {
+        (at + 1, closing_backtick(chars, at + 1))
+    } else {
+        return None;
+    };
+    let inner: String = chars[start..end].iter().collect();
+    split(&inner, out, depth + 1);
+    Some(end)
 }
 
 /// The index of the `)` that closes a `(` just before `start` (or the end).
 fn closing_paren(chars: &[char], start: usize) -> usize {
     let mut depth = 1;
+    let mut opened = Vec::new();
     let mut i = start;
     while i < chars.len() {
         match chars[i] {
@@ -445,12 +615,26 @@ fn closing_paren(chars: &[char], start: usize) -> usize {
             '"' => {
                 i += 1;
                 while i < chars.len() && chars[i] != '"' {
-                    if chars[i] == '\\' {
+                    if chars[i..].starts_with(&['$', '(']) {
+                        i = closing_paren(chars, i + 2);
+                    } else if chars[i] == '\\' {
                         i += 1;
                     }
                     i += 1;
                 }
             }
+            '<' => {
+                if let Some((heredoc, end)) = Heredoc::open(chars, i) {
+                    opened.push(heredoc);
+                    i = end;
+                    continue;
+                }
+                // `<<<` isn't one either.
+                while chars.get(i + 1) == Some(&'<') {
+                    i += 1;
+                }
+            }
+            '\n' => i = Heredoc::read(&mut opened, chars, i, |_, _| {}),
             '(' => depth += 1,
             ')' => {
                 depth -= 1;
@@ -593,7 +777,7 @@ fn check(
                 check_line(&joined, ours, reasons, depth);
                 return;
             }
-            "bash" | "sh" | "zsh" | "dash" | "fish" | "ksh" => {
+            shell if SHELLS.contains(&shell) => {
                 if let Some(at) = rest
                     .iter()
                     .position(|w| w.starts_with('-') && !w.starts_with("--") && w.contains('c'))
@@ -899,6 +1083,58 @@ mod tests {
         ];
         for (line, expected) in cases {
             assert_eq!(reasons(line), expected.to_vec(), "{line}");
+        }
+    }
+
+    #[test]
+    fn heredocs_hide_nothing_after_them() {
+        let cases: [(&str, &[&str]); 12] = [
+            // An apostrophe or bracket in the text isn't shell syntax.
+            ("cat > a.md <<'EOF'\nI don't :(\nEOF\nrm -rf ~/x", &[DELETE]),
+            (
+                "git commit -m \"$(cat <<'EOF'\nDon't (really\nEOF\n)\" && git push --force",
+                &[GIT_FORCE],
+            ),
+            ("cat <<-END | tee a.txt\n\tit's\n\tEND\nsudo ls", &[ROOT]),
+            ("cat <<A <<B\nit's\nA\nisn't\nB\nrm ~/x", &[DELETE]),
+            // The shell runs these while it reads the text.
+            ("cat > a.md <<EOF\nit's $(rm ~/x)\nEOF", &[DELETE]),
+            ("cat > a.md <<'EOF'\nit's $(rm ~/x)\nEOF", &[]),
+            // Scripts count, notes about commands don't.
+            ("bash <<'EOF'\nrm -rf ~/x\nEOF", &[DELETE]),
+            ("cat > x.sh <<'EOF'\nrm -rf ~/x\nEOF\nbash x.sh", &[DELETE]),
+            (
+                "cat > notes.md <<'EOF'\nsudo nixos-rebuild switch\nEOF",
+                &[],
+            ),
+            (
+                "cat > notes.md <<'EOF'\nsudo ls\nEOF\nbash notes.md",
+                &[ROOT],
+            ),
+            ("bash <<< 'rm -rf ~/x'", &[DELETE]),
+            // No heredoc at all.
+            ("echo $((1 << 3)) && rm ~/x", &[DELETE]),
+        ];
+        for (line, expected) in cases {
+            assert_eq!(reasons(line), expected.to_vec(), "{line}");
+        }
+    }
+
+    /// Whatever it's given, it neither panics nor hangs.
+    #[test]
+    fn odd_syntax_is_survived() {
+        let parts: Vec<char> = "$(`'\"\\<<<-&>|;)# \n\tEOFrm/é{}".chars().collect();
+        let mut seed = 7u64;
+        for _ in 0..20_000 {
+            let line: String = (0..24)
+                .map(|_| {
+                    seed = seed
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    parts[(seed >> 33) as usize % parts.len()]
+                })
+                .collect();
+            reasons(&line);
         }
     }
 

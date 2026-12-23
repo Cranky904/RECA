@@ -2,6 +2,13 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.5 — 2026-12-23
+
+### Fixed
+
+- Risky shell commands are found after a heredoc too. An apostrophe or bracket in the heredoc's text (as in a commit message or a note) used to hide everything after it, so a delete or force-push there ran without asking.
+- Text for a shell (`bash <<EOF`, `bash <<< "…"`) is checked, and mentioning a risky command in a note no longer asks for approval.
+
 ## 2.9.4 — 2026-12-23
 
 ### Fixed
