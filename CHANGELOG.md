@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.16 — 2026-12-23
+
+### Changed
+
+- Screenshots are quicker (a window in about 40 ms instead of 65), and so are the desktop overview and finding the focused window, because RECA asks Hyprland directly and gathers things at the same time.
+
 ## 2.9.15 — 2026-12-23
 
 ### Fixed

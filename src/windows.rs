@@ -220,16 +220,14 @@ pub fn list() -> Result<String> {
 /// (case-insensitive substrings).
 pub fn find(selector: &str) -> Result<Value> {
     let selector = selector.trim();
-    let clients = clients()?;
     if selector.is_empty() || selector == "active" {
-        let address = active_address()
-            .filter(|address| !address.is_empty())
-            .context("no window is focused")?;
-        return clients
-            .into_iter()
-            .find(|client| text(&client["address"]) == address)
-            .context("no window is focused");
+        let window = json("j/activewindow")?;
+        if text(&window["address"]).is_empty() {
+            bail!("no window is focused");
+        }
+        return Ok(window);
     }
+    let clients = clients()?;
     let lower = selector.to_lowercase();
     let matches: Vec<Value> = if let Some(address) = selector.strip_prefix("address:") {
         let address = address.trim().trim_start_matches("0x");

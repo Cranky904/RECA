@@ -812,10 +812,18 @@ async fn panel_tool(arguments: &Value) -> Result<Value> {
 }
 
 async fn desktop_status() -> Result<String> {
+    let status = json!({"op": "status"});
     let mut lines = vec![format!(
         "Time: {}",
         chrono::Local::now().format("%A %Y-%m-%d %H:%M")
     )];
+    // Each asks another program; together they take as long as the slowest.
+    let (players, volume, clipboard, services) = tokio::join!(
+        media::now_playing(),
+        media::master_volume(),
+        clipboard::preview(),
+        ipc::desktop(&status),
+    );
     match windows::find("active") {
         Ok(client) => lines.push(format!(
             "Focused window: {}",
@@ -823,23 +831,23 @@ async fn desktop_status() -> Result<String> {
         )),
         Err(_) => lines.push("Focused window: none".into()),
     }
-    match media::now_playing().await {
+    match players {
         Ok(players) if players.is_empty() => lines.push("Media: no players".into()),
         Ok(players) => lines.push(format!("Media: {}", players.join("; "))),
         Err(error) => lines.push(format!("Media: unavailable ({error:#})")),
     }
-    match media::master_volume().await {
+    match volume {
         Ok(volume) => lines.push(format!("Master volume: {volume}")),
         Err(error) => lines.push(format!("Master volume: unavailable ({error:#})")),
     }
-    match clipboard::preview().await {
+    match clipboard {
         Ok(preview) => lines.push(format!("Clipboard: {preview}")),
         Err(error) => lines.push(format!("Clipboard: unavailable ({error:#})")),
     }
     if let Some(battery) = battery() {
         lines.push(format!("Battery: {battery}"));
     }
-    if let Ok(status) = ipc::desktop(&json!({"op": "status"})).await {
+    if let Ok(status) = services {
         lines.push(format!(
             "Panels open: {}; music playing: {}",
             status["panels"],

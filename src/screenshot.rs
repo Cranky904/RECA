@@ -2,6 +2,7 @@
 //! JPEG on stdout (no temporary files, no re-encoding), sized for vision
 //! models. Hyprland supplies monitor and window geometry.
 
+use crate::input::hyprland_request;
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::{
@@ -79,7 +80,7 @@ impl Region {
 pub async fn capture(target: Target, monitor: Option<&str>, max_size: u32) -> Result<Shot> {
     let started = Instant::now();
     let max_size = max_size.clamp(256, 4096);
-    let monitors = hyprctl(&["monitors"]).await?;
+    let monitors = hyprland("monitors").await?;
     let mut args: Vec<String> = Vec::new();
     let region = match target {
         Target::Monitor => {
@@ -88,7 +89,7 @@ pub async fn capture(target: Target, monitor: Option<&str>, max_size: u32) -> Re
             region
         }
         Target::Window => {
-            let window = hyprctl(&["activewindow"]).await?;
+            let window = hyprland("activewindow").await?;
             let region = window_region(&window)?;
             args.extend(["-g".into(), region.grim_geometry()]);
             region
@@ -114,7 +115,7 @@ pub async fn capture(target: Target, monitor: Option<&str>, max_size: u32) -> Re
             region
         }
         Target::Cursor { width, height } => {
-            let cursor = hyprctl(&["cursorpos"]).await?;
+            let cursor = hyprland("cursorpos").await?;
             let (cx, cy) = (
                 cursor["x"].as_i64().unwrap_or(0),
                 cursor["y"].as_i64().unwrap_or(0),
@@ -189,21 +190,12 @@ pub async fn capture(target: Target, monitor: Option<&str>, max_size: u32) -> Re
     })
 }
 
-async fn hyprctl(args: &[&str]) -> Result<Value> {
-    let output = Command::new("hyprctl")
-        .arg("-j")
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .context("could not run hyprctl (is Hyprland running?)")?;
-    if !output.status.success() {
-        bail!(
-            "hyprctl failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    serde_json::from_slice(&output.stdout).context("unexpected hyprctl output")
+/// Asks Hyprland directly; starting `hyprctl` would take a third of the time
+/// a whole screenshot does.
+async fn hyprland(what: &str) -> Result<Value> {
+    let request = format!("j/{what}");
+    let reply = tokio::task::spawn_blocking(move || hyprland_request(&request)).await??;
+    serde_json::from_str(&reply).with_context(|| format!("unexpected reply about {what}"))
 }
 
 /// Keeps a requested rectangle on the monitor it mostly covers, so grim

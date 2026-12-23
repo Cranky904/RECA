@@ -1055,7 +1055,7 @@ pub fn move_cursor(x: i32, y: i32) -> Result<()> {
 
 pub fn hyprland_request(request: &str) -> Result<String> {
     let signature = std::env::var("HYPRLAND_INSTANCE_SIGNATURE")
-        .context("pointer moves need Hyprland (HYPRLAND_INSTANCE_SIGNATURE is not set)")?;
+        .context("this needs Hyprland (HYPRLAND_INSTANCE_SIGNATURE is not set)")?;
     let runtime = dirs::runtime_dir().context("no XDG runtime directory")?;
     let path = runtime.join("hypr").join(signature).join(".socket.sock");
     let mut stream =
