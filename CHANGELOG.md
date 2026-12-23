@@ -2,6 +2,14 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.7 — 2026-12-23
+
+### Fixed
+
+- When Claude Code no longer has the last conversation (it cleans up old ones), RECA starts a new one with what you just asked. Before, every request failed with "error during execution".
+- Failed requests show Claude Code's reason instead of a generic "error during execution" when it gives one.
+- Running RECA's tests no longer resets the conversation of the RECA you're using.
+
 ## 2.9.6 — 2026-12-23
 
 ### Fixed

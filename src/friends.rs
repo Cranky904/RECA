@@ -144,7 +144,7 @@ impl Friends {
         let mut answer = run(config, &token, user, name, &content, session.as_deref()).await;
         if session.is_some()
             && let Err(error) = &answer
-            && format!("{error:#}").contains("No conversation found")
+            && format!("{error:#}").contains(agent::NO_CONVERSATION)
         {
             // The old conversation is gone (cleaned up): start over.
             answer = run(config, &token, user, name, &content, None).await;

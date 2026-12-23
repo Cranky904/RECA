@@ -31,6 +31,9 @@ use tokio::{
 const PERSONA: &str = include_str!("persona.md");
 const TOOLS: &str = "Bash,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,Agent";
 
+/// What Claude Code says when it can't go on with a conversation.
+pub const NO_CONVERSATION: &str = "No conversation found";
+
 /// How often to look whether the conversation has been idle for too long.
 const IDLE_CHECK: Duration = Duration::from_secs(30);
 
@@ -97,6 +100,7 @@ impl Agent {
             events,
             state: State::load(),
             child: None,
+            resumed: false,
             unused: false,
             generation: 0,
             pending: Vec::new(),
@@ -156,25 +160,27 @@ fn prepare_home() -> Result<PathBuf> {
 struct State {
     session_id: Option<String>,
     last_activity: u64,
+    /// Where it's kept. Nowhere in tests, which must not touch the real one.
+    #[serde(skip)]
+    path: Option<PathBuf>,
 }
 
 impl State {
-    fn path() -> Option<PathBuf> {
-        config::data_dir().ok().map(|dir| dir.join("state.json"))
-    }
-
     fn load() -> Self {
-        Self::path()
+        let path = config::data_dir().ok().map(|dir| dir.join("state.json"));
+        let state: Self = path
+            .as_ref()
             .and_then(|path| std::fs::read(path).ok())
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        Self { path, ..state }
     }
 
     fn save(&self) {
-        let Some(path) = Self::path() else { return };
+        let Some(path) = &self.path else { return };
         match serde_json::to_vec_pretty(self) {
             Ok(bytes) => {
-                if let Err(error) = config::write_atomic(&path, &bytes) {
+                if let Err(error) = config::write_atomic(path, &bytes) {
                     eprintln!("reca: could not save agent state: {error:#}");
                 }
             }
@@ -221,6 +227,8 @@ enum Output {
 /// A message Claude Code hasn't answered yet.
 struct Pending {
     id: String,
+    /// The message itself, in case it has to be sent again.
+    message: Value,
     /// Whether a turn has taken it up, so that turn's result answers it.
     started: bool,
 }
@@ -231,6 +239,8 @@ struct Manager {
     events: mpsc::UnboundedSender<Event>,
     state: State,
     child: Option<Running>,
+    /// The running Claude Code was asked to go on with an old conversation.
+    resumed: bool,
     /// The running Claude Code holds a new conversation with nothing in it
     /// yet, so it never needs replacing for being idle.
     unused: bool,
@@ -400,7 +410,11 @@ impl Manager {
             self.reply = None;
         }
         self.unused = false;
-        self.pending.push(Pending { id, started: false });
+        self.pending.push(Pending {
+            id,
+            message,
+            started: false,
+        });
         self.report_busy();
         self.state.last_activity = now();
         self.state.save();
@@ -501,6 +515,9 @@ impl Manager {
             }
             Output::Exited(generation, detail) if generation == self.generation => {
                 self.child = None;
+                if self.resumed && detail.contains(NO_CONVERSATION) {
+                    return self.start_over(sender).await;
+                }
                 // The next start picks up the current settings anyway.
                 self.restart_after_turn = false;
                 self.clear_tools();
@@ -518,6 +535,33 @@ impl Manager {
                 }
             }
             _ => {} // From a process we already replaced.
+        }
+    }
+
+    /// The conversation to go on with is gone (Claude Code cleans up old
+    /// ones). Every start would fail the same way, so begin a new one, with
+    /// the messages that were waiting.
+    async fn start_over(&mut self, output: &mpsc::UnboundedSender<Output>) {
+        eprintln!("reca: the last conversation no longer exists; starting a new one");
+        self.state.session_id = None;
+        self.state.save();
+        let mut result = self.ensure_running(output);
+        for sent in &mut self.pending {
+            sent.started = false;
+            if let (Ok(()), Some(running)) = (&result, self.child.as_mut()) {
+                result = write_line(&mut running.stdin, &sent.message).await;
+                self.unused = false;
+            }
+        }
+        if let Err(error) = result {
+            eprintln!("reca: {error:#}");
+            if !self.pending.is_empty() {
+                self.pending.clear();
+                let message = format!("{error:#}");
+                let _ = self.events.send(Event::Error(self.origin, message));
+                self.set_origin(Origin::Desktop);
+                self.report_busy();
+            }
         }
     }
 
@@ -565,15 +609,21 @@ impl Manager {
                 }
                 self.update_activity();
             }
+            // It exits right after; see `start_over`.
+            Some("result")
+                if self.resumed && value["errors"].to_string().contains(NO_CONVERSATION) => {}
             Some("result") => {
                 self.settle_answered();
                 let text = value["result"].as_str().unwrap_or_default();
                 if value["is_error"].as_bool() == Some(true) {
                     let message = if text.trim().is_empty() {
-                        value["subtype"]
-                            .as_str()
-                            .unwrap_or("error")
-                            .replace('_', " ")
+                        match value["errors"][0].as_str() {
+                            Some(reason) => reason.trim().to_owned(),
+                            None => value["subtype"]
+                                .as_str()
+                                .unwrap_or("error")
+                                .replace('_', " "),
+                        }
                     } else {
                         text.trim().to_owned()
                     };
@@ -768,6 +818,7 @@ impl Manager {
             );
         }
         self.unused = resume.is_none();
+        self.resumed = resume.is_some();
         self.child = Some(Running { child, stdin });
         Ok(())
     }
@@ -980,6 +1031,7 @@ mod tests {
             events,
             state: State::default(),
             child: None,
+            resumed: false,
             unused: false,
             generation: 0,
             pending: Vec::new(),
@@ -1000,6 +1052,7 @@ mod tests {
     fn sent(id: &str) -> Pending {
         Pending {
             id: id.into(),
+            message: json!({"uuid": id}),
             started: false,
         }
     }
@@ -1089,6 +1142,26 @@ mod tests {
         assert_eq!(*manager.current.lock().unwrap(), Origin::Desktop);
     }
 
+    #[tokio::test]
+    async fn a_failed_turn_says_why() {
+        let (mut manager, mut received) = manager("/nonexistent/claude");
+        let (output, _lines) = mpsc::unbounded_channel();
+        for (result, message) in [
+            (json!({"result": " Limit reached "}), "Limit reached"),
+            (json!({"errors": ["Out of memory"]}), "Out of memory"),
+            (json!({"subtype": "error_max_turns"}), "error max turns"),
+        ] {
+            let mut result = result;
+            result["type"] = json!("result");
+            result["is_error"] = json!(true);
+            manager.pending = vec![sent("1")];
+            manager.handle(result, &output).await;
+            let error = Event::Error(Origin::Desktop, message.into());
+            assert_eq!(received.try_recv(), Ok(error));
+            while received.try_recv().is_ok() {}
+        }
+    }
+
     /// Speaking while RECA works adds to the running turn, which then ends
     /// with a single result for all of it.
     #[tokio::test]
@@ -1170,12 +1243,47 @@ mod tests {
         manager.state.session_id = Some("new".into());
         manager.renew_if_idle(&output).await;
         assert_eq!(pid(&manager), new);
-        // Requests save their time to the user's real state, so only the
-        // decision they make is checked here.
         assert!(!manager.needs_new_conversation());
         manager.unused = false;
         assert!(manager.needs_new_conversation());
 
+        manager.stop().await;
+        let _ = std::fs::remove_file(claude);
+    }
+
+    /// As the real one behaves: an error result, the reason on stderr, exit 1.
+    #[tokio::test]
+    async fn a_lost_conversation_starts_over_with_what_was_asked() {
+        let claude = fake_claude(
+            "lost",
+            r#"case "$*" in *--resume*)
+    echo '{"type":"result","is_error":true,"errors":["No conversation found with session ID: x"]}'
+    echo "No conversation found with session ID: x" >&2
+    exit 1;;
+esac
+while read -r line; do echo "{\"type\":\"echo\",\"got\":$line}"; done"#,
+        );
+        let (mut manager, mut received) = manager(claude.to_str().unwrap());
+        let (output, mut lines) = mpsc::unbounded_channel();
+        manager.state.session_id = Some("gone".into());
+        manager.state.last_activity = now();
+        manager.ensure_running(&output).unwrap();
+        manager.pending = vec![sent("1"), sent("2")];
+        let mut resent = Vec::new();
+        while resent.len() < 2 {
+            let line = tokio::time::timeout(Duration::from_secs(5), lines.recv());
+            let line = line.await.unwrap().unwrap();
+            if let Output::Line(_, value) = &line
+                && value["type"] == "echo"
+            {
+                resent.push(value["got"]["uuid"].as_str().unwrap().to_owned());
+            }
+            manager.output(line, &output).await;
+        }
+        assert_eq!(resent, ["1", "2"]);
+        assert_eq!(manager.pending.len(), 2);
+        assert_eq!(manager.state.session_id, None);
+        assert!(received.try_recv().is_err(), "nobody hears of it");
         manager.stop().await;
         let _ = std::fs::remove_file(claude);
     }
