@@ -309,6 +309,9 @@ fn split(line: &str, out: &mut Vec<Vec<String>>, depth: usize) {
     // (with whether the shell expands them and whether they're only notes).
     let mut opened: Vec<Heredoc> = Vec::new();
     let mut texts: Vec<(String, bool, bool)> = Vec::new();
+    // A shell somewhere in this line runs what it's sent through a pipe.
+    let mut piped_to_shell = false;
+    let mut after_pipe = false;
     let mut i = 0;
 
     while i < chars.len() {
@@ -335,7 +338,9 @@ fn split(line: &str, out: &mut Vec<Vec<String>>, depth: usize) {
                 line.in_word = true;
                 i += 1;
                 while i < chars.len() && chars[i] != '"' {
+                    let inner = out.len();
                     if let Some(end) = substitution(&chars, i, out, depth) {
+                        line.run_printed(inner, out, depth);
                         line.push('\0');
                         i = end;
                     } else {
@@ -361,19 +366,25 @@ fn split(line: &str, out: &mut Vec<Vec<String>>, depth: usize) {
                 }
                 i = end;
             }
-            '$' | '`' => match substitution(&chars, i, out, depth) {
-                Some(end) => {
-                    line.push('\0');
-                    i = end;
+            '$' | '`' => {
+                let inner = out.len();
+                match substitution(&chars, i, out, depth) {
+                    Some(end) => {
+                        line.run_printed(inner, out, depth);
+                        line.push('\0');
+                        i = end;
+                    }
+                    None => line.push(c),
                 }
-                None => line.push(c),
-            },
+            }
             '<' | '>' if chars.get(i + 1) == Some(&'(') => {
                 // Process substitution.
                 line.end_word();
                 let end = closing_paren(&chars, i + 2);
                 let inner: String = chars[i + 2..end].iter().collect();
+                let printed = out.len();
                 split(&inner, out, depth + 1);
+                line.run_printed(printed, out, depth);
                 i = end;
             }
             '<' | '>' => {
@@ -403,7 +414,19 @@ fn split(line: &str, out: &mut Vec<Vec<String>>, depth: usize) {
                 line.redirect = Some(false);
             }
             ';' | '&' | '|' | '\n' | '(' | ')' => {
+                let previous = out.len();
                 line.end_command(out, depth);
+                if out.len() > previous {
+                    piped_to_shell |= after_pipe && out.last().is_some_and(|w| reads_a_script(w));
+                    after_pipe = false;
+                }
+                match c {
+                    '|' if chars.get(i + 1) != Some(&'|') && (i == 0 || chars[i - 1] != '|') => {
+                        after_pipe = true;
+                    }
+                    '\n' | '(' => {}
+                    _ => after_pipe = false,
+                }
                 if c == '\n' {
                     let named = std::mem::take(&mut line.named);
                     i = Heredoc::read(&mut opened, &chars, i, |heredoc, text| {
@@ -421,7 +444,13 @@ fn split(line: &str, out: &mut Vec<Vec<String>>, depth: usize) {
         }
         i += 1;
     }
+    let previous = out.len();
     line.end_command(out, depth);
+    piped_to_shell |=
+        after_pipe && out.len() > previous && out.last().is_some_and(|w| reads_a_script(w));
+    if piped_to_shell {
+        run_printed(first, out, depth);
+    }
 
     let runs = out[first..].iter().any(|words| runs_a_script(words));
     for (text, expands, note) in texts {
@@ -476,6 +505,17 @@ impl Line {
         }
     }
 
+    /// `bash <(echo rm x)`, `eval "$(echo rm x)"`: what was just printed in a
+    /// substitution (the commands from `first` on) gets run.
+    fn run_printed(&self, first: usize, out: &mut Vec<Vec<String>>, depth: usize) {
+        let runs = |word: &String| {
+            SHELLS.contains(&name(word)) || matches!(word.as_str(), "eval" | "source" | ".")
+        };
+        if self.words.iter().any(runs) {
+            run_printed(first, out, depth);
+        }
+    }
+
     fn end_command(&mut self, out: &mut Vec<Vec<String>>, depth: usize) {
         self.end_word();
         self.redirect = None;
@@ -492,7 +532,36 @@ impl Line {
     }
 }
 
+/// Checks what the commands from `first` on print as if it were a script.
+fn run_printed(first: usize, out: &mut Vec<Vec<String>>, depth: usize) {
+    const BEFORE: [&str; 8] = ["{", "!", "then", "else", "do", "if", "while", "until"];
+    let printed: Vec<String> = out[first..]
+        .iter()
+        .filter_map(|words| {
+            let keywords = words.iter().take_while(|w| BEFORE.contains(&w.as_str()));
+            let (command, text) = words[keywords.count()..].split_first()?;
+            matches!(name(command), "echo" | "printf").then(|| text.join(" ").replace("\\n", "\n"))
+        })
+        .collect();
+    for text in printed {
+        split(&text, out, depth + 1);
+    }
+}
+
 const SHELLS: [&str; 6] = ["bash", "sh", "zsh", "dash", "fish", "ksh"];
+
+/// Whether a command is a shell that reads its script from a pipe.
+fn reads_a_script(words: &[String]) -> bool {
+    let shell = words.iter().position(|word| SHELLS.contains(&name(word)));
+    shell.is_some_and(|at| {
+        let mut options = words[at + 1..].iter();
+        options.all(|word| word.starts_with("--") || (word.starts_with('-') && !word.contains('c')))
+            || {
+                // `bash -s ARGUMENT …`
+                words.get(at + 1).is_some_and(|word| word == "-s")
+            }
+    })
+}
 
 /// Whether a command might run a script that the same command line wrote.
 fn runs_a_script(words: &[String]) -> bool {
@@ -629,10 +698,28 @@ fn substitution(
 fn closing_paren(chars: &[char], start: usize) -> usize {
     let mut depth = 1;
     let mut opened = Vec::new();
+    // How deep the open `case … in` are: patterns there end with a `)` that
+    // closes nothing.
+    let mut cases: Vec<usize> = Vec::new();
     let mut i = start;
     while i < chars.len() {
+        let starts_word =
+            i == start || chars[i - 1].is_whitespace() || ";&|()`".contains(chars[i - 1]);
         match chars[i] {
             '\\' => i += 1,
+            '#' if starts_word => {
+                while i + 1 < chars.len() && chars[i + 1] != '\n' {
+                    i += 1;
+                }
+            }
+            'c' if starts_word && opens_case(&chars[start..], i - start) => {
+                cases.push(depth);
+                i += "case".len() - 1;
+            }
+            'e' if starts_word && !cases.is_empty() && is_word(&chars[i..], "esac") => {
+                cases.pop();
+                i += "esac".len() - 1;
+            }
             '$' if chars.get(i + 1) == Some(&'\'') => i = closing_ansi_quote(chars, i + 2),
             '\'' => {
                 i += 1;
@@ -664,6 +751,7 @@ fn closing_paren(chars: &[char], start: usize) -> usize {
             }
             '\n' => i = Heredoc::read(&mut opened, chars, i, |_, _| {}),
             '(' => depth += 1,
+            ')' if cases.last() == Some(&depth) => {}
             ')' => {
                 depth -= 1;
                 if depth == 0 {
@@ -675,6 +763,35 @@ fn closing_paren(chars: &[char], start: usize) -> usize {
         i += 1;
     }
     chars.len()
+}
+
+/// Whether `chars` start with this whole word.
+fn is_word(chars: &[char], word: &str) -> bool {
+    let length = word.len();
+    chars.len() >= length
+        && chars.iter().zip(word.chars()).all(|(a, b)| *a == b)
+        && chars
+            .get(length)
+            .is_none_or(|c| c.is_whitespace() || ";&|()`".contains(*c))
+}
+
+/// Whether a `case … in` starts at `at`: where a command can, with an `in`
+/// on the same line. (`echo case` doesn't.)
+fn opens_case(chars: &[char], at: usize) -> bool {
+    if !is_word(&chars[at..], "case") {
+        return false;
+    }
+    let before: String = chars[..at].iter().collect();
+    let before = before.trim_end_matches([' ', '\t']);
+    let last_word = before.rsplit(|c: char| c.is_whitespace() || ";&|()".contains(c));
+    let at_command = before.is_empty()
+        || before.ends_with([';', '&', '|', '\n', '(', ')', '`', '{', '!'])
+        || matches!(
+            last_word.into_iter().next(),
+            Some("then" | "do" | "else" | "if" | "while")
+        );
+    let line: String = chars[at..].iter().take_while(|c| **c != '\n').collect();
+    at_command && line.split_whitespace().skip(2).any(|word| word == "in")
 }
 
 /// The index of the `'` that ends a `$'…'` whose text starts at `start` (or
@@ -1322,6 +1439,42 @@ mod tests {
         ];
         for (line, expected) in cases {
             assert_eq!(reasons(line), expected.to_vec(), "{line}");
+        }
+    }
+
+    #[test]
+    fn printed_scripts_and_case_patterns_hide_nothing() {
+        for line in [
+            r#"echo 'rm x' | bash"#,
+            r#"printf 'cd ~\nrm x\n' | tee log | sh -e"#,
+            r#"{ echo ls; echo rm x; } | sudo -u me bash -s"#,
+            r#"echo 'rm x' | bash --norc"#,
+            r#"if true; then { echo 'rm x' | bash; }; fi"#,
+            "echo $(echo `case a in b|a) rm x;; esac`\n)",
+            r#"source <(echo rm x)"#,
+            r#"bash <(echo 'rm x')"#,
+            r#"eval "$(echo rm x)""#,
+            r#"bash -c "$(echo 'rm x')""#,
+            "echo \"$(case a in a) rm x;; esac)\"",
+            "echo \"$(case a in (b) :;; a|c) rm x ;; esac)\"; ls",
+            "echo \"$(case a in a) :;; esac)\"; rm x",
+            "echo \"$(echo case)\"; rm x",
+            "echo \"$(echo in case)\" in; rm x",
+            "echo \"$(ls # it's (\n)\"; rm x",
+            "echo \"$(echo a#\"'\")\"; rm x",
+        ] {
+            let found = reasons(line);
+            assert!(found.contains(&DELETE), "{line}: {found:?}");
+        }
+        for line in [
+            "echo 'rm x' | cat",
+            "echo 'rm x'; bash build.sh",
+            "echo 'rm x' | bash count.sh",
+            "echo 'rm x' || bash",
+            "diff <(echo rm x) <(echo ls)",
+            "echo \"$(case a in a) ls;; esac)\"; ls",
+        ] {
+            assert_eq!(reasons(line), Vec::<&str>::new(), "{line}");
         }
     }
 

@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.43 — 2026-12-23
+
+### Fixed
+
+- Risky commands are found when they're printed into a shell (`echo 'rm …' | bash`, `source <(echo …)`, `eval "$(echo …)"`), and after a `case … in` or a comment with a quote inside `"$(…)"`. They ran without asking.
+
 ## 2.9.42 — 2026-12-23
 
 ### Fixed
