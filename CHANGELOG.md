@@ -2,6 +2,14 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.36 — 2026-12-23
+
+### Fixed
+
+- After `reca download-models`, RECA hears you right away. It kept saying "Speech model missing" until it was restarted.
+- When the speech model can't be loaded (the graphics driver isn't ready at login, for example), RECA tries again with your next request instead of failing until a restart.
+- A recording with a muted microphone no longer slows the next request down: Whisper's buffers were thrown away each time.
+
 ## 2.9.35 — 2026-12-23
 
 ### Fixed

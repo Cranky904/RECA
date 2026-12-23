@@ -9,6 +9,7 @@ use crate::{
 use anyhow::{Context, Result, anyhow, bail};
 use std::{
     ops::Range,
+    path::Path,
     sync::mpsc as std_mpsc,
     time::{Duration, Instant},
 };
@@ -66,62 +67,40 @@ impl Transcriber {
                 if std::env::var_os("RECA_DEBUG").is_none() {
                     whisper_rs::install_logging_hooks();
                 }
-                let started = Instant::now();
-                let mut parameters = WhisperContextParameters::default();
-                parameters.use_gpu = true;
-                parameters.gpu_device = config.gpu_device;
-                parameters.flash_attn = config.flash_attention;
-                let context = match WhisperContext::new_with_params(&model, parameters) {
-                    Ok(context) => context,
-                    Err(error) => {
-                        let message = format!("could not load {}: {error}", model.display());
-                        eprintln!("reca: {message}");
-                        for job in receiver {
-                            match job {
-                                Job::Transcribe { reply, .. } => {
-                                    let _ = reply.send(Err(anyhow!(message.clone())));
-                                }
-                                Job::Stop(stopped) => {
-                                    let _ = stopped.send(());
-                                    return;
-                                }
-                            }
-                        }
-                        return;
-                    }
-                };
-                eprintln!(
-                    "reca: speech model {} ready in {:.1}s",
-                    model.file_name().unwrap_or_default().to_string_lossy(),
-                    started.elapsed().as_secs_f32()
-                );
+                let load = || load(&model, &config);
+                // An error here comes up again with the first request.
+                let mut loaded = load()
+                    .inspect_err(|error| eprintln!("reca: {error:#}"))
+                    .ok();
                 let mut vad = vad.and_then(|path| load_vad(&path.to_string_lossy()));
-                // Whisper's working buffers, kept between requests so each one
-                // doesn't allocate them again.
-                let mut state = match context.create_state() {
-                    Ok(state) => Some(state),
-                    Err(error) => {
-                        eprintln!("reca: could not create the speech state yet: {error}");
-                        None
-                    }
-                };
                 for job in receiver {
-                    let (audio, reply) = match job {
+                    let (mut audio, reply) = match job {
                         Job::Transcribe { audio, reply } => (audio, reply),
                         Job::Stop(stopped) => {
-                            drop(state);
+                            drop(loaded);
                             drop(vad);
-                            drop(context);
                             let _ = stopped.send(());
                             return;
                         }
                     };
-                    let result = transcribe(&context, &mut state, &config, vad.as_mut(), audio);
-                    if result.is_err() {
-                        // Start the next request from a clean slate.
-                        state = None;
-                    }
-                    let _ = reply.send(result);
+                    let result = || {
+                        if !normalize(&mut audio) {
+                            bail!("the microphone recorded only silence (is it muted?)");
+                        }
+                        // The graphics driver may not have been ready when RECA
+                        // started, or the file was still incomplete.
+                        if loaded.is_none() {
+                            loaded = Some(load()?);
+                        }
+                        let speech = loaded.as_mut().context("the speech model is missing")?;
+                        let result = transcribe(speech, &config, vad.as_mut(), audio);
+                        if result.is_err() {
+                            // Start the next request from a clean slate.
+                            speech.state = None;
+                        }
+                        result
+                    };
+                    let _ = reply.send(result());
                 }
             })
             .context("starting the speech thread")?;
@@ -149,16 +128,43 @@ impl Transcriber {
     }
 }
 
+/// The speech model, and Whisper's working buffers, kept between requests so
+/// each one doesn't allocate them again. (Dropped in this order.)
+struct Loaded {
+    state: Option<WhisperState>,
+    context: WhisperContext,
+}
+
+fn load(model: &Path, config: &Speech) -> Result<Loaded> {
+    let started = Instant::now();
+    let mut parameters = WhisperContextParameters::default();
+    parameters.use_gpu = true;
+    parameters.gpu_device = config.gpu_device;
+    parameters.flash_attn = config.flash_attention;
+    let context = WhisperContext::new_with_params(model, parameters)
+        .map_err(|error| anyhow!("could not load {}: {error}", model.display()))?;
+    eprintln!(
+        "reca: speech model {} ready in {:.1}s",
+        model.file_name().unwrap_or_default().to_string_lossy(),
+        started.elapsed().as_secs_f32()
+    );
+    let state = match context.create_state() {
+        Ok(state) => Some(state),
+        Err(error) => {
+            eprintln!("reca: could not create the speech state yet: {error}");
+            None
+        }
+    };
+    Ok(Loaded { state, context })
+}
+
+/// Transcribes audio that [`normalize`] found something in.
 fn transcribe(
-    context: &WhisperContext,
-    state: &mut Option<WhisperState>,
+    Loaded { state, context }: &mut Loaded,
     config: &Speech,
     vad: Option<&mut WhisperVadContext>,
     mut audio: Vec<f32>,
 ) -> Result<String> {
-    if !normalize(&mut audio) {
-        bail!("the microphone recorded only silence (is it muted?)");
-    }
     let started = Instant::now();
     let recorded = audio.len();
     if let Some(vad) = vad {
@@ -353,6 +359,34 @@ fn clean_up(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_model_that_doesnt_load_is_tried_again() {
+        let path = std::env::temp_dir().join(format!("reca-model-{}.bin", std::process::id()));
+        std::fs::write(&path, "half a download").unwrap();
+        let transcriber = Transcriber::spawn(Speech {
+            model: path.display().to_string(),
+            vad: String::new(),
+            ..Speech::default()
+        })
+        .unwrap();
+        let hear = |sample: f32| transcriber.transcribe(vec![sample; 16_000]);
+        // Silence is silence, model or not.
+        let silent = hear(0.0).await.unwrap_err().to_string();
+        assert!(silent.contains("only silence"), "{silent}");
+        for _ in 0..2 {
+            let error = hear(0.1).await.unwrap_err().to_string();
+            assert!(error.contains("could not load"), "{error}");
+        }
+        // RECA_TEST_MODEL: a real one, to see that it recovers.
+        if let Some(model) = std::env::var_os("RECA_TEST_MODEL") {
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(model, &path).unwrap();
+            hear(0.1).await.unwrap();
+        }
+        transcriber.stop().await;
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn tags_and_spacing_are_removed() {

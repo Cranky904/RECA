@@ -368,6 +368,10 @@ impl Daemon {
         });
         self.recording_flag.store(true, Ordering::SeqCst);
         self.render();
+        if self.transcriber.is_none() {
+            // Perhaps the models were downloaded since; they load meanwhile.
+            let _ = self.load_speech_model();
+        }
         if let Err(error) = self
             .recorder
             .start(&self.config.audio.device, self.levels.clone())
@@ -616,17 +620,19 @@ impl Daemon {
         if config.computer != self.config.computer {
             self.show_notice("The new [computer] settings apply after RECA restarts".into());
         }
-        if config.speech != self.config.speech {
-            match Transcriber::spawn(config.speech.clone()) {
-                Ok(transcriber) => {
-                    self.discord.set_transcriber(transcriber.clone());
-                    self.transcriber = Some(transcriber);
-                }
-                Err(error) => self.show_notice(format!("{error:#}")),
-            }
-        }
+        let speech_changed = config.speech != self.config.speech;
         self.config = config;
+        if speech_changed && let Err(error) = self.load_speech_model() {
+            self.show_notice(format!("{error:#}"));
+        }
         eprintln!("reca: settings reloaded");
+    }
+
+    fn load_speech_model(&mut self) -> Result<()> {
+        let transcriber = Transcriber::spawn(self.config.speech.clone())?;
+        self.discord.set_transcriber(transcriber.clone());
+        self.transcriber = Some(transcriber);
+        Ok(())
     }
 
     /// Returns true when the daemon should quit.
