@@ -93,7 +93,16 @@ pub async fn serve(
     commands: mpsc::UnboundedSender<Command>,
     services: Services,
 ) {
-    while let Ok((stream, _)) = listener.accept().await {
+    loop {
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(error) => {
+                // Too many open files, for example; that passes.
+                eprintln!("reca: could not take a request: {error}");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
         let commands = commands.clone();
         let services = services.clone();
         tokio::spawn(async move {

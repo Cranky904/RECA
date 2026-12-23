@@ -130,10 +130,15 @@ pub fn active_address() -> Option<String> {
         .and_then(|window| window["address"].as_str().map(str::to_owned))
 }
 
-/// The focused monitor's logical geometry.
-pub fn focused_monitor() -> Result<screenshot::Region> {
-    let monitors = json("j/monitors")?;
-    screenshot::pick_monitor(&monitors, None)
+/// The logical geometry of the monitor a window is on.
+fn monitor_of(client: &Value, monitors: &Value) -> Result<screenshot::Region> {
+    monitors
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|monitor| monitor["id"].is_i64() && monitor["id"] == client["monitor"])
+        .and_then(screenshot::monitor_region)
+        .map_or_else(|| screenshot::pick_monitor(monitors, None), Ok)
 }
 
 fn text(value: &Value) -> &str {
@@ -366,7 +371,14 @@ pub fn act(arguments: &Value) -> Result<String> {
         }
         "center" => {
             ensure_floating()?;
-            let monitor = focused_monitor()?;
+            let client = if floating {
+                client
+            } else {
+                // Floating may have given it another size.
+                std::thread::sleep(Duration::from_millis(60));
+                find(&address)?
+            };
+            let monitor = monitor_of(&client, &json("j/monitors")?)?;
             let (w, h) = pair(&client["size"]);
             dispatch(&format!(
                 "hl.dsp.window.move({{ x = {}, y = {}, window = {target} }})",
@@ -405,6 +417,18 @@ mod tests {
     fn lua_strings_are_escaped() {
         assert_eq!(lua_string(r#"a"b\c"#), r#""a\"b\\c""#);
         assert_eq!(lua_string("x\ny"), r#""x\ny""#);
+    }
+
+    #[test]
+    fn windows_are_centred_on_their_own_monitor() {
+        let monitors = json!([
+            {"id": 0, "name": "A", "width": 1920, "height": 1080, "x": 0, "y": 0, "focused": true},
+            {"id": 1, "name": "B", "width": 1280, "height": 1024, "x": 1920, "y": 0}
+        ]);
+        let label = |client: Value| monitor_of(&client, &monitors).unwrap().label;
+        assert_eq!(label(json!({"monitor": 1})), "B");
+        assert_eq!(label(json!({"monitor": 0})), "A");
+        assert_eq!(label(json!({})), "A");
     }
 
     #[test]

@@ -518,7 +518,7 @@ impl Config {
     }
 
     pub fn resolve_model(name: &str) -> Option<PathBuf> {
-        let direct = PathBuf::from(name);
+        let direct = expand_home(name);
         if name.contains('/') || name.ends_with(".bin") {
             return direct.exists().then_some(direct);
         }
@@ -584,7 +584,10 @@ pub fn set_value(section: &str, key: &str, value: toml_edit::Item) -> Result<()>
     let mut document: toml_edit::DocumentMut = text
         .parse()
         .with_context(|| format!("parsing {}", path.display()))?;
-    if !document.contains_table(section) {
+    if !document
+        .get(section)
+        .is_some_and(|item| item.is_table_like())
+    {
         document[section] = toml_edit::table();
     }
     document[section][key] = value;

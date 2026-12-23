@@ -2,6 +2,15 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.15 — 2026-12-23
+
+### Fixed
+
+- Centering a window uses the monitor it is on, not the focused one, and its real size when it was tiled before.
+- New music no longer garbles what is still playing while it's rendered.
+- Speech model paths may start with `~/`.
+- RECA keeps answering `reca …` commands and its own tools after a passing error such as too many open files.
+
 ## 2.9.14 — 2026-12-23
 
 ### Fixed

@@ -111,7 +111,10 @@ impl Desktop {
         let wav = dir.join("score.wav");
         std::fs::write(&midi, score.to_midi())
             .with_context(|| format!("writing {}", midi.display()))?;
-        sound::render(&midi, &wav, &soundfont).await?;
+        // Not over the file that may still be playing.
+        let rendered = dir.join("next.wav");
+        sound::render(&midi, &rendered, &soundfont).await?;
+        std::fs::rename(&rendered, &wav).with_context(|| format!("saving {}", wav.display()))?;
 
         let mut saved = None;
         if let Some(target) = request["save_as"].as_str().filter(|t| !t.trim().is_empty()) {
