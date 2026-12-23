@@ -143,7 +143,10 @@ pub async fn set(text: Option<&str>, file: Option<&Path>, mime: Option<&str>) ->
     let (bytes, mime, label) = match (text, file) {
         (Some(text), None) => (
             text.as_bytes().to_vec(),
-            mime.map(str::to_owned),
+            // wl-copy would guess from the content: words that start like a
+            // PDF couldn't be pasted as text, and HTML code would turn into
+            // what it describes.
+            Some(mime.unwrap_or("text/plain").to_owned()),
             format!("{} characters of text", text.chars().count()),
         ),
         (None, Some(path)) => {

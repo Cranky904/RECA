@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.27 — 2026-12-23
+
+### Fixed
+
+- Text RECA copies can always be pasted as text. Words that happen to start like a PDF or GIF file couldn't be, and a whole HTML page's code was offered as formatted text.
+
 ## 2.9.26 — 2026-12-23
 
 ### Fixed
