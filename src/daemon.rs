@@ -612,7 +612,10 @@ impl Daemon {
             }
             agent::Event::Reply(Origin::Desktop, Some(text)) => {
                 self.reminders.clear();
-                self.desktop.chime();
+                // It can't be read yet, and the microphone would hear it.
+                if self.recording.is_none() {
+                    self.desktop.chime();
+                }
                 self.bubble.say(Message::reply(text), Instant::now());
             }
             // No words, no sound: the chime announces a reply to read.

@@ -2,6 +2,13 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.60 — 2026-12-23
+
+### Fixed
+
+- When you ask something else while RECA is finishing its answer, or a reminder comes in between, the bubble shows both answers. Only the last one was shown.
+- The reply chime doesn't play into the microphone while you're speaking.
+
 ## 2.9.59 — 2026-12-23
 
 ### Fixed

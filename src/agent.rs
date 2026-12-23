@@ -271,6 +271,7 @@ struct Manager {
     current: Current,
     /// Requests from elsewhere, waiting so replies don't get mixed up.
     queue: VecDeque<(Origin, String)>,
+    /// What the turns since RECA was last idle had to say.
     reply: Option<String>,
     restart_after_turn: bool,
     last_spawn_failure: Option<std::time::Instant>,
@@ -653,7 +654,10 @@ impl Manager {
                     Origin::Desktop => clean_reply(text),
                     Origin::Discord(_) => spoken_reply(text).map(str::to_owned),
                 } {
-                    self.reply = Some(reply);
+                    self.reply = Some(match self.reply.take() {
+                        Some(earlier) if earlier != reply => format!("{earlier}\n\n{reply}"),
+                        _ => reply,
+                    });
                 }
                 if std::env::var_os("RECA_DEBUG").is_some() {
                     eprintln!(
@@ -1254,7 +1258,8 @@ mod tests {
     }
 
     /// Speaking while RECA works adds to the running turn, which then ends
-    /// with a single result for all of it.
+    /// with a single result for all of it. What comes too late gets a turn of
+    /// its own, whose answer doesn't replace the first.
     #[tokio::test]
     async fn one_result_answers_every_message_its_turn_took_up() {
         let (mut manager, mut received) = manager("/nonexistent/claude");
@@ -1281,7 +1286,10 @@ mod tests {
         manager.handle(result("second"), &output).await;
         assert_eq!(
             received.try_recv(),
-            Ok(Event::Reply(Origin::Desktop, Some("second".into())))
+            Ok(Event::Reply(
+                Origin::Desktop,
+                Some("first\n\nsecond".into())
+            ))
         );
         assert_eq!(
             received.try_recv(),
