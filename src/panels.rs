@@ -632,9 +632,10 @@ impl Panels {
             // The user closed the window.
             "closed" => Self::forget(&mut state, &id),
             "open" => {
+                let opens = ["https://", "http://", "file:///", "mailto:"];
                 if let Some(url) = event["url"]
                     .as_str()
-                    .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+                    .filter(|url| opens.iter().any(|start| url.starts_with(start)))
                 {
                     run_detached(&format!("xdg-open {}", shell_quote(url)));
                 }
@@ -1004,7 +1005,12 @@ const BRIDGE: &str = r#"<script>
   };
   document.addEventListener("click", (event) => {
     const link = event.target.closest("a[href]");
-    if (link && /^https?:/.test(link.href)) {
+    // Files open in their own program. Here they would take the panel's place.
+    // (Not links that only carry an action, or lead to a place in the page.)
+    const target = link ? link.getAttribute("href") : "";
+    const file = target && target[0] !== '#' && link.protocol === "file:"
+      && !link.matches("[data-action],[data-reply],[data-close]");
+    if (link && (file || /^(https?|mailto):/.test(link.href))) {
       event.preventDefault();
       send({ event: "open", url: link.href });
       return;

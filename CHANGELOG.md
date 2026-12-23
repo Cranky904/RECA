@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.75 — 2026-12-23
+
+### Fixed
+
+- A link to a file (or a mail address) in a panel opens in the program for it. It took the panel's place, buttons and all.
+
 ## 2.9.74 — 2026-12-23
 
 ### Fixed
