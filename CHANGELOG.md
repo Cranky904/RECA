@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.30 — 2026-12-23
+
+### Fixed
+
+- RECA's desktop notifications arrive. Nearly all of them failed ("unrecognized option '-1'") unless RECA happened to choose how long to show them, and so did any whose title or text starts with a dash. Reminders that were meant to notify you were affected too.
+
 ## 2.9.29 — 2026-12-23
 
 ### Fixed

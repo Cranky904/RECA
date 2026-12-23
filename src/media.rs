@@ -330,6 +330,9 @@ pub async fn notify(arguments: &Value) -> Result<String> {
         &[
             "--user",
             "call",
+            // What follows can start with a dash (the timeout -1, a list in
+            // the body), and none of it is an option.
+            "--",
             "org.freedesktop.Notifications",
             "/org/freedesktop/Notifications",
             "org.freedesktop.Notifications",
