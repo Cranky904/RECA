@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.26 — 2026-12-23
+
+### Fixed
+
+- "Pause" and "what's playing" work with players that play something without a title. They were left out, and when no player had a title, every media request failed with "No player could handle this command".
+
 ## 2.9.25 — 2026-12-23
 
 ### Fixed

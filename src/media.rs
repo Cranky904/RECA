@@ -37,34 +37,44 @@ struct Player {
 }
 
 async fn players() -> Result<Vec<Player>> {
-    let output = match run(
-        "playerctl",
-        &[
-            "-a",
-            "metadata",
-            "--format",
-            "{{playerInstance}}\t{{status}}\t{{artist}}\t{{title}}",
-        ],
-    )
-    .await
-    {
-        Ok(output) => output,
-        Err(error) if format!("{error:#}").contains("No players found") => return Ok(Vec::new()),
-        Err(error) => return Err(error),
-    };
-    Ok(output
+    // "metadata" leaves out players that have none, playing or not, and fails
+    // when that's all of them; "status" knows every player but no titles.
+    let status = ["-a", "status", "--format", "{{playerInstance}}\t{{status}}"];
+    let titles = [
+        "-a",
+        "metadata",
+        "--format",
+        "{{playerInstance}}\t{{artist}}\t{{title}}",
+    ];
+    let (status, titles) = tokio::join!(run("playerctl", &status), run("playerctl", &titles));
+    match status {
+        Ok(status) => Ok(parse_players(&status, &titles.unwrap_or_default())),
+        Err(error) if format!("{error:#}").contains("No players found") => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+}
+
+/// `status` lists name and status, `titles` name, artist and title.
+fn parse_players(status: &str, titles: &str) -> Vec<Player> {
+    status
         .lines()
-        .filter_map(|line| {
-            let mut parts = line.split('\t');
-            let name = parts.next()?.to_owned();
-            Some(Player {
-                name,
-                status: parts.next().unwrap_or_default().to_owned(),
-                artist: parts.next().unwrap_or_default().to_owned(),
-                title: parts.next().unwrap_or_default().to_owned(),
-            })
+        .filter_map(|line| line.split_once('\t'))
+        .map(|(name, status)| {
+            let mut playing = titles
+                .lines()
+                .map(|line| line.splitn(3, '\t'))
+                .find_map(|mut parts| (parts.next() == Some(name)).then_some(parts))
+                .into_iter()
+                .flatten()
+                .map(|part| part.trim().to_owned());
+            Player {
+                name: name.to_owned(),
+                status: status.to_owned(),
+                artist: playing.next().unwrap_or_default(),
+                title: playing.next().unwrap_or_default(),
+            }
         })
-        .collect())
+        .collect()
 }
 
 fn describe_player(player: &Player) -> String {
@@ -354,6 +364,24 @@ mod tests {
         assert_eq!(parse_volume("Volume: 0.40"), Some((40, false)));
         assert_eq!(parse_volume("Volume: 1.25 [MUTED]"), Some((125, true)));
         assert_eq!(parse_volume("nonsense"), None);
+    }
+
+    #[test]
+    fn players_without_a_title_count_too() {
+        let players = parse_players(
+            "mpv\tPlaying\nvlc\tPaused\nidle\tStopped",
+            "vlc\tDaft Punk\tVeridis Quo\nmpv\t\tclip.mkv",
+        );
+        let described: Vec<String> = players.iter().map(describe_player).collect();
+        assert_eq!(
+            described,
+            [
+                "mpv is playing: clip.mkv",
+                "vlc is paused: Daft Punk – Veridis Quo",
+                "idle is stopped"
+            ]
+        );
+        assert!(parse_players("", "").is_empty());
     }
 
     #[test]
