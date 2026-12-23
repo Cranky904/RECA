@@ -509,6 +509,7 @@ async fn screenshot_tool(arguments: &Value) -> Result<Value> {
             // Another window: capture its rectangle.
             Some(selector) => {
                 let client = windows::find(selector)?;
+                windows::ensure_on_screen(&client)?;
                 Target::Region {
                     x: client["at"][0].as_i64().unwrap_or(0),
                     y: client["at"][1].as_i64().unwrap_or(0),

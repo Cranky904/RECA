@@ -1276,6 +1276,7 @@ async fn capture_frame(region: &str) -> Result<Frame> {
         }
         ScreenRegion::Window(selector) => {
             let client = windows::find(&selector)?;
+            windows::ensure_on_screen(&client)?;
             let at = |i: usize| client["at"][i].as_i64().unwrap_or(0);
             let size = |i: usize| client["size"][i].as_f64().unwrap_or(0.0).max(1.0);
             (

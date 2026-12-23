@@ -2,6 +2,13 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.20 — 2026-12-23
+
+### Fixed
+
+- Looking at a window on a workspace that isn't on screen no longer shows RECA whatever else is at that spot. It's told that the window is out of view, so it can switch to it first.
+- Screen triggers that watch a window wait while it's out of view, instead of taking the windows of another workspace for a change.
+
 ## 2.9.19 — 2026-12-23
 
 ### Fixed

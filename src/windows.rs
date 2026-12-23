@@ -141,6 +141,43 @@ fn monitor_of(client: &Value, monitors: &Value) -> Result<screenshot::Region> {
         .map_or_else(|| screenshot::pick_monitor(monitors, None), Ok)
 }
 
+/// Whether a window's workspace is on one of the monitors right now. Hyprland
+/// also reports a place on the desktop (and `visible`) for windows that
+/// aren't, but what's there is another window.
+fn is_on_screen(client: &Value, monitors: &Value) -> bool {
+    if client["hidden"].as_bool() == Some(true) {
+        return false; // Behind another tab of its group.
+    }
+    let workspace = &client["workspace"];
+    if client["pinned"].as_bool() == Some(true) || workspace.is_null() {
+        return true;
+    }
+    monitors
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|monitor| [&monitor["activeWorkspace"], &monitor["specialWorkspace"]])
+        .any(|shown| {
+            // Named and special workspaces may have no id.
+            let same = |key: &str| (!shown[key].is_null()).then(|| shown[key] == workspace[key]);
+            same("id").or_else(|| same("name")).unwrap_or(false)
+        })
+}
+
+/// Fails when a window can't be seen, so a picture of its place on the
+/// desktop would show something else.
+pub fn ensure_on_screen(client: &Value) -> Result<()> {
+    if is_on_screen(client, &json("j/monitors")?) {
+        return Ok(());
+    }
+    bail!(
+        "the window {:?} ({}) isn't on screen: it's on workspace {}, which no monitor shows now, or behind another tab. Focus it first to see it",
+        clip(text(&client["title"]), 80),
+        text(&client["class"]),
+        text(&client["workspace"]["name"])
+    )
+}
+
 fn text(value: &Value) -> &str {
     value.as_str().unwrap_or_default()
 }
@@ -427,6 +464,28 @@ mod tests {
         assert_eq!(label(json!({"monitor": 1})), "B");
         assert_eq!(label(json!({"monitor": 0})), "A");
         assert_eq!(label(json!({})), "A");
+    }
+
+    #[test]
+    fn windows_on_other_workspaces_are_not_on_screen() {
+        let monitors = json!([
+            {"activeWorkspace": {"id": 1, "name": "1"}, "specialWorkspace": {"name": ""}},
+            {"activeWorkspace": {"name": "web"}, "specialWorkspace": {"id": -98, "name": "special:x"}}
+        ]);
+        let seen = |client: Value| is_on_screen(&client, &monitors);
+        assert!(seen(json!({"workspace": {"id": 1, "name": "1"}})));
+        assert!(seen(json!({"workspace": {"name": "web"}})));
+        assert!(seen(json!({"workspace": {"id": -98, "name": "special:x"}})));
+        assert!(!seen(
+            json!({"workspace": {"id": 5, "name": "5"}, "visible": true})
+        ));
+        assert!(!seen(json!({"workspace": {"name": "mail"}})));
+        assert!(seen(
+            json!({"workspace": {"id": 5, "name": "5"}, "pinned": true})
+        ));
+        assert!(!seen(
+            json!({"workspace": {"id": 1, "name": "1"}, "hidden": true})
+        ));
     }
 
     #[test]
