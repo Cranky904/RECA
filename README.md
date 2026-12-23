@@ -116,7 +116,7 @@ RECA runs one long-lived `claude -p` process in stream-json mode with:
   - `usage`: your Claude usage limits (5-hour and weekly windows, reset times, extra usage), from the report Claude Code sends with every request. The agent checks it only when you ask.
   - `get_settings`, `set_hotkey` and `set_model`, so you can just ask it to change the talk key or its model, down to the version ("switch to Sonnet 5.6"). A model is tried before it's saved, so a version your account or Claude Code can't use leaves the old one in place.
 - **Its own home** at `~/.local/share/reca/home`, with a personal memory in `memory/` (indexed by `MEMORY.md`), separate from your other Claude Code projects. It can still reach your whole home directory.
-- **Low usage of your Claude limits.** By default it runs Sonnet at low effort, and its toolset and persona are deliberately small. Replies are one short sentence, and a soft chime plays when one arrives. After an hour without requests the next one starts a fresh conversation, and memory carries over. Bigger jobs can go to a subagent on another model.
+- **Low usage of your Claude limits.** By default it runs Sonnet at low effort, and its toolset and persona are deliberately small. Replies are one short sentence, and a soft chime plays when one arrives. After an hour without requests RECA starts a fresh conversation, and memory carries over. Bigger jobs can go to a subagent on another model.
 
 It runs with `bypassPermissions`, so most things happen without asking. It's told to move deleted files to the trash and to ask before anything irreversible. Risky shell commands wait for your OK in a panel showing the exact command: permanent deletes (deleting scratch files in `/tmp` doesn't count), sudo and other root commands, shutting down, suspending or logging out, killing processes RECA didn't start, and destructive git (force-push, `reset --hard`, `clean`, deleting branches). Anything but Allow denies the command: Deny, Esc, closing the panel, no answer within two minutes, or cancelling the task. The model is told not to work around a denial. The check runs as a Claude Code hook (`reca approve`) on shell commands, so it doesn't cover files the agent deletes from a script in another language. Turn it off with `agent.ask_before_risky = false`, or set `agent.permission_mode` for Claude Code's own stricter modes.
 
@@ -188,7 +188,7 @@ nix-shell --run 'RECA_POPUP_PREVIEW=1 RECA_PREVIEW_STYLE=liquid LD_LIBRARY_PATH=
 | --- | --- |
 | `hotkey.rs` | evdev push-to-talk (hold, tap-to-latch, modifier cancel, double tap) |
 | `audio.rs` | Microphone capture (cpal), loudness, resampling |
-| `transcribe.rs` | whisper.cpp (Vulkan), restricted language auto-detection, VAD |
+| `transcribe.rs` | whisper.cpp (Vulkan), language auto-detection among the configured ones, VAD |
 | `agent.rs` | The Claude Code process, sessions, cancel/resume, idle rotation |
 | `mcp.rs`, `screenshot.rs` | RECA's MCP tools |
 | `computer.rs`, `input.rs`, `cursor.rs` | Computer use: virtual keyboard/pointer, hand-back, blue cursor |

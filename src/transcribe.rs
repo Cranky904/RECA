@@ -10,7 +10,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use std::{sync::mpsc as std_mpsc, time::Instant};
 use tokio::sync::oneshot;
 use whisper_rs::{
-    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperVadParams,
+    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
+    WhisperVadParams,
 };
 
 struct Job {
@@ -79,8 +80,22 @@ impl Transcriber {
                     started.elapsed().as_secs_f32()
                 );
                 let vad = vad.map(|path| path.to_string_lossy().into_owned());
+                // Whisper's working buffers, kept between requests so each one
+                // doesn't allocate them again.
+                let mut state = match context.create_state() {
+                    Ok(state) => Some(state),
+                    Err(error) => {
+                        eprintln!("reca: could not create the speech state yet: {error}");
+                        None
+                    }
+                };
                 for job in receiver {
-                    let result = transcribe(&context, &config, vad.as_deref(), job.audio);
+                    let result =
+                        transcribe(&context, &mut state, &config, vad.as_deref(), job.audio);
+                    if result.is_err() {
+                        // Start the next request from a clean slate.
+                        state = None;
+                    }
                     let _ = job.reply.send(result);
                 }
             })
@@ -101,6 +116,7 @@ impl Transcriber {
 
 fn transcribe(
     context: &WhisperContext,
+    state: &mut Option<WhisperState>,
     config: &Speech,
     vad: Option<&str>,
     mut audio: Vec<f32>,
@@ -110,12 +126,19 @@ fn transcribe(
     }
     let started = Instant::now();
     let threads = config.threads.max(1);
-    let mut state = context.create_state().context("creating a speech state")?;
+    let state = match state {
+        Some(state) => state,
+        None => state.insert(context.create_state().context("creating a speech state")?),
+    };
 
     // Auto-detect the language, but only among the configured ones: Whisper
     // otherwise sometimes mistakes accented English for a third language.
+    // Detection costs a whole extra encoder pass, about as long as the
+    // transcription itself, so a single language is used as it is.
     let language: Option<&'static str> = if config.languages.is_empty() {
         None
+    } else if let Some(only) = only_language(&config.languages) {
+        Some(only)
     } else {
         state
             .pcm_to_mel(&audio, threads as usize)
@@ -177,6 +200,14 @@ fn transcribe(
     Ok(text)
 }
 
+/// The language to transcribe in when there is no choice to make.
+fn only_language(languages: &[String]) -> Option<&'static str> {
+    match languages {
+        [code] => whisper_rs::get_lang_str(whisper_rs::get_lang_id(code)?),
+        _ => None,
+    }
+}
+
 /// Brings quiet speech up to about -20 dBFS (at most +30 dB, so room noise
 /// isn't turned into "speech"). Loudness is measured on the loudest 50 ms
 /// frame so a single key click doesn't count. Returns false for silence.
@@ -236,6 +267,16 @@ mod tests {
             clean_up("call mom (later) please"),
             "call mom (later) please"
         );
+    }
+
+    #[test]
+    fn a_single_language_needs_no_detection() {
+        let languages = |codes: &[&str]| codes.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+        assert_eq!(only_language(&languages(&["en"])), Some("en"));
+        assert_eq!(only_language(&languages(&["hu"])), Some("hu"));
+        assert_eq!(only_language(&languages(&["en", "hu"])), None);
+        assert_eq!(only_language(&languages(&["klingon"])), None);
+        assert_eq!(only_language(&[]), None);
     }
 
     #[test]

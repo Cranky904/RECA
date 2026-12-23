@@ -31,6 +31,9 @@ use tokio::{
 const PERSONA: &str = include_str!("persona.md");
 const TOOLS: &str = "Bash,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,Agent";
 
+/// How often to look whether the conversation has been idle for too long.
+const IDLE_CHECK: Duration = Duration::from_secs(30);
+
 /// Where a request came from, and so where its reply goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
@@ -91,6 +94,7 @@ impl Agent {
             events,
             state: State::load(),
             child: None,
+            unused: false,
             generation: 0,
             pending: Vec::new(),
             tracks_messages: false,
@@ -224,6 +228,9 @@ struct Manager {
     events: mpsc::UnboundedSender<Event>,
     state: State,
     child: Option<Running>,
+    /// The running Claude Code holds a new conversation with nothing in it
+    /// yet, so it never needs replacing for being idle.
+    unused: bool,
     generation: u64,
     /// Messages sent and not answered yet, oldest first. Claude Code folds
     /// messages that arrive during a turn into it, so one result can answer
@@ -256,6 +263,8 @@ impl Manager {
         if let Err(error) = self.ensure_running(&output_tx) {
             eprintln!("reca: {error:#}");
         }
+        let mut idle_check = tokio::time::interval(IDLE_CHECK);
+        idle_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 command = commands.recv() => {
@@ -267,6 +276,7 @@ impl Manager {
                     }
                 }
                 Some(line) = output.recv() => self.output(line, &output_tx).await,
+                _ = idle_check.tick() => self.renew_if_idle(&output_tx).await,
             }
             while self.pending.is_empty()
                 && let Some((origin, text)) = self.queue.pop_front()
@@ -282,6 +292,32 @@ impl Manager {
         limit > 0
             && self.state.session_id.is_some()
             && now().saturating_sub(self.state.last_activity) > limit * 60
+    }
+
+    /// Whether the next request should start a new conversation instead of
+    /// joining the current one.
+    fn needs_new_conversation(&self) -> bool {
+        !(self.unused && self.child.is_some()) && self.idle_expired()
+    }
+
+    /// Replaces a conversation that has been idle for too long right away,
+    /// so the next request finds Claude Code started instead of waiting.
+    async fn renew_if_idle(&mut self, output: &mpsc::UnboundedSender<Output>) {
+        if !self.pending.is_empty() || !self.needs_new_conversation() {
+            return;
+        }
+        // Stopping Claude Code would end what it still runs in the background
+        // (a server, a long download); that waits until the next request.
+        if let Some(pid) = self.child.as_ref().and_then(|running| running.child.id())
+            && has_background_work(pid)
+        {
+            return;
+        }
+        self.stop().await;
+        self.state.session_id = None;
+        if let Err(error) = self.ensure_running(output) {
+            eprintln!("reca: {error:#}");
+        }
     }
 
     /// Follow-ups from the same place join the running task; a request from
@@ -317,7 +353,7 @@ impl Manager {
         output: &mpsc::UnboundedSender<Output>,
     ) {
         self.set_origin(origin);
-        if self.pending.is_empty() && self.idle_expired() {
+        if self.pending.is_empty() && self.needs_new_conversation() {
             // Starting over keeps old context from being re-sent on every turn.
             self.stop().await;
             self.state.session_id = None;
@@ -360,6 +396,7 @@ impl Manager {
         if self.pending.is_empty() {
             self.reply = None;
         }
+        self.unused = false;
         self.pending.push(Pending { id, started: false });
         self.report_busy();
         self.state.last_activity = now();
@@ -725,6 +762,7 @@ impl Manager {
                     .map_or("new conversation".into(), |id| format!("resuming {id}"))
             );
         }
+        self.unused = resume.is_none();
         self.child = Some(Running { child, stdin });
         Ok(())
     }
@@ -752,6 +790,28 @@ impl Manager {
             let _ = running.child.kill().await;
         }
     }
+}
+
+/// Whether Claude Code runs anything besides RECA's own MCP server. When that
+/// can't be told, it might.
+fn has_background_work(pid: u32) -> bool {
+    let Ok(threads) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return true;
+    };
+    for thread in threads.flatten() {
+        let Ok(children) = std::fs::read_to_string(thread.path().join("children")) else {
+            return true;
+        };
+        let other = children.split_whitespace().any(|child| {
+            // One that just exited has no name any more.
+            std::fs::read_to_string(format!("/proc/{child}/comm"))
+                .is_ok_and(|name| name.trim() != "reca")
+        });
+        if other {
+            return true;
+        }
+    }
+    false
 }
 
 /// The content blocks of an assistant or user message.
@@ -915,6 +975,7 @@ mod tests {
             events,
             state: State::default(),
             child: None,
+            unused: false,
             generation: 0,
             pending: Vec::new(),
             tracks_messages: false,
@@ -1058,6 +1119,81 @@ mod tests {
                 here: false
             })
         );
+    }
+
+    /// A stand-in for Claude Code that stays open until its stdin closes.
+    fn fake_claude(name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("reca-test-{name}-{}", std::process::id()));
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn pid(manager: &Manager) -> Option<u32> {
+        manager.child.as_ref().and_then(|child| child.child.id())
+    }
+
+    #[tokio::test]
+    async fn an_idle_conversation_is_replaced_before_the_next_request() {
+        let claude = fake_claude("idle", "while read -r line; do :; done");
+        let (mut manager, _received) = manager(claude.to_str().unwrap());
+        let (output, _lines) = mpsc::unbounded_channel();
+        manager.state.session_id = Some("old".into());
+        manager.state.last_activity = now();
+        manager.ensure_running(&output).unwrap();
+        let old = pid(&manager);
+
+        // Recently used, or busy: nothing happens.
+        manager.renew_if_idle(&output).await;
+        assert_eq!(pid(&manager), old);
+        manager.state.last_activity = 1;
+        manager.pending = vec![sent("1")];
+        manager.renew_if_idle(&output).await;
+        assert_eq!(pid(&manager), old);
+        manager.pending.clear();
+
+        manager.renew_if_idle(&output).await;
+        let new = pid(&manager);
+        assert!(new.is_some() && new != old);
+        assert_eq!(manager.state.session_id, None);
+
+        // The new one is replaced neither by later checks nor by the first
+        // request, even if it has already reported its session.
+        manager.state.session_id = Some("new".into());
+        manager.renew_if_idle(&output).await;
+        assert_eq!(pid(&manager), new);
+        // Requests save their time to the user's real state, so only the
+        // decision they make is checked here.
+        assert!(!manager.needs_new_conversation());
+        manager.unused = false;
+        assert!(manager.needs_new_conversation());
+
+        manager.stop().await;
+        let _ = std::fs::remove_file(claude);
+    }
+
+    #[tokio::test]
+    async fn background_work_keeps_an_idle_conversation_alive() {
+        let claude = fake_claude("busy", "sleep 30 &\nwhile read -r line; do :; done");
+        let (mut manager, _received) = manager(claude.to_str().unwrap());
+        let (output, _lines) = mpsc::unbounded_channel();
+        manager.state.session_id = Some("old".into());
+        manager.state.last_activity = 1;
+        manager.ensure_running(&output).unwrap();
+        // As if it had resumed the old conversation.
+        manager.unused = false;
+        let old = pid(&manager);
+        for _ in 0..100 {
+            if has_background_work(old.unwrap()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        manager.renew_if_idle(&output).await;
+        assert_eq!(pid(&manager), old);
+        manager.stop().await;
+        let _ = std::fs::remove_file(claude);
     }
 
     #[test]

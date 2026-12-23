@@ -63,9 +63,6 @@ struct Daemon {
     /// Discord don't show here.
     working_here: bool,
     message: Option<Message>,
-    /// The user is waiting on a request they made (spoken or `reca ask`),
-    /// so its end gets the chime even when the reply is silent.
-    user_waiting: bool,
     desktop: Desktop,
     discord: Discord,
     context: Watcher,
@@ -166,7 +163,6 @@ pub async fn run() -> Result<()> {
         agent_busy: false,
         working_here: false,
         message: None,
-        user_waiting: false,
         desktop,
         discord,
         context,
@@ -253,7 +249,6 @@ impl Daemon {
                     self.cancel_recording();
                     if self.working_here {
                         self.agent.cancel(Some(Origin::Desktop));
-                        self.user_waiting = false;
                         self.release_computer().await;
                     }
                 } else {
@@ -374,7 +369,6 @@ impl Daemon {
 
     fn request(&mut self, text: String) {
         self.message = None;
-        self.user_waiting = true;
         // Busy right away; the agent confirms shortly.
         self.agent_busy = true;
         self.working_here = true;
@@ -402,7 +396,6 @@ impl Daemon {
             }
             agent::Event::Cancelled(Origin::Desktop) => {}
             agent::Event::Reply(Origin::Desktop, Some(text)) => {
-                self.user_waiting = false;
                 self.desktop.chime();
                 self.message = Some(Message {
                     error: false,
@@ -410,15 +403,9 @@ impl Daemon {
                     expires: None,
                 })
             }
-            agent::Event::Reply(Origin::Desktop, None) => {
-                // A silent trigger run stays silent; a request the user
-                // made still says it's done.
-                if std::mem::take(&mut self.user_waiting) {
-                    self.desktop.chime();
-                }
-            }
+            // No words, no sound: the chime announces a reply to read.
+            agent::Event::Reply(Origin::Desktop, None) => {}
             agent::Event::Error(Origin::Desktop, text) => {
-                self.user_waiting = false;
                 eprintln!("reca: agent error: {text}");
                 self.show_error(text);
                 return;
@@ -539,7 +526,6 @@ impl Daemon {
                 self.release_computer().await;
                 if self.agent_busy {
                     self.agent.cancel(None);
-                    self.user_waiting = false;
                 }
             }
             ipc::Command::Quit => return true,

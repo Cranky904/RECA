@@ -2,6 +2,18 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.2 — 2026-12-23
+
+### Changed
+
+- Speech is transcribed faster when `speech.languages` has a single language, as it does by default. RECA used to detect the language anyway, which took about as long as the transcription itself.
+- Whisper keeps its working memory between requests instead of allocating it for each one. This uses some more GPU memory while RECA is idle.
+- The new conversation after an hour of quiet starts in the background when the hour is up, so your next request no longer waits for Claude Code to restart. If something RECA started is still running in the background, it waits for your next request as before.
+
+### Fixed
+
+- The chime no longer plays when RECA finishes a request without saying anything. It only announces a reply you can read.
+
 ## 2.9.1 — 2026-12-22
 
 ### Fixed

@@ -210,7 +210,7 @@ impl Default for Intuition {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Sound {
-    /// Played when a reply arrives (or a spoken request finishes). Empty: none.
+    /// Played when a reply arrives. Empty: none.
     pub reply_chime: String,
     /// 0.0–1.0 (1.0 is the file's own loudness).
     pub chime_volume: f32,
@@ -667,7 +667,7 @@ enabled = true
 max_per_hour = 30
 
 [sound]
-# Played when a reply arrives or a spoken request finishes. Empty: no sound.
+# Played when a reply arrives. Empty: no sound.
 reply_chime = "~/Music/Sound Effects/reca-notification.mp3"
 # 0.0-1.0, where 1.0 is the file's own loudness.
 chime_volume = 0.4
