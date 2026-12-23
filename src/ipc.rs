@@ -34,11 +34,14 @@ impl Command {
             "toggle" => Some(Self::Toggle),
             "cancel" => Some(Self::Cancel),
             "quit" => Some(Self::Quit),
-            _ => text
-                .strip_prefix("ask ")
-                .map(str::trim)
-                .filter(|request| !request.is_empty())
-                .map(|request| Self::Ask(request.to_owned())),
+            _ => {
+                let request = match text.strip_prefix("ask-json ") {
+                    Some(quoted) => serde_json::from_str(quoted).ok()?,
+                    None => text.strip_prefix("ask ")?.to_owned(),
+                };
+                let request = request.trim();
+                (!request.is_empty()).then(|| Self::Ask(request.to_owned()))
+            }
         }
     }
 
@@ -47,11 +50,11 @@ impl Command {
             Self::Toggle => "toggle".into(),
             Self::Cancel => "cancel".into(),
             Self::Quit => "quit".into(),
-            // One line per command.
-            Self::Ask(text) => format!(
-                "ask {}",
-                text.split_whitespace().collect::<Vec<_>>().join(" ")
-            ),
+            // One line per command, whatever the text has.
+            Self::Ask(text) if text.contains(['\n', '\r']) => {
+                format!("ask-json {}", Value::from(text.as_str()))
+            }
+            Self::Ask(text) => format!("ask {text}"),
         }
     }
 }
@@ -254,9 +257,16 @@ mod tests {
             assert_eq!(Command::parse(&command.encode()), Some(command));
         }
         assert_eq!(
-            Command::parse(&Command::Ask("two\nlines".into()).encode()),
-            Some(Command::Ask("two lines".into()))
+            Command::parse(&Command::Ask("def f():\n    \"two\"  # lines\n".into()).encode()),
+            Some(Command::Ask("def f():\n    \"two\"  # lines".into()))
         );
+        assert!(
+            !Command::Ask("two\r\nlines".into())
+                .encode()
+                .contains(['\n', '\r'])
+        );
+        assert_eq!(Command::parse("ask-json \" \""), None);
+        assert_eq!(Command::parse("ask-json oops"), None);
         assert_eq!(Command::parse("ask   "), None);
         assert_eq!(Command::parse("dance"), None);
     }

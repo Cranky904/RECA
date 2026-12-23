@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.41 — 2026-12-23
+
+### Fixed
+
+- `reca ask` passes on text with several lines as it is. Line breaks and indentation were lost, which garbled code and lists.
+
 ## 2.9.40 — 2026-12-23
 
 ### Fixed
