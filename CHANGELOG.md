@@ -2,6 +2,13 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.53 — 2026-12-23
+
+### Fixed
+
+- A reply that arrives while you're speaking to RECA is no longer thrown away unseen. It comes back after you click the answer to what you just asked.
+- Double-clicking the reply bubble doesn't take the next unread reply with it, and a click that lands just as a new reply appears doesn't dismiss it.
+
 ## 2.9.52 — 2026-12-23
 
 ### Fixed

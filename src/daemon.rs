@@ -29,6 +29,8 @@ use tokio::sync::{mpsc, watch};
 const ERROR_VISIBLE: Duration = Duration::from_secs(8);
 /// More covered replies than this are too many to click through.
 const MAX_UNREAD: usize = 10;
+/// Nobody has seen a message that was on screen for less than this.
+const GLANCE: Duration = Duration::from_millis(400);
 
 struct Recording {
     hands_free: bool,
@@ -78,14 +80,25 @@ struct Message {
     text: String,
     /// How much longer to show it; replies stay until clicked.
     left: Option<Duration>,
+    /// How long it has been on screen.
+    shown: Duration,
 }
 
 impl Message {
+    fn reply(text: String) -> Self {
+        Self {
+            error: false,
+            text,
+            left: None,
+            shown: Duration::ZERO,
+        }
+    }
+
     fn error(text: String) -> Self {
         Self {
             error: true,
-            text,
             left: Some(ERROR_VISIBLE),
+            ..Self::reply(text)
         }
     }
 }
@@ -103,43 +116,76 @@ struct Bubble {
     /// The notice came up on its own, so it covers the message for a moment.
     /// Otherwise it waits until the message is gone.
     notice_first: bool,
-    /// When the bubble was last seen on screen: time only counts then.
-    seen: Option<Instant>,
+    /// Until when the time the current message was on screen is counted;
+    /// `None` while the bubble isn't.
+    counted: Option<Instant>,
+    /// Since when it has been showing what it shows now.
+    since: Option<Instant>,
 }
 
 impl Bubble {
     /// A new reply or error comes before everything else.
-    fn say(&mut self, message: Message) {
+    fn say(&mut self, message: Message, now: Instant) {
+        self.count(now);
         if let Some(old) = self.message.take()
-            && old.left.is_none()
             && old.text != message.text
         {
-            self.unread.push(old);
-            if self.unread.len() > MAX_UNREAD {
-                self.unread.remove(0);
-            }
+            self.cover(old);
         }
         self.message = Some(message);
         self.notice_first = false;
+        self.since = None;
+    }
+
+    /// Keeps a reply for later. Errors are old news by then.
+    fn cover(&mut self, message: Message) {
+        if message.left.is_some() {
+            return;
+        }
+        self.unread.push(message);
+        if self.unread.len() > MAX_UNREAD {
+            self.unread.remove(0);
+        }
+    }
+
+    /// The bubble was clicked. A click on something that only just appeared
+    /// was meant for what was there before (a double click, say).
+    fn click(&mut self, now: Instant) {
+        if self
+            .since
+            .is_some_and(|since| now.duration_since(since) >= GLANCE)
+        {
+            self.dismiss(now);
+        }
     }
 
     /// What's on show was clicked away, or its time is up.
-    fn dismiss(&mut self) {
+    fn dismiss(&mut self, now: Instant) {
+        self.count(now);
+        self.since = None;
         *self.current() = None;
         if self.message.is_none() {
             self.message = self.unread.pop();
         }
     }
 
-    /// The user asks for something new, so they've seen what there was.
-    fn clear(&mut self) {
-        self.message = None;
-        self.unread.clear();
+    /// The user asks for something new, so they've seen what there was,
+    /// except for replies that came while they were speaking.
+    fn clear(&mut self, now: Instant) {
+        self.count(now);
+        self.unread.retain(|message| message.shown < GLANCE);
+        if let Some(message) = self.message.take()
+            && message.shown < GLANCE
+        {
+            self.cover(message);
+        }
     }
 
-    fn notice(&mut self, text: String, busy: bool) {
+    fn notice(&mut self, text: String, busy: bool, now: Instant) {
+        self.count(now);
         self.notice = Some(Message::error(text));
         self.notice_first = !busy;
+        self.since = None;
     }
 
     fn current(&mut self) -> &mut Option<Message> {
@@ -150,20 +196,38 @@ impl Bubble {
         }
     }
 
-    /// Counts down while `visible`; true when something ran out.
-    fn tick(&mut self, visible: bool, now: Instant) -> bool {
-        let seen = std::mem::replace(&mut self.seen, visible.then_some(now));
-        let (true, Some(seen)) = (visible, seen) else {
-            return false;
+    /// Adds the time since the last call to the current message's, if the
+    /// bubble was on screen.
+    fn count(&mut self, now: Instant) {
+        let Some(counted) = &mut self.counted else {
+            return;
         };
-        let current = self.current();
-        let Some(left) = current.as_mut().and_then(|message| message.left.as_mut()) else {
-            return false;
-        };
-        *left = left.saturating_sub(now.duration_since(seen));
-        let over = left.is_zero();
+        let passed = now.duration_since(std::mem::replace(counted, now));
+        if let Some(message) = self.current() {
+            message.shown += passed;
+            if let Some(left) = &mut message.left {
+                *left = left.saturating_sub(passed);
+            }
+        }
+    }
+
+    /// Whether the bubble can be seen from now on.
+    fn set_visible(&mut self, visible: bool, now: Instant) {
+        self.count(now);
+        self.counted = visible.then_some(now);
+        self.since = visible.then(|| self.since.unwrap_or(now));
+    }
+
+    /// Removes what has been on screen long enough; true when there was any.
+    fn expire(&mut self, now: Instant) -> bool {
+        self.count(now);
+        let over = self.counted.is_some()
+            && self
+                .current()
+                .as_ref()
+                .is_some_and(|message| message.left.is_some_and(|left| left.is_zero()));
         if over {
-            self.dismiss();
+            self.dismiss(now);
         }
         over
     }
@@ -317,7 +381,7 @@ pub async fn run() -> Result<()> {
             Some(fired) = fired.recv() => daemon.intuition(fired),
             Some(message) = discord_messages.recv() => daemon.discord_message(message),
             Some(()) = dismissed.recv() => {
-                daemon.bubble.dismiss();
+                daemon.bubble.click(Instant::now());
                 daemon.render();
             }
             Some(command) = ipc_commands.recv() => {
@@ -377,7 +441,7 @@ impl Daemon {
             Action::Stop { double_tap } => {
                 if double_tap {
                     // A double tap is a gesture, not speech.
-                    self.bubble.clear();
+                    self.bubble.clear(Instant::now());
                     self.transcribing.cancel();
                     self.cancel_recording();
                     if self.working_here {
@@ -442,7 +506,7 @@ impl Daemon {
         // The bubble now belongs to the new request. Until here the hotkey
         // could have been part of a shortcut (Ctrl+C), which mustn't take
         // an unread reply away.
-        self.bubble.clear();
+        self.bubble.clear(Instant::now());
         let Some(transcriber) = self.transcriber.clone() else {
             recording.context.abort();
             self.recorder.cancel();
@@ -510,7 +574,7 @@ impl Daemon {
     }
 
     fn request(&mut self, text: String) {
-        self.bubble.clear();
+        self.bubble.clear(Instant::now());
         // Busy right away; the agent confirms shortly.
         self.agent_busy = true;
         self.working_here = true;
@@ -544,11 +608,7 @@ impl Daemon {
             agent::Event::Reply(Origin::Desktop, Some(text)) => {
                 self.reminders.clear();
                 self.desktop.chime();
-                self.bubble.say(Message {
-                    error: false,
-                    text,
-                    left: None,
-                })
+                self.bubble.say(Message::reply(text), Instant::now());
             }
             // No words, no sound: the chime announces a reply to read.
             agent::Event::Reply(Origin::Desktop, None) => self.reminders.clear(),
@@ -562,11 +622,8 @@ impl Daemon {
                 // no reason to miss an appointment.
                 self.desktop.chime();
                 for reminder in std::mem::take(&mut self.reminders) {
-                    self.bubble.say(Message {
-                        error: false,
-                        text: format!("{reminder}\n\n(Claude couldn't act on it: {text})"),
-                        left: None,
-                    });
+                    let text = format!("{reminder}\n\n(Claude couldn't act on it: {text})");
+                    self.bubble.say(Message::reply(text), Instant::now());
                 }
             }
             agent::Event::Notice(text) => {
@@ -602,14 +659,14 @@ impl Daemon {
 
     /// Why what was just asked didn't work.
     fn show_error(&mut self, text: String) {
-        self.bubble.say(Message::error(text));
+        self.bubble.say(Message::error(text), Instant::now());
         self.render();
     }
 
     /// Something that has nothing to do with a request. It takes no reply's
     /// place.
     fn show_notice(&mut self, text: String) {
-        self.bubble.notice(text, self.is_busy());
+        self.bubble.notice(text, self.is_busy(), Instant::now());
         self.render();
     }
 
@@ -627,7 +684,7 @@ impl Daemon {
         {
             self.finish_recording();
         }
-        if self.bubble.tick(!self.is_busy(), Instant::now()) {
+        if self.bubble.expire(Instant::now()) {
             self.render();
         }
     }
@@ -712,6 +769,7 @@ impl Daemon {
     }
 
     fn render(&mut self) {
+        self.bubble.set_visible(!self.is_busy(), Instant::now());
         let view = if let Some(recording) = &self.recording {
             View {
                 mode: Mode::Listening,
@@ -789,11 +847,7 @@ mod tests {
     use super::*;
 
     fn reply(text: &str) -> Message {
-        Message {
-            error: false,
-            text: text.into(),
-            left: None,
-        }
+        Message::reply(text.into())
     }
 
     fn shown(bubble: &mut Bubble) -> &str {
@@ -816,70 +870,101 @@ mod tests {
         assert_eq!(transcribing.running, 0);
     }
 
+    /// Lets the bubble be on screen, or not, for some seconds. Returns after
+    /// how many something ran out.
+    fn pass(bubble: &mut Bubble, now: &mut Instant, visible: bool, seconds: u64) -> Option<u64> {
+        bubble.set_visible(visible, *now);
+        (1..=seconds).find(|_| {
+            *now += Duration::from_secs(1);
+            bubble.expire(*now)
+        })
+    }
+
     #[test]
     fn notices_wait_until_they_can_be_seen() {
-        let mut bubble = Bubble::default();
-        let start = Instant::now();
-        let at = |seconds| start + Duration::from_secs(seconds);
+        let (mut bubble, mut now) = (Bubble::default(), Instant::now());
         // It comes while RECA works, which takes a minute.
-        bubble.notice("fast mode is off".into(), true);
-        for second in 0..60 {
-            assert!(!bubble.tick(false, at(second)));
-        }
+        bubble.notice("fast mode is off".into(), true, now);
+        assert_eq!(pass(&mut bubble, &mut now, false, 60), None);
         // The reply goes first and stays until it's clicked.
-        bubble.say(reply("done"));
-        for second in 60..90 {
-            assert!(!bubble.tick(true, at(second)));
-        }
+        bubble.say(reply("done"), now);
+        assert_eq!(pass(&mut bubble, &mut now, true, 30), None);
         assert_eq!(shown(&mut bubble), "done");
-        bubble.dismiss();
+        bubble.click(now);
         assert_eq!(shown(&mut bubble), "fast mode is off");
-        let over = (90..120).find(|second| bubble.tick(true, at(*second)));
-        assert_eq!(over, Some(89 + ERROR_VISIBLE.as_secs()));
+        let over = pass(&mut bubble, &mut now, true, 30);
+        assert_eq!(over, Some(ERROR_VISIBLE.as_secs()));
         assert_eq!(shown(&mut bubble), "");
     }
 
     #[test]
     fn unread_replies_return_after_newer_ones() {
-        let mut bubble = Bubble::default();
+        let (mut bubble, mut now) = (Bubble::default(), Instant::now());
         // Two reminders while the user is away, one of them again and again.
         for text in ["call mom", "stretch", "stretch", "stretch"] {
-            bubble.say(reply(text));
+            bubble.say(reply(text), now);
+            pass(&mut bubble, &mut now, true, 60);
         }
-        bubble.say(Message::error("Limit reached".into()));
-        let start = Instant::now();
-        bubble.tick(true, start);
-        assert!(bubble.tick(true, start + ERROR_VISIBLE));
+        bubble.say(Message::error("Limit reached".into()), now);
+        assert!(pass(&mut bubble, &mut now, true, 30).is_some());
         for text in ["stretch", "call mom", ""] {
             assert_eq!(shown(&mut bubble), text);
-            bubble.dismiss();
+            pass(&mut bubble, &mut now, true, 1);
+            bubble.click(now);
         }
         // Speaking to RECA means they've been seen.
-        bubble.say(reply("a"));
-        bubble.say(reply("b"));
-        bubble.clear();
+        for text in ["a", "b"] {
+            bubble.say(reply(text), now);
+            pass(&mut bubble, &mut now, true, 1);
+        }
+        bubble.clear(now);
         assert_eq!(shown(&mut bubble), "");
         for number in 0..30 {
-            bubble.say(reply(&number.to_string()));
+            bubble.say(reply(&number.to_string()), now);
         }
         assert_eq!(bubble.unread.len(), MAX_UNREAD);
-        bubble.dismiss();
+        pass(&mut bubble, &mut now, true, 1);
+        bubble.click(now);
         assert_eq!(shown(&mut bubble), "28");
     }
 
     #[test]
+    fn a_reply_that_comes_while_the_user_speaks_is_shown_later() {
+        let (mut bubble, mut now) = (Bubble::default(), Instant::now());
+        bubble.say(reply("old"), now);
+        pass(&mut bubble, &mut now, true, 5);
+        // They start speaking, the first task ends, and they stop.
+        pass(&mut bubble, &mut now, false, 2);
+        bubble.say(reply("first"), now);
+        pass(&mut bubble, &mut now, false, 3);
+        bubble.clear(now);
+        assert_eq!(shown(&mut bubble), "");
+        pass(&mut bubble, &mut now, false, 10);
+        bubble.say(reply("second"), now);
+        pass(&mut bubble, &mut now, true, 5);
+        assert_eq!(shown(&mut bubble), "second");
+        bubble.click(now);
+        assert_eq!(shown(&mut bubble), "first");
+        // The second half of a double click isn't for this one.
+        bubble.set_visible(true, now);
+        bubble.click(now + Duration::from_millis(150));
+        assert_eq!(shown(&mut bubble), "first");
+        bubble.click(now + Duration::from_secs(1));
+        // They had seen the one before when they spoke.
+        assert_eq!(shown(&mut bubble), "");
+    }
+
+    #[test]
     fn notices_take_no_replys_place() {
-        let mut bubble = Bubble::default();
-        let start = Instant::now();
-        bubble.say(reply("unread"));
-        bubble.notice("settings not applied".into(), false);
+        let (mut bubble, mut now) = (Bubble::default(), Instant::now());
+        bubble.say(reply("unread"), now);
+        bubble.notice("settings not applied".into(), false, now);
         assert_eq!(shown(&mut bubble), "settings not applied");
-        bubble.tick(true, start);
-        assert!(bubble.tick(true, start + ERROR_VISIBLE));
+        assert!(pass(&mut bubble, &mut now, true, 30).is_some());
         assert_eq!(shown(&mut bubble), "unread");
         // A newer reply doesn't wait for a notice.
-        bubble.notice("again".into(), false);
-        bubble.say(reply("new"));
+        bubble.notice("again".into(), false, now);
+        bubble.say(reply("new"), now);
         assert_eq!(shown(&mut bubble), "new");
     }
 }
