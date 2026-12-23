@@ -2,6 +2,13 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.25 — 2026-12-23
+
+### Fixed
+
+- When RECA presses a key or clicks and the check afterwards can't take a picture (the window just closed, for example), it's told that the action worked. It used to look like a failure, so RECA could do it a second time.
+- The picture after an action shows the same monitor as the one before it, not whichever is focused.
+
 ## 2.9.24 — 2026-12-23
 
 ### Fixed

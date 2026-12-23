@@ -14,9 +14,33 @@ use crate::{
 };
 use std::sync::Mutex;
 
-/// The most recent screenshot's mapping: mouse coordinates are given in
-/// that image's pixels.
-static LAST_SHOT: Mutex<Option<(Mapping, Target)>> = Mutex::new(None);
+/// The most recent screenshot's mapping (mouse coordinates are given in that
+/// image's pixels), and what to capture to look at the same thing again.
+static LAST_SHOT: Mutex<Option<(Mapping, View)>> = Mutex::new(None);
+
+#[derive(Debug, Clone, PartialEq)]
+struct View {
+    target: Target,
+    monitor: Option<String>,
+    max_size: u32,
+}
+
+impl View {
+    async fn capture(self) -> Result<Value> {
+        let shot = screenshot::capture(self.target, self.monitor.as_deref(), self.max_size).await?;
+        if let Ok(mut last) = LAST_SHOT.lock() {
+            *last = Some((shot.mapping, self));
+        }
+        Ok(json!([
+            {
+                "type": "image",
+                "data": base64::engine::general_purpose::STANDARD.encode(&shot.jpeg),
+                "mimeType": "image/jpeg"
+            },
+            {"type": "text", "text": shot.description}
+        ]))
+    }
+}
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use serde_json::{Value, json};
@@ -544,22 +568,12 @@ async fn screenshot_tool(arguments: &Value) -> Result<Value> {
         .as_u64()
         .map(|size| size as u32)
         .unwrap_or(screenshot::DEFAULT_MAX_SIZE);
-    let shot = screenshot::capture(target, arguments["monitor"].as_str(), max_size).await?;
-    Ok(shot_content(shot, target))
-}
-
-fn shot_content(shot: screenshot::Shot, target: Target) -> Value {
-    if let Ok(mut last) = LAST_SHOT.lock() {
-        *last = Some((shot.mapping, target));
-    }
-    json!([
-        {
-            "type": "image",
-            "data": base64::engine::general_purpose::STANDARD.encode(&shot.jpeg),
-            "mimeType": "image/jpeg"
-        },
-        {"type": "text", "text": shot.description}
-    ])
+    let view = View {
+        target,
+        monitor: arguments["monitor"].as_str().map(str::to_owned),
+        max_size,
+    };
+    view.capture().await
 }
 
 /// Forwards a computer-use request to the daemon, then optionally looks
@@ -587,17 +601,34 @@ async fn computer_tool(arguments: &Value, mut request: Value, fields: &[&str]) -
     if arguments["screenshot_after"].as_bool() == Some(true) {
         // Give the application a moment to react.
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        let target = LAST_SHOT
-            .lock()
-            .ok()
-            .and_then(|last| last.map(|(_, target)| target))
-            .unwrap_or(Target::Monitor);
-        let shot = screenshot::capture(target, None, screenshot::DEFAULT_MAX_SIZE).await?;
-        if let Value::Array(items) = shot_content(shot, target) {
-            content.extend(items);
-        }
+        let last = LAST_SHOT.lock().ok().and_then(|last| last.clone());
+        let mut view = last.map_or(
+            View {
+                target: Target::Monitor,
+                monitor: None,
+                max_size: screenshot::DEFAULT_MAX_SIZE,
+            },
+            |(_, view)| view,
+        );
+        // A large picture was for small text; a check doesn't need one.
+        view.max_size = view.max_size.min(screenshot::DEFAULT_MAX_SIZE);
+        content.extend(look_again(view.capture().await));
     }
     Ok(Value::Array(content))
+}
+
+/// The picture after an action. When there is none (the window may be gone,
+/// which can be the point), the action itself still worked: as an error, the
+/// agent would do it again.
+fn look_again(shot: Result<Value>) -> Vec<Value> {
+    match shot {
+        Ok(Value::Array(items)) => items,
+        Ok(_) => Vec::new(),
+        Err(error) => vec![json!({
+            "type": "text",
+            "text": format!("That worked, but there's no screenshot of it: {error:#}")
+        })],
+    }
 }
 
 async fn trigger_tool(op: &str, arguments: &Value) -> Result<Value> {
@@ -655,7 +686,7 @@ async fn mouse_tool(arguments: &Value) -> Result<Value> {
     let mapping = LAST_SHOT
         .lock()
         .ok()
-        .and_then(|last| last.map(|(mapping, _)| mapping));
+        .and_then(|last| last.as_ref().map(|(mapping, _)| *mapping));
     for (x, y) in [("x", "y"), ("to_x", "to_y")] {
         let (Some(px), Some(py)) = (arguments[x].as_f64(), arguments[y].as_f64()) else {
             if arguments[x].is_null() != arguments[y].is_null() {
@@ -1105,6 +1136,15 @@ mod tests {
         let error = model_used(failed, "claude-haiku-9").unwrap().unwrap_err();
         assert_eq!(error.to_string(), "No such model.");
         assert!(model_used("", "sonnet").is_none());
+    }
+
+    #[test]
+    fn a_missing_picture_doesnt_make_an_action_fail() {
+        let shown = look_again(Err(anyhow!("no window is focused")));
+        assert_eq!(shown.len(), 1);
+        let told = shown[0]["text"].as_str().unwrap();
+        assert!(told.starts_with("That worked") && told.ends_with("no window is focused"));
+        assert_eq!(look_again(Ok(text("a picture"))).len(), 1);
     }
 
     #[tokio::test]
