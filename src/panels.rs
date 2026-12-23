@@ -24,6 +24,8 @@ const DEFAULT_SIZE: (u32, u32) = (420, 300);
 /// How tall a panel may grow to fit its content when no height was asked for.
 const MAX_FIT_HEIGHT: u32 = 640;
 const MIN_HEIGHT: u32 = 60;
+/// How long the helper may take to read a message, also while it starts.
+const PATIENCE: Duration = Duration::from_secs(15);
 const MARGIN: i64 = 24;
 const GAP: i64 = 12;
 const TITLE_PREFIX: &str = "reca-panel:";
@@ -204,13 +206,14 @@ impl Panels {
         let written = async {
             process.stdin.write_all(&line).await?;
             process.stdin.flush().await
-        }
-        .await;
-        if let Err(error) = written {
-            state.process = None;
-            bail!("the panel helper stopped: {error}");
-        }
-        Ok(())
+        };
+        let problem = match tokio::time::timeout(PATIENCE, written).await {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(error)) => format!("stopped: {error}"),
+            Err(_) => "hangs; it starts again with the next panel".into(),
+        };
+        state.process = None; // Killed, if it's still there.
+        bail!("the panel helper {problem}")
     }
 
     /// Opens a panel, or updates one by id (content, size, position, pin,

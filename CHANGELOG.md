@@ -2,6 +2,14 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.52 — 2026-12-23
+
+### Fixed
+
+- When Claude Code hangs, a long request gives up after 15 seconds and says so. RECA could neither send it nor cancel it until a restart.
+- When the panel helper hangs, it's stopped and starts afresh with the next panel. All panels, approval questions and the desktop overview waited for it forever.
+- Music with absurd octaves or lengths is refused instead of coming out as noise.
+
 ## 2.9.51 — 2026-12-23
 
 ### Fixed

@@ -34,6 +34,9 @@ const TOOLS: &str = "Bash,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,Agent";
 /// What Claude Code says when it can't go on with a conversation.
 pub const NO_CONVERSATION: &str = "No conversation found";
 
+/// How long Claude Code may take to read a message, also while it starts.
+const PATIENCE: Duration = Duration::from_secs(15);
+
 /// How often to look whether the conversation has been idle for too long.
 const IDLE_CHECK: Duration = Duration::from_secs(30);
 
@@ -925,8 +928,14 @@ fn tool_icon(name: &str) -> Option<&'static str> {
 async fn write_line(stdin: &mut ChildStdin, value: &Value) -> Result<()> {
     let mut line = serde_json::to_vec(value)?;
     line.push(b'\n');
-    stdin.write_all(&line).await?;
-    stdin.flush().await?;
+    // Only long messages have to wait until it reads them.
+    let written = async {
+        stdin.write_all(&line).await?;
+        stdin.flush().await
+    };
+    tokio::time::timeout(PATIENCE, written)
+        .await
+        .map_err(|_| anyhow::anyhow!("it hangs"))??;
     Ok(())
 }
 

@@ -394,7 +394,11 @@ fn parse_duration(text: &str) -> Result<u32> {
         .context(
             "lengths are /1, /2, /4, /8, /16, /32 or /64, optionally dotted (/4.) or triplet (/8t)",
         )?;
-    Ok((TICKS_PER_BEAT as f64 * 4.0 / divisor * factor).round() as u32)
+    let ticks = TICKS_PER_BEAT as f64 * 4.0 / divisor * factor;
+    if ticks > 100_000.0 {
+        bail!("that's too many dots");
+    }
+    Ok(ticks.round() as u32)
 }
 
 fn parse_pitch(text: &str) -> Option<u8> {
@@ -424,7 +428,7 @@ fn parse_pitch(text: &str) -> Option<u8> {
     let octave: i32 = if octave_text.is_empty() {
         4
     } else {
-        octave_text.parse().ok()?
+        octave_text.parse().ok().filter(|o| (-1..=9).contains(o))?
     };
     let note = (octave + 1) * 12 + base + shift;
     (0..128).contains(&note).then_some(note as u8)
@@ -647,6 +651,8 @@ mod tests {
         assert_eq!(parse_pitch("Bb4"), Some(70));
         assert_eq!(parse_pitch("C-1"), Some(0));
         assert_eq!(parse_pitch("H4"), None);
+        assert_eq!(parse_pitch("C999999999"), None);
+        assert!(parse_duration(&format!("1{}", ".".repeat(60))).is_err());
         assert_eq!(parse_duration("4").unwrap(), 480);
         assert_eq!(parse_duration("8.").unwrap(), 360);
         assert_eq!(parse_duration("8t").unwrap(), 160);
