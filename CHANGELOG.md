@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.65 — 2026-12-23
+
+### Changed
+
+- More permanent deletions need your OK: `rsync --delete`, Python, Node.js, Perl or Ruby one-liners that delete files, Btrfs subvolumes and ZFS pools, GitHub repositories, and wiping old Nix generations (`nix-collect-garbage -d`). Of 155 commands RECA has run so far, none would have asked because of this.
+
 ## 2.9.64 — 2026-12-23
 
 ### Changed

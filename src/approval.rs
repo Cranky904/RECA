@@ -30,6 +30,8 @@ const MAX_DEPTH: usize = 8;
 const MAX_CHECKS: u32 = 50_000;
 /// Stands for commands nested too deeply to look at.
 const TOO_DEEP: &str = "\0too deep";
+/// Stands for a script in another language that deletes files.
+const SCRIPT_DELETES: &str = "\0deletes files";
 const REMOTE: &str =
     "it was asked for on Discord, where risky actions can't be approved (only at the computer)";
 
@@ -42,6 +44,8 @@ const SERVICES: &str = "changes system services";
 const POWER: &str = "shuts down, restarts or suspends the computer";
 const SESSION: &str = "ends your desktop session";
 const KILL: &str = "kills processes RECA didn't start";
+const GENERATIONS: &str = "deletes the system's earlier versions, which you could go back to";
+const GITHUB: &str = "deletes a GitHub repository";
 const GIT_FORCE: &str = "force-pushes or deletes remote git branches";
 const GIT_RESET: &str = "throws away uncommitted git changes";
 const GIT_CLEAN: &str = "deletes untracked files (git clean)";
@@ -585,6 +589,10 @@ fn split(line: &str, out: &mut Vec<Vec<String>>, depth: usize) {
     }
 
     let runs = out[first..].iter().any(|words| runs_a_script(words));
+    let interprets = out[first..]
+        .iter()
+        .flatten()
+        .any(|word| is_interpreter(word));
     for (text, expands, note) in texts {
         if expands {
             let chars: Vec<char> = text.chars().collect();
@@ -597,6 +605,9 @@ fn split(line: &str, out: &mut Vec<Vec<String>>, depth: usize) {
                 }
                 i += 1;
             }
+        }
+        if interprets && code_deletes(&text) {
+            out.push(vec![SCRIPT_DELETES.to_owned()]);
         }
         // The text may be a script, now or later.
         if runs || !note {
@@ -692,6 +703,51 @@ fn reads_a_script(words: &[String]) -> bool {
                 // `bash -s ARGUMENT …`
                 words.get(at + 1).is_some_and(|word| word == "-s")
             }
+    })
+}
+
+/// Python, Node.js and the like.
+fn is_interpreter(word: &str) -> bool {
+    let name = name(word).trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    matches!(
+        name,
+        "python" | "pypy" | "node" | "deno" | "bun" | "perl" | "ruby" | "php"
+    )
+}
+
+/// Whether code in one of these languages deletes files for good, other than
+/// single ones it names in a temporary folder.
+fn code_deletes(code: &str) -> bool {
+    const CALLS: [&str; 16] = [
+        // Python
+        "rmtree(",
+        "os.remove(",
+        "os.unlink(",
+        "os.removedirs(",
+        ".unlink(",
+        // JavaScript
+        "rmSync(",
+        "unlinkSync(",
+        "rmdirSync(",
+        "fs.rm(",
+        "fs.unlink(",
+        "Deno.remove",
+        // Perl, Ruby and PHP
+        "remove_tree",
+        "unlink ",
+        "File.delete",
+        "FileUtils.rm",
+        "unlink(",
+    ];
+    CALLS.iter().any(|call| {
+        code.match_indices(call).any(|(at, _)| {
+            let argument = code[at + call.len()..].trim_start();
+            let named = argument.strip_prefix(['"', '\'']).and_then(|rest| {
+                let end = rest.find(['"', '\''])?;
+                Some(&rest[..end])
+            });
+            !named.is_some_and(is_temporary)
+        })
     })
 }
 
@@ -1204,6 +1260,13 @@ fn check(words: &[String], around: &Around, reasons: &mut Vec<&'static str>, dep
     if first.contains('/') {
         around.scripts.borrow_mut().push(first.clone());
     }
+    let verbs: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|word| !word.starts_with('-'))
+        .take(2)
+        .collect();
+    let has = |flags: &[&str]| args.iter().any(|word| flags.contains(&word.as_str()));
     match name(first) {
         "source" | "." => around.scripts.borrow_mut().extend(args.first().cloned()),
         "rm" | "unlink" => {
@@ -1255,6 +1318,48 @@ fn check(words: &[String], around: &Around, reasons: &mut Vec<&'static str>, dep
                     depth + 1,
                 );
             }
+        }
+        SCRIPT_DELETES => reasons.push(DELETE),
+        // `python3 -c '…'`: the code is one of the arguments.
+        command if is_interpreter(command) => {
+            let inline = args.iter().position(|word| {
+                matches!(word.as_str(), "--eval" | "--print" | "eval")
+                    || (word.starts_with('-') && !word.starts_with("--"))
+                        && word.ends_with(['c', 'e', 'E', 'p', 'r'])
+            });
+            // After a script's name, options are the script's own.
+            if let Some(at) = inline
+                && skip_options(&args[..at], &["-W", "-X", "-r", "-I", "-M"]).is_empty()
+                && args.get(at + 1).is_some_and(|code| code_deletes(code))
+            {
+                reasons.push(DELETE);
+            }
+        }
+        "rsync"
+            if args.iter().any(|word| word.starts_with("--del"))
+                && !has(&["--dry-run"])
+                && !short_flag(args, 'n')
+                && !args.last().is_some_and(|target| is_temporary(target)) =>
+        {
+            reasons.push(DELETE)
+        }
+        "btrfs" if verbs == ["subvolume", "delete"] => reasons.push(DELETE),
+        "zfs" | "zpool" if verbs.first() == Some(&"destroy") => reasons.push(DISK),
+        "gh" if verbs == ["repo", "delete"] => reasons.push(GITHUB),
+        "nix-collect-garbage"
+            if has(&["-d", "--delete-old", "--delete-older-than"]) && !has(&["--dry-run"]) =>
+        {
+            reasons.push(GENERATIONS)
+        }
+        "nix-env" if has(&["--delete-generations"]) => reasons.push(GENERATIONS),
+        "nix" if verbs == ["profile", "wipe-history"] => reasons.push(GENERATIONS),
+        "home-manager"
+            if matches!(
+                verbs.first(),
+                Some(&("expire-generations" | "remove-generations"))
+            ) =>
+        {
+            reasons.push(GENERATIONS)
         }
         "wipefs" | "fdisk" | "sfdisk" | "parted" | "sgdisk" | "blkdiscard" => reasons.push(DISK),
         command if command.starts_with("mkfs") => reasons.push(DISK),
@@ -1671,6 +1776,49 @@ mod tests {
         ];
         for (line, expected) in cases {
             assert_eq!(reasons(line), expected.to_vec(), "{line}");
+        }
+    }
+
+    #[test]
+    fn deleting_without_rm_is_caught() {
+        for (line, reason) in [
+            (
+                r#"python3 -c 'import shutil; shutil.rmtree("/home/me/x")'"#,
+                DELETE,
+            ),
+            (
+                "python3 - <<'EOF'\nimport os\nfor f in old: os.remove(f)\nEOF",
+                DELETE,
+            ),
+            (
+                "nix-shell -p python3 --run \"python -c 'p.unlink(True)'\"",
+                DELETE,
+            ),
+            ("node -e 'fs.rmSync(dir, {recursive: true})'", DELETE),
+            ("perl -we 'unlink glob q(*.txt)'", DELETE),
+            ("rsync -a --delete-after empty/ ~/Documents/", DELETE),
+            ("btrfs subvolume delete /home/old", DELETE),
+            ("zpool destroy tank", DISK),
+            ("gh repo delete me/x --yes", GITHUB),
+            ("nix-collect-garbage -d", GENERATIONS),
+            ("nix profile wipe-history --older-than 7d", GENERATIONS),
+            ("home-manager expire-generations '-7 days'", GENERATIONS),
+        ] {
+            assert_eq!(reasons(line), [reason], "{line}");
+        }
+        for line in [
+            r#"python3 -c 'import os; os.remove("/tmp/scratch.txt")'"#,
+            "python3 - <<'EOF'\nprint(sorted(files))\nEOF",
+            "python3 tidy.py -c 'os.remove(x)' | grep unlink",
+            "grep -rn 'shutil.rmtree(' src",
+            "cat > notes.md <<'EOF'\nUse os.remove(path).\nEOF",
+            "rsync -a --delete a/ /tmp/copy/",
+            "rsync -an --delete a/ b/",
+            "rsync -a a/ b/",
+            "nix-collect-garbage",
+            "gh repo view me/x",
+        ] {
+            assert!(reasons(line).is_empty(), "{line}");
         }
     }
 
