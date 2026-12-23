@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.80 — 2026-12-23
+
+### Fixed
+
+- Music RECA has played no longer takes up memory (10 MB for every minute of it) until the next piece or a restart.
+
 ## 2.9.79 — 2026-12-23
 
 ### Fixed

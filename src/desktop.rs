@@ -7,18 +7,51 @@ use crate::{
     panels::Panels,
     sound::{self, Score},
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::{
-    path::PathBuf,
-    sync::{Arc, Mutex},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
 };
-use tokio::{process::Child, sync::mpsc};
+use tokio::{process::Child, sync::mpsc, task::JoinHandle};
+
+/// Music on its way to the speakers. Its file is in memory and large (10 MB a
+/// minute), so it goes as soon as it's not needed any more.
+struct Music {
+    player: JoinHandle<()>,
+    wav: PathBuf,
+}
+
+impl Music {
+    fn new(mut child: Child, wav: PathBuf) -> Self {
+        let played = wav.clone();
+        let player = tokio::spawn(async move {
+            let _ = child.wait().await;
+            let _ = std::fs::remove_file(played);
+        });
+        Self { player, wav }
+    }
+
+    fn is_playing(&self) -> bool {
+        !self.player.is_finished()
+    }
+}
+
+/// Dropping it stops the music.
+impl Drop for Music {
+    fn drop(&mut self) {
+        self.player.abort();
+        let _ = std::fs::remove_file(&self.wav);
+    }
+}
 
 #[derive(Clone)]
 pub struct Desktop {
     sound: Arc<Mutex<config::Sound>>,
-    music: Arc<tokio::sync::Mutex<Option<Child>>>,
+    music: Arc<tokio::sync::Mutex<Option<Music>>>,
     panels: Panels,
 }
 
@@ -79,10 +112,8 @@ impl Desktop {
             }
             "music" => self.music(request, caller).await,
             "stop_sound" => {
-                let stopped = match self.music.lock().await.take() {
-                    Some(mut child) => child.try_wait().ok().flatten().is_none(),
-                    None => false,
-                };
+                let music = self.music.lock().await.take();
+                let stopped = music.is_some_and(|music| music.is_playing());
                 Ok(json!({"stopped": stopped}))
             }
             "panel_show" => self.panels.show(request, caller).await,
@@ -97,13 +128,9 @@ impl Desktop {
             }
             "panel_list" => Ok(self.panels.list().await),
             "status" => {
-                let playing = {
-                    let mut music = self.music.lock().await;
-                    match music.as_mut() {
-                        Some(child) => child.try_wait().ok().flatten().is_none(),
-                        None => false,
-                    }
-                };
+                let music = self.music.lock().await;
+                let playing = music.as_ref().is_some_and(Music::is_playing);
+                drop(music);
                 Ok(json!({"music_playing": playing, "panels": self.panels.count().await}))
             }
             other => bail!("unknown desktop operation {other:?}"),
@@ -117,17 +144,40 @@ impl Desktop {
         let dir = config::runtime_dir().join("reca-music");
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         let midi = dir.join("score.mid");
-        let wav = dir.join("score.wav");
+        // Not over the file that may still be playing.
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let count = COUNT.fetch_add(1, Ordering::Relaxed);
+        let wav = dir.join(format!("score-{count}.wav"));
         std::fs::write(&midi, score.to_midi())
             .with_context(|| format!("writing {}", midi.display()))?;
-        // Not over the file that may still be playing.
-        let rendered = dir.join("next.wav");
-        tokio::select! {
-            result = sound::render(&midi, &rendered, &soundfont) => result?,
-            () = caller.gone() => bail!("the task was cancelled while the music was rendered"),
+        let rendered = tokio::select! {
+            result = sound::render(&midi, &wav, &soundfont) => result,
+            () = caller.gone() => Err(anyhow!("the task was cancelled while the music was rendered")),
+        };
+        let done = match rendered {
+            Ok(()) => {
+                self.use_music(request, &score, &midi, &wav, &settings)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        if !matches!(&done, Ok(result) if result["playing"] == true) {
+            let _ = std::fs::remove_file(&wav);
         }
-        std::fs::rename(&rendered, &wav).with_context(|| format!("saving {}", wav.display()))?;
+        let mut result = done?;
+        result["soundfont"] = json!(soundfont_name(&soundfont));
+        Ok(result)
+    }
 
+    /// Saves and plays what was rendered, as asked for.
+    async fn use_music(
+        &self,
+        request: &Value,
+        score: &Score,
+        midi: &Path,
+        wav: &Path,
+        settings: &config::Sound,
+    ) -> Result<Value> {
         let mut saved = None;
         if let Some(target) = request["save_as"].as_str().filter(|t| !t.trim().is_empty()) {
             let target = config::expand_home(target.trim());
@@ -137,8 +187,8 @@ impl Desktop {
                 .map(str::to_lowercase)
                 .as_deref()
             {
-                Some("mid" | "midi") => &midi,
-                Some("wav") => &wav,
+                Some("mid" | "midi") => midi,
+                Some("wav") => wav,
                 _ => bail!("save_as must end in .mid or .wav"),
             };
             if let Some(parent) = target.parent() {
@@ -154,13 +204,13 @@ impl Desktop {
         if play {
             let mut music = self.music.lock().await;
             *music = None; // Stops what was playing.
-            *music = Some(sound::play_file(&wav, settings.music_volume)?);
+            let player = sound::play_file(wav, settings.music_volume)?;
+            *music = Some(Music::new(player, wav.to_owned()));
         }
         Ok(json!({
             "seconds": (score.seconds() * 10.0).round() / 10.0,
             "playing": play,
             "saved": saved,
-            "soundfont": soundfont_name(&soundfont),
         }))
     }
 }
@@ -169,4 +219,31 @@ fn soundfont_name(path: &PathBuf) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn music_leaves_no_file_behind() {
+        let path = |name: &str| {
+            let path = std::env::temp_dir().join(format!("reca-{name}-{}.wav", std::process::id()));
+            std::fs::write(&path, "la la").unwrap();
+            path
+        };
+        let play = |seconds: &str| {
+            let mut player = tokio::process::Command::new("sleep");
+            player.arg(seconds).kill_on_drop(true).spawn().unwrap()
+        };
+        let (short, long) = (path("short"), path("long"));
+        let music = Music::new(play("0.1"), short.clone());
+        assert!(music.is_playing() && short.exists());
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!music.is_playing() && !short.exists());
+        // Stopped, or replaced by something else.
+        drop(Music::new(play("30"), long.clone()));
+        assert!(!long.exists());
+    }
 }
