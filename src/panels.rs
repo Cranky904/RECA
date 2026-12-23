@@ -831,36 +831,61 @@ fn compute_place(
     let y1 = my + mh - bottom - MARGIN - h;
     let cx = mx + (mw - w) / 2;
     let cy = my + (mh - h) / 2;
-    // The first free spot from the edge inwards.
-    let stack = |x: i64, mut y: i64, down: bool| {
-        while let Some(other) = others.iter().find(|other| {
-            x < other.x + other.w
-                && other.x < x + w
-                && y < other.y + other.h + GAP
-                && other.y < y + h + GAP
-        }) {
-            y = if down {
-                other.y + other.h + GAP
-            } else {
-                other.y - GAP - h
-            };
+    // The first free spot from the edge inwards. When there is none left in
+    // this column, it's the one next to it (towards `aside`), if any.
+    let stack = |start: i64, top: i64, down: bool, aside: i64| {
+        let mut x = start;
+        loop {
+            let mut y = top;
+            let mut next = None;
+            while let Some(other) = others.iter().find(|other| {
+                x < other.x + other.w + GAP
+                    && other.x < x + w + GAP
+                    && y < other.y + other.h + GAP
+                    && other.y < y + h + GAP
+            }) {
+                y = if down {
+                    other.y + other.h + GAP
+                } else {
+                    other.y - GAP - h
+                };
+                // Past the narrowest one in the way, others may fit beside.
+                let past = if aside < 0 {
+                    other.x - GAP - w
+                } else {
+                    other.x + other.w + GAP
+                };
+                next = Some(next.map_or(past, |next: i64| {
+                    if aside < 0 {
+                        next.max(past)
+                    } else {
+                        next.min(past)
+                    }
+                }));
+            }
+            let fits = if down { y <= y1 } else { y >= y0 };
+            match next {
+                Some(next) if !fits && aside != 0 && (x0..=x1).contains(&next) => x = next,
+                _ if fits => return (x, y),
+                // Nowhere: over the others, where it would have been.
+                _ => return (start, if down { y1.max(y0) } else { y0.min(y1) }),
+            }
         }
-        (x, y)
     };
     let (x, y) = match anchor {
         "center" => (cx, cy),
-        "top_left" => stack(x0, y0, true),
-        "top" => stack(cx, y0, true),
+        "top_left" => stack(x0, y0, true, 1),
+        "top" => stack(cx, y0, true, 0),
         "left" => (x0, cy),
         "right" => (x1, cy),
-        "bottom_left" => stack(x0, y1, false),
-        "bottom" => stack(cx, y1, false),
-        "bottom_right" => stack(x1, y1, false),
+        "bottom_left" => stack(x0, y1, false, 1),
+        "bottom" => stack(cx, y1, false, 0),
+        "bottom_right" => stack(x1, y1, false, -1),
         "cursor" => {
             let (px, py) = cursor.unwrap_or((cx, cy));
             (px + 16, py + 16)
         }
-        _ => stack(x1, y0, true), // top_right
+        _ => stack(x1, y0, true, -1), // top_right
     };
     // Stay on the monitor.
     (
@@ -1204,6 +1229,37 @@ mod tests {
             place("top_right", &[at(276, 100), at(64, 200)]),
             (1496, 388)
         );
+        // No room left in the column: beside it.
+        assert_eq!(
+            place("top_right", &[at(64, 500), at(576, 300)]),
+            (1496 - 412, 64)
+        );
+        assert_eq!(
+            place("bottom_right", &[at(500, 556), at(200, 288)]),
+            (1496 - 412, 756)
+        );
+        let left = |x, y, h| Rect { x, y, w: 300, h };
+        assert_eq!(place("bottom_left", &[left(24, 100, 956)]), (24 + 312, 756));
+        // Beside a narrow one that is in the way further down.
+        let narrow = Rect {
+            x: 1696,
+            y: 576,
+            w: 200,
+            h: 480,
+        };
+        assert_eq!(
+            place("top_right", &[at(64, 500), narrow]),
+            (1696 - 412, 576)
+        );
+        // Nowhere left at all.
+        let full = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        assert_eq!(place("top_right", &[full]), (1496, 756));
+        assert_eq!(place("top", &[full]), (760, 756));
         // One the user moved away is in nobody's way.
         let moved = Rect {
             x: 30,

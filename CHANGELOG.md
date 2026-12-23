@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.62 — 2026-12-23
+
+### Fixed
+
+- When a corner has no room left for another panel, it opens beside the others. It used to cover the last one exactly, and so did every further one.
+
 ## 2.9.61 — 2026-12-23
 
 ### Fixed
