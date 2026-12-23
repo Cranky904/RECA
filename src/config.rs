@@ -597,7 +597,19 @@ pub fn set_value(section: &str, key: &str, value: toml_edit::Item) -> Result<()>
     write_atomic(&path, updated.as_bytes())
 }
 
+/// Replaces a file in one step. A link (to a dotfiles repository, say) stays
+/// one, and the file it leads to is replaced, unless that can't be changed.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    if path.is_symlink()
+        && let Ok(target) = path.canonicalize()
+        && replace(&target, bytes).is_ok()
+    {
+        return Ok(());
+    }
+    replace(path, bytes)
+}
+
+fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().context("path has no parent directory")?;
     std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     let temporary = parent.join(format!(
@@ -610,6 +622,9 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     // systems otherwise leave an empty one.
     std::fs::File::create(&temporary)
         .and_then(|mut file| {
+            if let Ok(old) = std::fs::metadata(path) {
+                file.set_permissions(old.permissions())?;
+            }
             file.write_all(bytes)?;
             file.sync_data()
         })
@@ -792,6 +807,33 @@ mod tests {
         assert_eq!(undeleted(odd.clone()), odd);
         std::fs::remove_file(odd).unwrap();
         assert!(executable().unwrap().exists());
+    }
+
+    #[test]
+    fn links_and_permissions_survive_a_change() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let folder = std::env::temp_dir().join(format!("reca-link-{}", std::process::id()));
+        let (link, target) = (
+            folder.join("config.toml"),
+            folder.join("dotfiles/reca.toml"),
+        );
+        write_atomic(&target, b"old").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        symlink("dotfiles/reca.toml", &link).unwrap();
+        write_atomic(&link, b"new").unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        // Where the target can't be changed (Home Manager), or is gone.
+        let locked = std::fs::Permissions::from_mode(0o500);
+        std::fs::set_permissions(folder.join("dotfiles"), locked).unwrap();
+        write_atomic(&link, b"newer").unwrap();
+        assert!(!link.is_symlink());
+        assert_eq!(std::fs::read(&link).unwrap(), b"newer");
+        let open = std::fs::Permissions::from_mode(0o700);
+        std::fs::set_permissions(folder.join("dotfiles"), open).unwrap();
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.39 — 2026-12-23
+
+### Fixed
+
+- When `config.toml` is a link (to a dotfiles repository, for example), changing a setting by voice changes the file it leads to. RECA replaced the link with a file of its own. The file's permissions stay as they are, too.
+
 ## 2.9.38 — 2026-12-23
 
 ### Fixed
