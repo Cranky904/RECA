@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.14 — 2026-12-23
+
+### Fixed
+
+- Links in replies are reduced to their words cleanly: checkboxes, addresses with brackets, pictures and inline code around them stay intact.
+
 ## 2.9.13 — 2026-12-23
 
 ### Fixed

@@ -985,32 +985,53 @@ fn is_source_line(line: &str) -> bool {
     })
 }
 
-/// `[text](url)` → `text`.
+/// `[text](url)` → `text`, except in inline code.
 fn strip_links(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
-    while let Some(open) = rest.find('[') {
-        let Some(close) = rest[open..].find("](").map(|i| open + i) else {
-            break;
-        };
-        let Some(end) = rest[close..].find(')').map(|i| close + i) else {
-            break;
-        };
-        out.push_str(&rest[..open]);
-        out.push_str(&rest[open + 1..close]);
-        rest = &rest[end + 1..];
+    while let Some(middle) = rest.find("](") {
+        let link = (|| {
+            let open = rest[..middle].rfind('[')?;
+            let quoted = format!("{out}{}", &rest[..open]).matches('`').count() % 2 == 1;
+            // The address may contain brackets itself: `…/Rust_(language)`.
+            let mut depth = 0;
+            let length = rest[middle + 2..].find(|c| {
+                match c {
+                    '(' => depth += 1,
+                    ')' if depth == 0 => return true,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                false
+            })?;
+            (!quoted).then_some((open, middle + 2 + length + 1))
+        })();
+        if let Some((open, end)) = link {
+            // Pictures are links with a `!` in front.
+            out.push_str(rest[..open].strip_suffix('!').unwrap_or(&rest[..open]));
+            out.push_str(&rest[open + 1..middle]);
+            rest = &rest[end..];
+        } else {
+            out.push_str(&rest[..middle + 2]);
+            rest = &rest[middle + 2..];
+        }
     }
     out.push_str(rest);
     out
 }
 
+/// Drops bare URLs, except in inline code (a command to run, for example).
 fn strip_urls(line: &str) -> String {
+    let mut in_code = false;
     line.split_whitespace()
         .filter(|word| {
+            let was_in_code = in_code;
+            in_code ^= word.matches('`').count() % 2 == 1;
             let word = word.trim_start_matches(['(', '[', '<']);
-            !(word.starts_with("http://")
-                || word.starts_with("https://")
-                || word.starts_with("www."))
+            was_in_code
+                || !(word.starts_with("http://")
+                    || word.starts_with("https://")
+                    || word.starts_with("www."))
         })
         .collect::<Vec<_>>()
         .join(" ")
@@ -1356,5 +1377,22 @@ while read -r line; do echo "{\"type\":\"echo\",\"got\":$line}"; done"#,
             Some("See the release notes now.".into())
         );
         assert_eq!(clean_reply("Forrás: https://hvg.hu"), None);
+        // Only the link goes, whatever is around or in it.
+        for (reply, shown) in [
+            ("- [ ] read [this](https://x.y)", "- [ ] read this"),
+            (
+                "See [Rust](https://x.y/Rust_(language)) first.",
+                "See Rust first.",
+            ),
+            ("![A cat](https://x.y/c.png)", "A cat"),
+            ("Use `list[0](x)` here.", "Use `list[0](x)` here."),
+            (
+                "Run `curl https://x.y -o a` now.",
+                "Run `curl https://x.y -o a` now.",
+            ),
+            ("Not [closed](https", "Not [closed](https"),
+        ] {
+            assert_eq!(clean_reply(reply).as_deref(), Some(shown));
+        }
     }
 }
