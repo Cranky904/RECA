@@ -67,6 +67,8 @@ pub enum Event {
     Error(Origin, String),
     /// A request was dropped before it finished.
     Cancelled(Origin),
+    /// Claude has read this request and is on it.
+    Underway(String),
     /// Claude Code ended in the middle of a task, and with it whatever it was
     /// still doing on this computer.
     Stopped,
@@ -250,6 +252,8 @@ struct Pending {
     started: bool,
     /// It was sent again after Claude Code died before getting to it.
     resent: bool,
+    /// Claude has said or done something since it was taken up.
+    underway: bool,
 }
 
 struct Manager {
@@ -484,6 +488,7 @@ impl Manager {
             message,
             started: false,
             resent: false,
+            underway: false,
         });
         self.report_busy();
         self.state.last_activity = now();
@@ -715,6 +720,7 @@ impl Manager {
                 // Subagents may go on in the background after a turn.
                 if value["parent_tool_use_id"].is_null() {
                     self.goes_on_by_itself();
+                    self.report_underway();
                 }
                 for block in content(&value) {
                     if block["type"] == "tool_use"
@@ -801,6 +807,17 @@ impl Manager {
         let origin = self.finished_for.take().unwrap_or(Origin::Desktop);
         self.set_origin(origin);
         self.report_busy();
+    }
+
+    fn report_underway(&mut self) {
+        for sent in &mut self.pending {
+            if !sent.underway && (sent.started || !self.tracks_messages) {
+                sent.underway = true;
+                let text = sent.message["message"]["content"][0]["text"].as_str();
+                let text = text.unwrap_or_default().to_owned();
+                let _ = self.events.send(Event::Underway(text));
+            }
+        }
     }
 
     /// A turn ended: every message it took up is answered, however many that
@@ -1264,6 +1281,7 @@ mod tests {
             message: json!({"uuid": id}),
             started: false,
             resent: false,
+            underway: false,
         }
     }
 
@@ -1346,6 +1364,7 @@ mod tests {
             {"type": "tool_use", "id": "1", "name": "Bash"}
         ]}});
         manager.handle(tool, &output).await;
+        assert!(matches!(received.try_recv(), Ok(Event::Underway(_))));
         assert!(received.try_recv().is_err());
         let result = json!({"type": "result", "is_error": false,
             "result": "Here: https://example.com [silent]"});
@@ -1421,6 +1440,31 @@ mod tests {
                 here: false
             })
         );
+    }
+
+    #[tokio::test]
+    async fn requests_are_underway_once_claude_reacts_to_them() {
+        let (mut manager, mut received) = manager("/nonexistent/claude");
+        let (output, _lines) = mpsc::unbounded_channel();
+        let started =
+            |id: &str| json!({"type": "command_lifecycle", "command_uuid": id, "state": "started"});
+        let words = json!({"type": "assistant", "message": {"content": []}});
+        manager.pending = vec![sent("1"), sent("2")];
+        for (index, text) in ["long task", "[Intuition] tea"].into_iter().enumerate() {
+            manager.pending[index].message = json!({"message": {"content": [{"text": text}]}});
+        }
+        manager.handle(started("1"), &output).await;
+        assert!(received.try_recv().is_err());
+        for _ in 0..2 {
+            manager.handle(words.clone(), &output).await;
+        }
+        let underway = |text: &str| Ok(Event::Underway(text.into()));
+        assert_eq!(received.try_recv(), underway("long task"));
+        // The second is still waiting for a tool to finish.
+        assert!(received.try_recv().is_err());
+        manager.handle(started("2"), &output).await;
+        manager.handle(words, &output).await;
+        assert_eq!(received.try_recv(), underway("[Intuition] tea"));
     }
 
     /// Claude Code goes on by itself when a job in the background is done.

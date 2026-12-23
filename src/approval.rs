@@ -43,6 +43,7 @@ const NIXOS: &str = "changes the NixOS system";
 const SERVICES: &str = "changes system services";
 const POWER: &str = "shuts down, restarts or suspends the computer";
 const SESSION: &str = "ends your desktop session";
+const UNLOCK: &str = "unlocks the screen";
 const KILL: &str = "kills processes RECA didn't start";
 const GENERATIONS: &str = "deletes the system's earlier versions, which you could go back to";
 const GITHUB: &str = "deletes a GitHub repository";
@@ -1384,6 +1385,8 @@ fn check(words: &[String], around: &Around, reasons: &mut Vec<&'static str>, dep
             Some(verb) if verb.starts_with("terminate-") || verb.starts_with("kill-") => {
                 reasons.push(SESSION)
             }
+            // Anyone in the room can talk to RECA.
+            Some("unlock-session" | "unlock-sessions") => reasons.push(UNLOCK),
             _ => {}
         },
         carrier if CARRIERS.contains(&carrier) => {
@@ -1743,7 +1746,7 @@ mod tests {
 
     #[test]
     fn risky_commands_are_caught() {
-        let cases: [(&str, &[&str]); 26] = [
+        let cases: [(&str, &[&str]); 27] = [
             ("rm -rf ~/Projects/old", &[DELETE]),
             ("rm -rf /tmp/*", &[DELETE]),
             ("rm -rf /tmp/./.*", &[DELETE]),
@@ -1763,6 +1766,7 @@ mod tests {
             ("systemctl suspend", &[POWER]),
             ("systemctl restart sshd", &[SERVICES]),
             ("loginctl terminate-session 2", &[SESSION]),
+            ("loginctl unlock-session", &[UNLOCK]),
             ("hyprctl dispatch exit", &[SESSION]),
             ("pkill firefox", &[KILL]),
             ("kill -9 $! 1234", &[KILL]),

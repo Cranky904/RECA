@@ -2,6 +2,16 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.73 — 2026-12-23
+
+### Fixed
+
+- Reminders come on time when Claude is in the middle of something else or can't be reached. If it hasn't started on one within a minute, RECA shows a notification itself. Without internet it took more than three minutes, as Claude Code keeps trying that long.
+
+### Changed
+
+- Unlocking the screen (`loginctl unlock-session`) needs your OK, which can't be given while it's locked. Anyone in the room could have asked RECA to do it.
+
 ## 2.9.72 — 2026-12-23
 
 ### Fixed

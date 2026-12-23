@@ -11,12 +11,13 @@ use crate::{
     discord::{self, Discord},
     hotkey::{self, Action},
     intuition::{Fired, Intuition},
-    ipc,
+    ipc, media,
     popup::{Mode, Popup, View},
     transcribe::Transcriber,
     windows,
 };
 use anyhow::{Context, Result};
+use serde_json::json;
 use std::{
     sync::{
         Arc, Mutex,
@@ -31,6 +32,10 @@ const ERROR_VISIBLE: Duration = Duration::from_secs(8);
 const MAX_UNREAD: usize = 10;
 /// Nobody has seen a message that was on screen for less than this.
 const GLANCE: Duration = Duration::from_millis(400);
+/// Claude is busy with something else for longer than this, or can't be
+/// reached (Claude Code keeps trying for minutes): RECA itself tells the user
+/// what they wanted to be reminded of.
+const REMINDER_PATIENCE: Duration = Duration::from_secs(60);
 
 struct Recording {
     hands_free: bool,
@@ -242,6 +247,30 @@ impl Bubble {
     }
 }
 
+/// Something the user expects at this time.
+struct Reminder {
+    /// What the agent was told.
+    message: String,
+    text: String,
+    /// When it can't wait for Claude any longer; `None` once Claude is on it
+    /// or the user has been told.
+    overdue: Option<Instant>,
+}
+
+/// The reminders that can't wait any longer, each once.
+fn overdue(reminders: &mut [Reminder], now: Instant) -> Vec<String> {
+    reminders
+        .iter_mut()
+        .filter_map(|reminder| {
+            let late = reminder.overdue.is_some_and(|at| at <= now);
+            late.then(|| {
+                reminder.overdue = None;
+                reminder.text.clone()
+            })
+        })
+        .collect()
+}
+
 struct Daemon {
     config: Config,
     popup: Popup,
@@ -261,7 +290,7 @@ struct Daemon {
     working_here: bool,
     bubble: Bubble,
     /// Reminders the agent was told about and hasn't answered yet.
-    reminders: Vec<String>,
+    reminders: Vec<Reminder>,
     desktop: Desktop,
     discord: Discord,
     context: Watcher,
@@ -567,7 +596,11 @@ impl Daemon {
     /// A trigger fired: wake the agent without disturbing what's on screen
     /// (a reply stays until clicked; the spark shows while it works).
     fn intuition(&mut self, fired: Fired) {
-        self.reminders.extend(fired.reminder);
+        self.reminders.extend(fired.reminder.map(|text| Reminder {
+            message: fired.message.clone(),
+            text,
+            overdue: Some(Instant::now() + REMINDER_PATIENCE),
+        }));
         self.agent_busy = true;
         self.working_here = true;
         self.agent.send(Origin::Desktop, fired.message);
@@ -616,6 +649,14 @@ impl Daemon {
                 return;
             }
             agent::Event::Cancelled(Origin::Desktop) => self.reminders.clear(),
+            agent::Event::Underway(message) => {
+                for reminder in &mut self.reminders {
+                    if reminder.message == message {
+                        reminder.overdue = None;
+                    }
+                }
+                return;
+            }
             agent::Event::Stopped => {
                 self.release_computer().await;
                 return;
@@ -640,6 +681,7 @@ impl Daemon {
                 // no reason to miss an appointment.
                 self.desktop.chime();
                 for reminder in std::mem::take(&mut self.reminders) {
+                    let reminder = reminder.text;
                     let text = format!("{reminder}\n\n(Claude couldn't act on it: {text})");
                     self.bubble.say(Message::reply(text), Instant::now());
                 }
@@ -704,6 +746,16 @@ impl Daemon {
         }
         if self.bubble.expire(Instant::now()) {
             self.render();
+        }
+        for text in overdue(&mut self.reminders, Instant::now()) {
+            // The bubble shows that RECA is working.
+            self.desktop.chime();
+            tokio::spawn(async move {
+                let notification = json!({"title": "Reminder", "body": text, "timeout_seconds": 0});
+                if let Err(error) = media::notify(&notification).await {
+                    eprintln!("reca: could not show a reminder: {error:#}");
+                }
+            });
         }
     }
 
@@ -999,6 +1051,25 @@ mod tests {
         bubble.clear(now);
         pass(&mut bubble, &mut now, true, 1);
         assert_eq!(shown(&mut bubble), "");
+    }
+
+    #[test]
+    fn overdue_reminders_are_told_once() {
+        let now = Instant::now();
+        let reminder = |text: &str, overdue| Reminder {
+            message: String::new(),
+            text: text.into(),
+            overdue,
+        };
+        let later = now + Duration::from_secs(5);
+        let mut reminders = [
+            reminder("tea", Some(now)),
+            reminder("Claude is on it", None),
+            reminder("call mom", Some(later)),
+        ];
+        assert_eq!(overdue(&mut reminders, now), ["tea"]);
+        assert_eq!(overdue(&mut reminders, now), [""; 0]);
+        assert_eq!(overdue(&mut reminders, later), ["call mom"]);
     }
 
     #[test]
