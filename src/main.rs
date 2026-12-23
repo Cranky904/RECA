@@ -211,12 +211,11 @@ async fn transcribe_file(file: &PathBuf) -> Result<()> {
     let samples = audio::resample(&samples, rate, audio::SAMPLE_RATE);
     let transcriber = transcribe::Transcriber::spawn(config::Config::load()?.speech)?;
     let started = std::time::Instant::now();
-    let text = transcriber.transcribe(samples).await?;
-    println!("{text}");
-    eprintln!(
-        "({:.2}s including model load)",
-        started.elapsed().as_secs_f32()
-    );
+    let text = transcriber.transcribe(samples).await;
+    let elapsed = started.elapsed().as_secs_f32();
+    transcriber.stop().await;
+    println!("{}", text?);
+    eprintln!("({elapsed:.2}s including model load)");
     Ok(())
 }
 

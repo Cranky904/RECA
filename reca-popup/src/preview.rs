@@ -83,6 +83,23 @@ const SCENES: &[Scene] = &[
             false,
         )
     }),
+    ("reply-stretch", |s| {
+        show(
+            s,
+            Mode::Reply,
+            "Not much, just sitting here ready to help. What about you? (・ω・)",
+            false,
+        )
+    }),
+    ("reply-kaomoji", |s| {
+        show(
+            s,
+            Mode::Reply,
+            "Not much, just sitting here ready to help out. What about you?? (・ω・) \
+             I could tidy your downloads if you want, there's a lot in there. ヽ(◕ω◕)ﾉ",
+            false,
+        )
+    }),
     ("reply-long", |s| show(s, Mode::Reply, LONG_REPLY, false)),
     ("reply-overflow", |s| {
         let text = format!("{LONG_REPLY}\n\n{LONG_REPLY}");

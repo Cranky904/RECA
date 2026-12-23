@@ -156,7 +156,7 @@ fn tools() -> Value {
                         "required": ["type"]
                     },
                     "once": {"type": "boolean", "description": "Delete after firing once. Default: true for time.at, false otherwise."},
-                    "cooldown_seconds": {"type": "integer", "minimum": 10, "description": "Minimum time between firings for event triggers (default 60)."},
+                    "cooldown_seconds": {"type": "integer", "minimum": 0, "description": "Ignore further events for this long after firing (default 0: fires every time). Only set it when the user wants fewer firings."},
                     "id": {"type": "string", "description": "Replace this existing trigger."}
                 },
                 "required": ["name", "prompt", "when"]
@@ -292,15 +292,15 @@ fn tools() -> Value {
         },
         {
             "name": "panel",
-            "description": "Open or update a floating panel: a window on the user's desktop that shows your HTML (Chromium, so CSS, SVG, canvas and scripts work). Several can be open at once; they always float and don't take focus. An HTML fragment gets RECA's frosted dark style (buttons, .primary, .card, .row, inputs); a full document keeps its own. Local images: <img src=\"file:///home/…\">. Draw over images with an absolutely positioned <svg> (arrows, circles, labels). Buttons: data-action=\"name\" runs one of the actions you declare ({run: shell command} | {ask: text sent to you as a request} | {listen: true} starts recording the user's voice | {close: true} | {reply: value}); data-reply=\"value\" answers you; <form> submits its fields as an answer; scripts can call reca.action(name), reca.reply(value), reca.close(). With wait_seconds the call waits for that answer (an ask-the-user dialog); answers arriving later reach you as a new message. Pass an existing id to replace its content, resize, move, pin or change actions; omitted fields keep their values.",
+            "description": "Open or update a floating panel: a window on the user's desktop that shows your HTML (Chromium, so CSS, SVG, canvas and scripts work). Several can be open at once; they always float and don't take focus. An HTML fragment gets RECA's frosted dark style (buttons, .primary, .card, .row, inputs) and its window shrinks to the content's height; a full document keeps its own style and exact size. The panel already is a padded, rounded glass card, so don't wrap everything in another card, border, background or outer padding; use .card only to group parts of a panel. Local images: <img src=\"file:///home/…\">. Draw over images with an absolutely positioned <svg> (arrows, circles, labels). Buttons: data-action=\"name\" runs one of the actions you declare ({run: shell command} | {ask: text sent to you as a request} | {listen: true} starts recording the user's voice | {close: true} | {reply: value}); data-reply=\"value\" answers you; <form> submits its fields as an answer; scripts can call reca.action(name), reca.reply(value), reca.close(). With wait_seconds the call waits for that answer (an ask-the-user dialog); answers arriving later reach you as a new message. Pass an existing id to replace its content, resize, move, pin or change actions; omitted fields keep their values.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "id": {"type": "string", "description": "Your name for it (letters, digits, - _). New panels get one if omitted."},
                     "title": {"type": "string"},
                     "html": {"type": "string"},
-                    "width": {"type": "integer", "minimum": 120, "maximum": 4000, "default": 420},
-                    "height": {"type": "integer", "minimum": 60, "maximum": 3000, "default": 300},
+                    "width": {"type": "integer", "minimum": 120, "maximum": 4000, "default": 420, "description": "Fit it to the content: a few words need about 240."},
+                    "height": {"type": "integer", "minimum": 60, "maximum": 3000, "description": "The tallest a fragment may get before it scrolls (default 640), or a full document's exact height (default 300)."},
                     "position": {"type": "string", "enum": ["top_right", "top_left", "top", "bottom_right", "bottom_left", "bottom", "left", "right", "center", "cursor"], "default": "top_right"},
                     "x": {"type": "number", "description": "Desktop pixels (with y) instead of position."},
                     "y": {"type": "number"},

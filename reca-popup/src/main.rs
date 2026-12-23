@@ -22,7 +22,9 @@ use rune::{
     TextStyle, Tx, WaylandLayer, WindowSpec, canvas, col, el, row,
 };
 
-use state::{Incoming, MAX_TEXT_W, Mode, PopupState, SURFACE_H, SURFACE_W, WAVEFORM_BARS};
+use state::{
+    Incoming, MAX_TEXT_W, Mode, PopupState, STRETCH_TEXT_W, SURFACE_H, SURFACE_W, WAVEFORM_BARS,
+};
 use styles::{light_rgb, lighter_rgb, mix_rgba, srgb_color};
 
 const GLASS_WGSL: &str = include_str!("glass.wgsl");
@@ -395,18 +397,22 @@ fn scroll_thumb(s: &PopupState, visibility: f32) -> Option<El> {
 }
 
 /// An invisible copy of the reply laid out at its natural width (up to the
-/// bubble's maximum), which sizes the bubble. The visible text has a fixed
+/// bubble's usual or `stretched` maximum); the two size the bubble. The visible text has a fixed
 /// width, so measuring it would only echo the estimate back.
-fn reply_measure(s: &PopupState) -> El {
+fn reply_measure(s: &PopupState, stretched: bool) -> El {
     s.rich
         .invisible()
-        .key(format!("reply-measure-{}", s.text_generation))
+        .key(format!("reply-measure-{stretched}-{}", s.text_generation))
         .absolute(0.0, 0.0)
-        .max_w(MAX_TEXT_W)
+        .max_w(if stretched {
+            STRETCH_TEXT_W
+        } else {
+            MAX_TEXT_W
+        })
         .wrap()
         .font(REPLY_FONT)
-        .on_layout(|st: &mut PopupState, rect| {
-            st.sync_measured_reply(rect[2], rect[3]);
+        .on_layout(move |st: &mut PopupState, rect| {
+            st.sync_measured_reply(stretched, rect[2], rect[3]);
         })
 }
 
@@ -522,7 +528,9 @@ pub fn view(s: &PopupState, cx: &mut Cx<PopupState>) -> El {
     }
 
     if s.mode.is_speaking() && !s.text.is_empty() {
-        root = root.child(reply_measure(s));
+        root = root
+            .child(reply_measure(s, false))
+            .child(reply_measure(s, true));
     }
     root = root.child(glass_bg).child(pill.dim(s.glass_opacity));
 

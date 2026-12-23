@@ -5,8 +5,8 @@
 //! Triggers can watch the clock, Hyprland windows, processes, shell commands
 //! (through an optional fish/bash hook), files, desktop notifications and
 //! areas of the screen (changing, or settling down after a change).
-//! Watchers only run while a trigger needs them, and a per-trigger cooldown
-//! plus an hourly cap keep a noisy trigger from eating the user's limits.
+//! Watchers only run while a trigger needs them, and an hourly cap (plus an
+//! optional cooldown) keeps a noisy trigger from eating the user's limits.
 
 use crate::{
     config::{self, expand_home},
@@ -29,8 +29,6 @@ use tokio::{
     sync::{mpsc, oneshot},
 };
 
-const MIN_COOLDOWN: u64 = 10;
-const DEFAULT_COOLDOWN: u64 = 60;
 const MIN_EVERY_MINUTES: u64 = 5;
 const MAX_TRIGGERS: usize = 50;
 
@@ -797,14 +795,10 @@ impl Engine {
                 Local::now().format("%a %Y-%m-%d %H:%M")
             );
         }
-        let is_time = matches!(&when, When::Time { .. });
         let once = request["once"]
             .as_bool()
             .unwrap_or(matches!(&when, When::Time { at: Some(_), .. }));
-        let cooldown_seconds = request["cooldown_seconds"]
-            .as_u64()
-            .unwrap_or(if is_time { 0 } else { DEFAULT_COOLDOWN })
-            .max(if is_time { 0 } else { MIN_COOLDOWN });
+        let cooldown_seconds = request["cooldown_seconds"].as_u64().unwrap_or(0);
 
         let existing = request["id"]
             .as_str()
@@ -910,7 +904,9 @@ impl Engine {
         while self.recent.front().is_some_and(|at| now - at > 3600) {
             self.recent.pop_front();
         }
-        if self.recent.len() >= self.settings.max_per_hour as usize {
+        // A reminder fires only once, so noisy triggers can't use up its turn.
+        let reminder = matches!(&trigger.when, When::Time { at: Some(_), .. });
+        if !reminder && self.recent.len() >= self.settings.max_per_hour as usize {
             eprintln!(
                 "reca: Intuition skipped {:?}: hourly limit reached",
                 trigger.name
@@ -1624,6 +1620,57 @@ mod tests {
             fire_count: 0,
             next_at: None,
         }
+    }
+
+    #[tokio::test]
+    async fn triggers_fire_every_time_up_to_the_hourly_cap() {
+        let (fired, mut messages) = mpsc::unbounded_channel();
+        let (requests, _receiver) = mpsc::unbounded_channel();
+        let path = std::env::temp_dir().join(format!("reca-triggers-{}", std::process::id()));
+        let mut noisy = trigger(When::Process {
+            event: ProcessEvent::Start,
+            name: "x".into(),
+        });
+        noisy.cooldown_seconds = 0;
+        let mut reminder = trigger(When::Time {
+            at: Some("2030-01-01T06:00".into()),
+            daily: None,
+            days: Vec::new(),
+            every_minutes: None,
+        });
+        reminder.id = "t2".into();
+        reminder.once = true;
+        let mut engine = Engine {
+            path: path.clone(),
+            triggers: vec![noisy, reminder],
+            settings: config::Intuition {
+                max_per_hour: 3,
+                ..config::Intuition::default()
+            },
+            fired,
+            requests,
+            recent: VecDeque::new(),
+            processes: None,
+            files: HashMap::new(),
+            notifications: None,
+            screens: HashMap::new(),
+        };
+        let mut count = || std::iter::from_fn(|| messages.try_recv().ok()).count();
+        engine.fire("t1", "one".into());
+        engine.fire("t1", "two".into());
+        assert_eq!(count(), 2);
+        engine.fire("t1", "three".into());
+        engine.fire("t1", "over the cap".into());
+        assert_eq!(count(), 1);
+        // A one-time reminder still gets through.
+        engine.fire("t2", "it is six".into());
+        assert_eq!(count(), 1);
+        // A cooldown the user asked for holds.
+        engine.recent.clear();
+        engine.triggers[0].cooldown_seconds = 60;
+        engine.fire("t1", "too soon".into());
+        assert_eq!(count(), 0);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

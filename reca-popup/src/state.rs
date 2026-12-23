@@ -5,9 +5,14 @@ use crate::glyphs;
 use crate::markdown::Rich;
 use crate::styles::{StyleSpec, parse_hex_rgb};
 
-pub const SURFACE_W: f32 = 560.0;
+pub const SURFACE_W: f32 = 600.0;
 pub const SURFACE_H: f32 = 320.0;
 pub const MAX_TEXT_W: f32 = 440.0;
+/// A short reply may go this wide when that saves it a line, so a word or
+/// two don't end up on a line of their own.
+pub const STRETCH_TEXT_W: f32 = 500.0;
+/// Replies taller than this (four lines) keep the usual width.
+const STRETCH_MAX_H: f32 = 90.0;
 pub const MAX_TEXT_H: f32 = 256.0;
 pub const WAVEFORM_BARS: usize = 19;
 
@@ -288,6 +293,8 @@ pub struct PopupState {
     pub reply_h: f32,
     pub overflowing: bool,
     pub single_line: bool,
+    /// The reply's size at the usual width and stretched, once laid out.
+    measured: [Option<(f32, f32)>; 2],
 
     // Animated pill geometry.
     pub pill_w: f32,
@@ -349,6 +356,7 @@ impl PopupState {
             reply_h: 22.0,
             overflowing: false,
             single_line: true,
+            measured: [None; 2],
             pill_w: 176.0,
             pill_h: 64.0,
             pill_r: 32.0,
@@ -403,6 +411,7 @@ impl PopupState {
                 self.hands_free = hands_free;
                 if text_changed {
                     self.text_generation = self.text_generation.wrapping_add(1);
+                    self.measured = [None; 2];
                     self.estimate_reply_box();
                 }
                 if mode == Mode::Listening && prev_mode != Mode::Listening {
@@ -491,7 +500,8 @@ impl PopupState {
         let mut max_line_w = 0.0_f32;
         let mut total_lines = 0usize;
         for para in self.rich.text.split('\n') {
-            let w = (para.chars().count() as f32) * char_w;
+            // Joiners inside kaomoji take no room.
+            let w = para.chars().filter(|c| *c != '\u{2060}').count() as f32 * char_w;
             max_line_w = max_line_w.max(w);
             let wrapped = ((w / MAX_TEXT_W).ceil() as usize).max(1);
             total_lines += wrapped;
@@ -503,17 +513,29 @@ impl PopupState {
         self.reply_h = full_h.min(MAX_TEXT_H);
     }
 
-    /// Refines the pill dimensions from the actual laid-out reply text size.
-    pub fn sync_measured_reply(&mut self, measured_w: f32, measured_h: f32) -> bool {
-        if !self.mode.is_speaking() || measured_w <= 1.0 || measured_h <= 1.0 {
+    /// Refines the pill dimensions from the reply's actual size, laid out both
+    /// at the usual width and `stretched`. Waits until it knows both.
+    pub fn sync_measured_reply(&mut self, stretched: bool, w: f32, h: f32) -> bool {
+        if !self.mode.is_speaking() || w <= 1.0 || h <= 1.0 {
             return false;
         }
+        self.measured[stretched as usize] = Some((w, h));
+        let [Some(usual), Some(wide)] = self.measured else {
+            return false;
+        };
+        // Lines are about 20 high; less than half of one is rounding.
+        let saves_a_line = usual.1 <= STRETCH_MAX_H && wide.1 < usual.1 - 10.0;
+        let ((measured_w, measured_h), max_w) = if saves_a_line {
+            (wide, STRETCH_TEXT_W)
+        } else {
+            (usual, MAX_TEXT_W)
+        };
         // A hair of slack so the visible copy, laid out at exactly this
         // width, never wraps a line the measurement kept whole.
-        let clamped_w = (measured_w + 1.0).clamp(40.0, MAX_TEXT_W);
+        let clamped_w = (measured_w + 1.0).clamp(40.0, max_w);
         let overflowing = measured_h > MAX_TEXT_H + 0.5;
         let clamped_h = measured_h.min(MAX_TEXT_H);
-        let single_line = measured_h <= 26.0 && measured_w < MAX_TEXT_W - 2.0;
+        let single_line = measured_h <= 26.0 && measured_w < max_w - 2.0;
         let changed = (clamped_w - self.reply_w).abs() > 1.0
             || (clamped_h - self.reply_h).abs() > 1.0
             || overflowing != self.overflowing
@@ -914,6 +936,27 @@ mod tests {
         run(&mut s, t, 1.0 / 60.0);
         assert!(s.content_fit() < 0.1);
         assert!(s.layer_visibility().2 < 0.05);
+    }
+
+    #[test]
+    fn a_short_reply_stretches_only_to_save_a_line() {
+        let mut s = PopupState::new("classic".into(), "#3B82F6");
+        let mut measure = |text: &str, usual: (f32, f32), wide: (f32, f32)| {
+            s.apply(state(Mode::Reply, text));
+            assert!(!s.sync_measured_reply(false, usual.0, usual.1));
+            s.sync_measured_reply(true, wide.0, wide.1);
+            (s.reply_w, s.reply_h, s.single_line)
+        };
+        // A few characters too long: one wider line instead of two.
+        let long = measure("a", (430.0, 40.0), (470.0, 20.0));
+        assert_eq!(long, (471.0, 20.0, true));
+        // No line saved, or a long reply: the usual width.
+        let two_lines = measure("b", (438.0, 40.0), (495.0, 40.0));
+        assert_eq!(two_lines, (439.0, 40.0, false));
+        let tall = measure("c", (438.0, 200.0), (495.0, 180.0));
+        assert_eq!(tall, (439.0, 200.0, false));
+        // The widest bubble and its halo fit the surface.
+        assert!(STRETCH_TEXT_W + 40.0 <= SURFACE_W - 48.0);
     }
 
     #[test]

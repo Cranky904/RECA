@@ -7,16 +7,24 @@ use crate::{
     config::{Config, Speech},
 };
 use anyhow::{Context, Result, anyhow, bail};
-use std::{sync::mpsc as std_mpsc, time::Instant};
+use std::{
+    ops::Range,
+    sync::mpsc as std_mpsc,
+    time::{Duration, Instant},
+};
 use tokio::sync::oneshot;
 use whisper_rs::{
-    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
-    WhisperVadParams,
+    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperError,
+    WhisperState, WhisperVadContext, WhisperVadContextParams, WhisperVadParams,
 };
 
-struct Job {
-    audio: Vec<f32>,
-    reply: oneshot::Sender<Result<String>>,
+enum Job {
+    Transcribe {
+        audio: Vec<f32>,
+        reply: oneshot::Sender<Result<String>>,
+    },
+    /// Free the model and say when that's done.
+    Stop(oneshot::Sender<()>),
 }
 
 #[derive(Clone)]
@@ -69,7 +77,15 @@ impl Transcriber {
                         let message = format!("could not load {}: {error}", model.display());
                         eprintln!("reca: {message}");
                         for job in receiver {
-                            let _ = job.reply.send(Err(anyhow!(message.clone())));
+                            match job {
+                                Job::Transcribe { reply, .. } => {
+                                    let _ = reply.send(Err(anyhow!(message.clone())));
+                                }
+                                Job::Stop(stopped) => {
+                                    let _ = stopped.send(());
+                                    return;
+                                }
+                            }
                         }
                         return;
                     }
@@ -79,7 +95,7 @@ impl Transcriber {
                     model.file_name().unwrap_or_default().to_string_lossy(),
                     started.elapsed().as_secs_f32()
                 );
-                let vad = vad.map(|path| path.to_string_lossy().into_owned());
+                let mut vad = vad.and_then(|path| load_vad(&path.to_string_lossy()));
                 // Whisper's working buffers, kept between requests so each one
                 // doesn't allocate them again.
                 let mut state = match context.create_state() {
@@ -90,13 +106,22 @@ impl Transcriber {
                     }
                 };
                 for job in receiver {
-                    let result =
-                        transcribe(&context, &mut state, &config, vad.as_deref(), job.audio);
+                    let (audio, reply) = match job {
+                        Job::Transcribe { audio, reply } => (audio, reply),
+                        Job::Stop(stopped) => {
+                            drop(state);
+                            drop(vad);
+                            drop(context);
+                            let _ = stopped.send(());
+                            return;
+                        }
+                    };
+                    let result = transcribe(&context, &mut state, &config, vad.as_mut(), audio);
                     if result.is_err() {
                         // Start the next request from a clean slate.
                         state = None;
                     }
-                    let _ = job.reply.send(result);
+                    let _ = reply.send(result);
                 }
             })
             .context("starting the speech thread")?;
@@ -106,11 +131,21 @@ impl Transcriber {
     pub async fn transcribe(&self, audio: Vec<f32>) -> Result<String> {
         let (reply, result) = oneshot::channel();
         self.jobs
-            .send(Job { audio, reply })
+            .send(Job::Transcribe { audio, reply })
             .map_err(|_| anyhow!("the speech thread stopped"))?;
         result
             .await
             .map_err(|_| anyhow!("the speech thread stopped"))?
+    }
+
+    /// Frees the model. RECA does this before it exits: the graphics driver
+    /// shuts down on the way out, and freeing GPU memory at the same time
+    /// crashes.
+    pub async fn stop(&self) {
+        let (stopped, done) = oneshot::channel();
+        if self.jobs.send(Job::Stop(stopped)).is_ok() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), done).await;
+        }
     }
 }
 
@@ -118,13 +153,22 @@ fn transcribe(
     context: &WhisperContext,
     state: &mut Option<WhisperState>,
     config: &Speech,
-    vad: Option<&str>,
+    vad: Option<&mut WhisperVadContext>,
     mut audio: Vec<f32>,
 ) -> Result<String> {
     if !normalize(&mut audio) {
         bail!("the microphone recorded only silence (is it muted?)");
     }
     let started = Instant::now();
+    let recorded = audio.len();
+    if let Some(vad) = vad {
+        match speech(vad, &audio) {
+            // Whisper makes words up when there are none.
+            Ok(ranges) if ranges.is_empty() => return Ok(String::new()),
+            Ok(ranges) => audio = keep(&audio, &ranges),
+            Err(error) => eprintln!("reca: could not trim the silence: {error}"),
+        }
+    }
     let threads = config.threads.max(1);
     let state = match state {
         Some(state) => state,
@@ -174,11 +218,6 @@ fn transcribe(
     if !config.prompt.trim().is_empty() {
         params.set_initial_prompt(&config.prompt);
     }
-    if let Some(vad) = vad {
-        params.set_vad_model_path(Some(vad));
-        params.set_vad_params(WhisperVadParams::new());
-        params.enable_vad(true);
-    }
 
     state.full(params, &audio).context("transcribing")?;
     let mut text = String::new();
@@ -191,13 +230,72 @@ fn transcribe(
     let text = clean_up(&text);
     if std::env::var_os("RECA_DEBUG").is_some() {
         eprintln!(
-            "reca: transcribed {:.1}s of audio ({}) in {:.2}s",
+            "reca: transcribed {:.1}s of audio ({:.1}s of speech, {}) in {:.2}s",
+            recorded as f32 / SAMPLE_RATE as f32,
             audio.len() as f32 / SAMPLE_RATE as f32,
             language.unwrap_or("auto"),
             started.elapsed().as_secs_f32()
         );
     }
     Ok(text)
+}
+
+/// Loads the voice activity model. It's tiny and runs in steps of 32 ms, so
+/// the GPU or more threads would only add overhead.
+/// (whisper-rs ignores the VAD settings of `FullParams`: the call it makes
+/// skips them. So RECA trims the silence itself.)
+fn load_vad(path: &str) -> Option<WhisperVadContext> {
+    let mut parameters = WhisperVadContextParams::new();
+    parameters.set_n_threads(1);
+    parameters.set_use_gpu(false);
+    match WhisperVadContext::new(path, parameters) {
+        Ok(vad) => Some(vad),
+        Err(error) => {
+            eprintln!("reca: could not load {path}; continuing without it: {error}");
+            None
+        }
+    }
+}
+
+/// The parts of the audio with speech, as sample ranges. It errs on the side
+/// of keeping: losing a word is worse than leaving some silence in.
+fn speech(
+    vad: &mut WhisperVadContext,
+    audio: &[f32],
+) -> std::result::Result<Vec<Range<usize>>, WhisperError> {
+    let mut parameters = WhisperVadParams::new();
+    parameters.set_threshold(0.35);
+    // Short enough for "yes" and "stop".
+    parameters.set_min_speech_duration(100);
+    let segments = vad.segments_from_samples(parameters, audio)?;
+    // Segment times are in hundredths of a second.
+    let sample = |time: f32| (time.max(0.0) * SAMPLE_RATE as f32 / 100.0) as usize;
+    let found = segments.map(|segment| sample(segment.start)..sample(segment.end));
+    Ok(pad(found, audio.len()))
+}
+
+/// Widens each range by a fifth of a second and joins those that then touch,
+/// so words keep their soft edges and sentences some of the pause between.
+fn pad(ranges: impl Iterator<Item = Range<usize>>, length: usize) -> Vec<Range<usize>> {
+    const PAD: usize = SAMPLE_RATE as usize / 5;
+    let mut padded: Vec<Range<usize>> = Vec::new();
+    for range in ranges {
+        let range = range.start.saturating_sub(PAD)..(range.end + PAD).min(length);
+        match padded.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ if range.start < range.end => padded.push(range),
+            _ => {}
+        }
+    }
+    padded
+}
+
+fn keep(audio: &[f32], ranges: &[Range<usize>]) -> Vec<f32> {
+    ranges
+        .iter()
+        .flat_map(|range| &audio[range.clone()])
+        .copied()
+        .collect()
 }
 
 /// The language to transcribe in when there is no choice to make.
@@ -277,6 +375,20 @@ mod tests {
         assert_eq!(only_language(&languages(&["en", "hu"])), None);
         assert_eq!(only_language(&languages(&["klingon"])), None);
         assert_eq!(only_language(&[]), None);
+    }
+
+    #[test]
+    fn speech_keeps_its_edges_and_long_pauses_go() {
+        // Speech at 1–2 s, 2.2–3 s and 10–11 s of a 11.1 s recording.
+        let spoken = [16_000..32_000, 35_200..48_000, 160_000..176_000];
+        let ranges = pad(spoken.into_iter(), 177_600);
+        assert_eq!(ranges, [12_800..51_200, 156_800..177_600]);
+        let audio: Vec<f32> = (0..177_600).map(|i| i as f32).collect();
+        let kept = keep(&audio, &ranges);
+        assert_eq!(kept.len(), 38_400 + 20_800);
+        assert_eq!((kept[0], kept[38_400]), (12_800.0, 156_800.0));
+        assert!(pad(std::iter::empty(), 1000).is_empty());
+        assert_eq!(pad([100..500].into_iter(), 1000), [0..1000]);
     }
 
     #[test]

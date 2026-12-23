@@ -2,6 +2,22 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.3 — 2026-12-23
+
+### Changed
+
+- The reply bubble stretches a little when that saves a line, so a short reply no longer leaves a word or two on a line of their own.
+- Panels are as tall as what's in them, and follow it when it changes, instead of leaving empty space below. Pages that bring their own style keep their exact size.
+- A panel that holds a single card or picture is filled by it, without a second frame and margins around it.
+- Triggers have no cooldown any more: they fire every time, unless you ask for a pause between firings. The hourly cap still applies.
+
+### Fixed
+
+- Silence is really trimmed from recordings now. The voice activity model (`speech.vad`) was set up but never used, so Whisper could make up words during pauses or when nothing was said.
+- RECA could crash while closing, because it freed Whisper's GPU memory as the graphics driver was shutting down. It now frees it first.
+- Kaomoji in replies are never split across two lines.
+- A one-time reminder is no longer skipped when other triggers have used up the hourly cap.
+
 ## 2.9.2 — 2026-12-23
 
 ### Changed

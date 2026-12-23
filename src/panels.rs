@@ -21,6 +21,9 @@ use tokio::{
 
 const MAX_PANELS: usize = 12;
 const DEFAULT_SIZE: (u32, u32) = (420, 300);
+/// How tall a panel may grow to fit its content when no height was asked for.
+const MAX_FIT_HEIGHT: u32 = 640;
+const MIN_HEIGHT: u32 = 60;
 const MARGIN: i64 = 24;
 const GAP: i64 = 12;
 const TITLE_PREFIX: &str = "reca-panel:";
@@ -76,6 +79,8 @@ struct Panel {
     title: String,
     width: u32,
     height: u32,
+    /// How tall it may get while following its content's height.
+    max_height: u32,
     /// Where it was placed: a named spot ("top_right") or explicit "x,y".
     anchor: String,
     pinned: bool,
@@ -246,6 +251,7 @@ impl Panels {
                 title: "RECA".into(),
                 width: DEFAULT_SIZE.0,
                 height: DEFAULT_SIZE.1,
+                max_height: MAX_FIT_HEIGHT,
                 anchor: "top_right".into(),
                 pinned: false,
                 actions: HashMap::new(),
@@ -260,7 +266,14 @@ impl Panels {
                 panel.width = width.clamp(120, 4000) as u32;
             }
             if let Some(height) = request["height"].as_u64() {
-                panel.height = height.clamp(60, 3000) as u32;
+                panel.max_height = height.clamp(MIN_HEIGHT as u64, 3000) as u32;
+                // New content in an open panel is fitted once it's laid out;
+                // jumping to the full height first would only flicker.
+                panel.height = if !is_new && html.is_some_and(|html| !is_document(html)) {
+                    panel.height.min(panel.max_height)
+                } else {
+                    panel.max_height
+                };
             }
             if let Some(pinned) = request["pinned"].as_bool() {
                 panel.pinned = pinned;
@@ -312,6 +325,17 @@ impl Panels {
             Some(address) => address,
             None => self.wait_for_window(&id).await?,
         };
+        // Its content may have been fitted while the window opened. From here
+        // on, `event` sees the address and adjusts the window itself.
+        let panel = {
+            let mut state = self.inner.lock().await;
+            let stored = state
+                .panels
+                .get_mut(&id)
+                .context("the panel closed before it was placed")?;
+            stored.address = Some(address.clone());
+            stored.clone()
+        };
         let target = lua_string(&format!("address:{address}"));
         let resized = previous
             .as_ref()
@@ -338,9 +362,6 @@ impl Panels {
         }
         {
             let mut state = self.inner.lock().await;
-            if let Some(stored) = state.panels.get_mut(&id) {
-                stored.address = Some(address.clone());
-            }
             if is_new || previous.as_ref().is_some_and(|p| p.title != panel.title) {
                 let _ = Self::send(
                     &mut state,
@@ -510,6 +531,13 @@ impl Panels {
                 let _ = Self::send(&mut state, &json!({"op": "close", "id": id})).await;
                 Self::forget(&mut state, &id);
             }
+            "fit" => {
+                if let Some(height) = event["height"].as_f64()
+                    && let Err(error) = Self::fit(&mut state, &id, height).await
+                {
+                    eprintln!("reca: could not fit panel {id} to its content: {error:#}");
+                }
+            }
             // The user closed the window.
             "closed" => Self::forget(&mut state, &id),
             "open" => {
@@ -525,6 +553,49 @@ impl Panels {
         if state.panels.is_empty() {
             state.process = None;
         }
+    }
+
+    /// Makes a panel as tall as its content, up to its maximum.
+    async fn fit(state: &mut State, id: &str, height: f64) -> Result<()> {
+        let Some(panel) = state.panels.get_mut(id) else {
+            return Ok(());
+        };
+        let height = (height.ceil().max(0.0) as u32).clamp(MIN_HEIGHT, panel.max_height);
+        if height.abs_diff(panel.height) < 2 {
+            return Ok(());
+        }
+        panel.height = height;
+        let panel = panel.clone();
+        let Some(address) = panel.address else {
+            // Still opening: `show` places it at this size.
+            let message = json!({
+                "op": "show", "id": id, "width": panel.width, "height": height,
+            });
+            return Self::send(state, &message).await;
+        };
+        // From where the window is now, since the user may have moved it.
+        let Some(client) = windows::clients()?
+            .into_iter()
+            .find(|client| client["address"].as_str() == Some(address.as_str()))
+        else {
+            return Ok(());
+        };
+        let number = |field: &str, index: usize| client[field][index].as_i64().unwrap_or(0);
+        let y = fitted_y(
+            &panel.anchor,
+            number("at", 1),
+            number("size", 1),
+            height as i64,
+        );
+        let target = lua_string(&format!("address:{address}"));
+        windows::dispatch(&format!(
+            "hl.dsp.window.resize({{ x = {}, y = {height}, window = {target} }})",
+            number("size", 0)
+        ))?;
+        windows::dispatch(&format!(
+            "hl.dsp.window.move({{ x = {}, y = {y}, window = {target} }})",
+            number("at", 0)
+        ))
     }
 
     /// Gives an answer to whoever waits on this panel, or to RECA as a
@@ -595,6 +666,16 @@ fn position_request(request: &Value) -> Result<Option<String>> {
                 bail!("position must be one of {}", ANCHORS.join(", "))
             }
         }
+    }
+}
+
+/// Where a panel's top goes when its height changes, so that the edge it is
+/// anchored to (or its middle) stays put.
+fn fitted_y(anchor: &str, y: i64, old_height: i64, height: i64) -> i64 {
+    match anchor {
+        "bottom_left" | "bottom" | "bottom_right" => y + old_height - height,
+        "left" | "right" | "center" => y + (old_height - height) / 2,
+        _ => y,
     }
 }
 
@@ -744,7 +825,7 @@ body { padding: 18px 20px; background: var(--glass); color: var(--ink);
   font: 500 14px/1.45 "Inter", system-ui, sans-serif; overflow: auto; }
 h1, h2, h3 { margin: 0 0 .5em; font-weight: 650; letter-spacing: -.01em; }
 h1 { font-size: 20px; } h2 { font-size: 16px; } h3 { font-size: 14px; }
-p { margin: 0 0 .7em; } small, .muted { color: var(--muted); }
+p { margin: 0 0 .7em; } body > :first-child { margin-top: 0; } body > :last-child { margin-bottom: 0; } small, .muted { color: var(--muted); }
 a { color: #93C5FD; }
 img, svg, canvas, video { max-width: 100%; border-radius: 12px; }
 button, .button { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--edge);
@@ -792,6 +873,85 @@ const BRIDGE: &str = r#"<script>
 })();
 </script>"#;
 
+/// For fragments: a lone card or picture fills the panel instead of sitting
+/// framed inside it, and the panel is told how tall its content is.
+const FIT: &str = r#"<script>
+document.addEventListener("DOMContentLoaded", () => {
+  const body = document.body;
+  const blocks = ["DIV", "SECTION", "ARTICLE", "MAIN", "FORM", "FIGURE", "ASIDE"];
+  const pictures = ["IMG", "VIDEO", "CANVAS", "SVG"];
+  // What the body directly shows, text included.
+  const shown = () => [...body.childNodes].filter((node) =>
+    node.nodeType === 1 ? node.getClientRects().length > 0
+      : node.nodeType === 3 && node.data.trim() !== "");
+  const painted = (style) => style.backgroundImage !== "none"
+    || !/^(transparent|rgba\(.*, 0\))$/.test(style.backgroundColor)
+    || parseFloat(style.borderTopWidth) > 0 || style.boxShadow !== "none";
+  let card = null;
+  const nodes = shown();
+  if (nodes.length === 1 && nodes[0].nodeType === 1) {
+    const node = nodes[0];
+    const tag = node.tagName.toUpperCase();
+    const style = getComputedStyle(node);
+    const flows = style.position === "static" || style.position === "relative";
+    if (flows && pictures.includes(tag)) {
+      body.style.padding = "0";
+      Object.assign(node.style, { display: "block", margin: "0 auto", borderRadius: "0" });
+      if (tag === "IMG" || tag === "VIDEO")
+        Object.assign(node.style, { width: "100%", height: "auto" });
+    } else if (flows && blocks.includes(tag) && painted(style)) {
+      card = node;
+      body.style.padding = "0";
+      Object.assign(node.style, { margin: "0", border: "0", borderRadius: "0",
+        boxShadow: "none", width: "100%", maxWidth: "none" });
+    }
+  }
+  const contentHeight = () => {
+    if (card) card.style.minHeight = "";
+    let top = Infinity, bottom = -Infinity;
+    for (const node of shown()) {
+      let box, margin = 0;
+      if (node.nodeType === 1) {
+        box = node.getBoundingClientRect();
+        margin = parseFloat(getComputedStyle(node).marginBottom) || 0;
+      } else {
+        const range = document.createRange();
+        range.selectNode(node);
+        box = range.getBoundingClientRect();
+      }
+      top = Math.min(top, box.top);
+      bottom = Math.max(bottom, box.bottom + margin);
+    }
+    if (card) card.style.minHeight = "100%";
+    if (bottom <= top) return 0;
+    const style = getComputedStyle(body);
+    const [above, below] = [parseFloat(style.paddingTop), parseFloat(style.paddingBottom)];
+    // Flex and grid bodies may centre their content, so only its own height
+    // counts there; otherwise keep any space the page put above it.
+    const start = /flex|grid/.test(style.display) ? top - above : body.getBoundingClientRect().top;
+    return Math.ceil(bottom - start + below);
+  };
+  let sent = 0, timer = 0;
+  const fit = () => {
+    timer = 0;
+    const height = contentHeight();
+    changes.takeRecords(); // Measuring isn't a change.
+    if (height > 0 && Math.abs(height - sent) > 1) {
+      sent = height;
+      console.log("\u0001reca " + JSON.stringify({ event: "fit", height }));
+    }
+  };
+  const soon = () => { timer ||= setTimeout(fit, 60); };
+  // Not on window resizes: a size the user chose stays.
+  const changes = new MutationObserver(soon);
+  changes.observe(body, { childList: true, subtree: true, characterData: true,
+    attributes: true, attributeFilter: ["open", "hidden", "class", "style"] });
+  addEventListener("load", soon, true); // Pictures too.
+  document.fonts.ready.then(soon);
+  fit();
+});
+</script>"#;
+
 /// RECA's panel style in another accent colour than the default blue.
 /// (`accent` is validated as `#RRGGBB` when the settings load.)
 fn accent_style(accent: &str) -> String {
@@ -804,16 +964,22 @@ fn accent_style(accent: &str) -> String {
     )
 }
 
+/// Whether the HTML is a whole document rather than a fragment.
+fn is_document(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    ["<html", "<body", "<!doctype"]
+        .iter()
+        .any(|tag| lower.contains(tag))
+}
+
 /// Fragments get RECA's style; whole documents keep their own. Either way
 /// the bridge script goes first in the head.
 pub fn wrap_html(html: &str, accent: &str) -> String {
     // ASCII lowercasing keeps byte offsets valid for slicing `html`.
     let lower = html.to_ascii_lowercase();
-    let is_document =
-        lower.contains("<html") || lower.contains("<body") || lower.contains("<!doctype");
-    if !is_document {
+    if !is_document(html) {
         return format!(
-            "<!doctype html><html><head><meta charset=\"utf-8\">{BRIDGE}{BASE_STYLE}{}</head><body>{html}</body></html>",
+            "<!doctype html><html><head><meta charset=\"utf-8\">{BRIDGE}{FIT}{BASE_STYLE}{}</head><body>{html}</body></html>",
             accent_style(accent)
         );
     }
@@ -851,11 +1017,21 @@ mod tests {
             "#22C55E",
         );
         assert!(!document.contains(BASE_STYLE));
+        assert!(fragment.contains(FIT) && !document.contains(FIT));
         assert!(document.starts_with("<!DOCTYPE html><html><head><script>"));
         let body_only = wrap_html("<!doctype html><body><header>y</header></body>", "");
         assert!(body_only.starts_with("<!doctype html><script>"));
         let accented = wrap_html("<body>İstanbul</body>", "");
         assert!(accented.starts_with("<script>"));
+    }
+
+    #[test]
+    fn fitting_keeps_the_anchored_edge() {
+        assert_eq!(fitted_y("top_right", 50, 300, 120), 50);
+        assert_eq!(fitted_y("bottom_left", 700, 300, 120), 880);
+        assert_eq!(fitted_y("center", 400, 300, 120), 490);
+        assert_eq!(fitted_y("cursor", 400, 120, 300), 400);
+        assert_eq!(fitted_y("10,20", 20, 300, 120), 20);
     }
 
     #[test]

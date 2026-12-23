@@ -47,6 +47,14 @@ pkgs.mkShell {
   # Decodes Discord voice messages.
   RECA_FFMPEG = "${pkgs.ffmpeg-headless}/bin/ffmpeg";
 
+  # Nix builds whisper.cpp for the oldest x86-64 CPUs, which makes the parts
+  # that run on the CPU (trimming silence) many times slower. These need a CPU
+  # from about 2013 or later.
+  ${if pkgs.stdenv.hostPlatform.isx86_64 then "GGML_AVX" else null} = "ON";
+  ${if pkgs.stdenv.hostPlatform.isx86_64 then "GGML_AVX2" else null} = "ON";
+  ${if pkgs.stdenv.hostPlatform.isx86_64 then "GGML_FMA" else null} = "ON";
+  ${if pkgs.stdenv.hostPlatform.isx86_64 then "GGML_F16C" else null} = "ON";
+
   RECA_DEV_SHELL = "1";
 
   shellHook = ''

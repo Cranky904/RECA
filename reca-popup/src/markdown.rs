@@ -212,7 +212,100 @@ impl Writer {
             strike.1 = strike.1.min(end);
         }
         self.rich.strikes.retain(|(start, end)| start < end);
+        self.rich.keep_kaomoji_whole();
         self.rich
+    }
+}
+
+/// Forbids a line break where it stands, and shows nothing.
+const JOINER: char = '\u{2060}';
+const NO_BREAK_SPACE: char = '\u{a0}';
+
+/// Byte ranges of kaomoji like `(・ω・)` or `ヽ( ◕ω◕ )ﾉ`: a short bracket with
+/// symbols but no Latin letters or digits, and whatever hugs it.
+fn kaomoji(text: &str) -> Vec<(usize, usize)> {
+    const LONGEST: usize = 16;
+    const ARMS: usize = 3;
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(open) = text[from..].find('(').map(|at| from + at) {
+        from = open + 1;
+        let inside = &text[open + 1..];
+        let Some(length) = inside
+            .char_indices()
+            .take(LONGEST)
+            .find_map(|(at, c)| (c == ')').then_some(at))
+        else {
+            continue;
+        };
+        let face = &inside[..length];
+        if face
+            .chars()
+            .any(|c| c.is_ascii_alphanumeric() || matches!(c, '(' | '\n'))
+            || !face.chars().any(|c| !c.is_ascii() && !c.is_alphanumeric())
+        {
+            continue;
+        }
+        let hugs = |c: &char| !c.is_ascii() && !c.is_whitespace();
+        let before = text[..open].chars().rev().take(ARMS).take_while(hugs);
+        let start = open - before.map(char::len_utf8).sum::<usize>();
+        let close = open + 1 + length + 1;
+        let after = text[close..].chars().take(ARMS).take_while(hugs);
+        let end = close + after.map(char::len_utf8).sum::<usize>();
+        found.push((start, end));
+        from = end;
+    }
+    found
+}
+
+/// Whether `c` may belong to the character before it (accents, emoji parts,
+/// vowel signs), so that nothing can go in between.
+fn attaches(c: char) -> bool {
+    matches!(c, '\u{300}'..='\u{36f}' | '\u{483}'..='\u{489}' | '\u{590}'..='\u{109f}'
+        | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}' | '\u{200d}'
+        | '\u{20d0}'..='\u{20ff}' | '\u{3099}'..='\u{309a}' | '\u{fe00}'..='\u{fe0f}'
+        | '\u{fe20}'..='\u{fe2f}' | '\u{1f3fb}'..='\u{1f3ff}')
+}
+
+impl Rich {
+    /// Lines could otherwise break in the middle of a face.
+    fn keep_kaomoji_whole(&mut self) {
+        let mut faces = kaomoji(&self.text);
+        // Code shows exactly what it is.
+        faces.retain(|(start, end)| {
+            !self
+                .spans
+                .iter()
+                .any(|span| span.mono && (span.start as usize) < *end && *start < span.end as usize)
+        });
+        if faces.is_empty() {
+            return;
+        }
+        let mut text = String::with_capacity(self.text.len() + faces.len() * 32);
+        // Where each old byte offset went, to move the styled ranges along.
+        let mut moved = vec![0; self.text.len() + 1];
+        let mut previous = None;
+        for (at, c) in self.text.char_indices() {
+            let face = faces
+                .iter()
+                .any(|(start, end)| (*start..*end).contains(&at));
+            let inside = face && !faces.iter().any(|(start, _)| *start == at);
+            if inside && !attaches(c) && previous != Some('\u{200d}') {
+                text.push(JOINER);
+            }
+            moved[at] = text.len();
+            text.push(if face && c == ' ' { NO_BREAK_SPACE } else { c });
+            previous = Some(c);
+        }
+        moved[self.text.len()] = text.len();
+        for span in &mut self.spans {
+            span.start = moved[span.start as usize] as u32;
+            span.end = moved[span.end as usize] as u32;
+        }
+        for (start, end) in &mut self.strikes {
+            (*start, *end) = (moved[*start], moved[*end]);
+        }
+        self.text = text;
     }
 }
 
@@ -256,6 +349,29 @@ mod tests {
         );
         assert_eq!(text("|a|b|\n|-|-|\n|1|2|"), "a  ·  b\n1  ·  2");
         assert_eq!(text("[site](https://x.y) **"), "site **");
+    }
+
+    #[test]
+    fn kaomoji_stay_on_one_line() {
+        let joined = text("Hi! ( ・ω・ )");
+        assert_eq!(
+            joined,
+            "Hi! (\u{2060}\u{a0}\u{2060}・\u{2060}ω\u{2060}・\u{2060}\u{a0}\u{2060})"
+        );
+        let faces = |source: &str| -> Vec<String> {
+            let ranges = kaomoji(source).into_iter();
+            ranges.map(|(a, b)| source[a..b].to_owned()).collect()
+        };
+        assert_eq!(faces("a ヽ(・∀・)ﾉ b (◕ω◕)"), ["ヽ(・∀・)ﾉ", "(◕ω◕)"]);
+        assert!(faces("It's cold (4°C) (see note) (日本) (").is_empty());
+        // Accents stay on their letters, code and styles on theirs.
+        assert!(text("(•̀ᴗ•́)").contains("•\u{300}"));
+        assert_eq!(text("`(・ω・)`"), "(・ω・)");
+        let rich = Rich::parse("(・ω・) **bold** ~~gone~~");
+        let span = &rich.spans[0];
+        assert_eq!(&rich.text[span.start as usize..span.end as usize], "bold");
+        let (start, end) = rich.strikes[0];
+        assert_eq!(&rich.text[start..end], "gone");
     }
 
     #[test]
