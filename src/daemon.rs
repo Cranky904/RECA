@@ -833,7 +833,7 @@ impl Daemon {
             }
             ipc::Command::Quit => return true,
             ipc::Command::Ask(text) => {
-                self.request(text);
+                self.request(context::compose(&text, Some(&context::time_only())));
                 self.render();
             }
         }

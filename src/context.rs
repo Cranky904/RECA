@@ -78,7 +78,7 @@ impl Watcher {
             .filter(|age| !max_age.is_zero() && *age <= max_age);
         let now = clock();
         if !settings.window && selection_age.is_none() {
-            return Some(block(&now, None, None));
+            return Some(time_only());
         }
 
         let window = tokio::task::spawn_blocking(|| windows::find("active").ok())
@@ -120,6 +120,11 @@ impl Watcher {
 /// "in ten minutes" or "tonight" (Claude Code only tells it the date).
 pub fn clock() -> String {
     chrono::Local::now().format("%a %Y-%m-%d %H:%M").to_string()
+}
+
+/// The context of a request that wasn't spoken (`reca ask`, a panel).
+pub fn time_only() -> String {
+    block(&clock(), None, None)
 }
 
 /// Formats the context block that follows the transcript.

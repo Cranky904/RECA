@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.77 — 2026-12-23
+
+### Changed
+
+- Requests from `reca ask` and panel buttons, and events RECA reacts to, carry the time, as spoken ones do. "In ten minutes" needs no extra step or guess there either.
+
 ## 2.9.76 — 2026-12-23
 
 ### Added

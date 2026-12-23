@@ -1094,6 +1094,11 @@ impl Engine {
             return;
         }
         self.recent.push_back(now);
+        // Time triggers tell the time themselves.
+        let detail = match &trigger.when {
+            When::Time { .. } => detail,
+            _ => format!("{detail} (it is now {})", context::clock()),
+        };
         let message = format!(
             "[Intuition] Your trigger \"{}\" ({}) fired: {detail}.\nInstructions you left yourself: {}\n(This is an automatic event, not the user speaking. Follow the instructions. Reply only if the user should see something; otherwise reply [silent].)",
             trigger.name, trigger.id, trigger.prompt
@@ -2107,6 +2112,7 @@ mod tests {
         engine.poll_files();
         let message = messages.try_recv().unwrap().message;
         assert!(message.contains("10.txt was created; ") && message.contains("19.txt"));
+        assert!(message.contains(" (it is now ") && message.contains(")."));
         assert!(!message.contains("20.txt") && message.contains("and 15 more"));
         assert!(messages.try_recv().is_err());
         assert_eq!((engine.recent.len(), engine.triggers[0].fire_count), (1, 1));
@@ -2118,7 +2124,7 @@ mod tests {
                 .try_recv()
                 .unwrap()
                 .message
-                .contains("late.txt was created.")
+                .contains("late.txt was created ")
         );
         std::fs::remove_dir_all(folder).unwrap();
         let _ = std::fs::remove_file(&engine.path);
@@ -2145,16 +2151,16 @@ mod tests {
             assert_eq!(fired(&mut engine), None, "{name}");
         }
         std::fs::rename(at("a.pdf.part"), at("a.pdf")).unwrap();
-        assert!(fired(&mut engine).unwrap().contains("a.pdf was created."));
+        assert!(fired(&mut engine).unwrap().contains("a.pdf was created "));
         std::fs::rename(at("Unconfirmed 7.crdownload"), at("b.zip")).unwrap();
-        assert!(fired(&mut engine).unwrap().contains("b.zip was created."));
+        assert!(fired(&mut engine).unwrap().contains("b.zip was created "));
         // A copy that takes a while.
         engine.settled = Duration::from_secs(3);
         let copy = std::fs::File::create(at("c.iso")).unwrap();
         assert_eq!(fired(&mut engine), None);
         copy.set_modified(SystemTime::now() - Duration::from_secs(4))
             .unwrap();
-        assert!(fired(&mut engine).unwrap().contains("c.iso was created."));
+        assert!(fired(&mut engine).unwrap().contains("c.iso was created "));
         assert_eq!(fired(&mut engine), None);
         std::fs::remove_dir_all(folder).unwrap();
         let _ = std::fs::remove_file(&engine.path);
@@ -2219,7 +2225,7 @@ mod tests {
             }
             engine.poll_files();
             let message = messages.try_recv().unwrap().message;
-            assert!(message.contains(&format!("{} was {word}.", folder.display())));
+            assert!(message.contains(&format!("{} was {word} ", folder.display())));
             let _ = std::fs::remove_file(&engine.path);
         }
 
@@ -2257,7 +2263,7 @@ mod tests {
         std::fs::write(folder.join("old.txt"), "changed").unwrap();
         engine.poll_files();
         let message = messages.try_recv().unwrap().message;
-        assert!(message.contains("new.txt was created.") && !message.contains("old.txt"));
+        assert!(message.contains("new.txt was created ") && !message.contains("old.txt"));
         // Names only: nothing here waits for contents.
         assert!(
             engine
@@ -2275,7 +2281,7 @@ mod tests {
         std::fs::remove_file(folder.join("new.txt")).unwrap();
         engine.poll_files();
         let message = messages.try_recv().unwrap().message;
-        assert!(message.contains("old.txt was modified.") && !message.contains("new.txt"));
+        assert!(message.contains("old.txt was modified ") && !message.contains("new.txt"));
         engine.poll_files();
         assert!(messages.try_recv().is_err());
         std::fs::remove_dir_all(folder).unwrap();
