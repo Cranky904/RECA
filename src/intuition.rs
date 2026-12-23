@@ -11,7 +11,7 @@
 use crate::{
     config::{self, expand_home},
     input::hyprland_request,
-    screenshot, windows,
+    media, screenshot, windows,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Datelike, Local, NaiveDateTime, NaiveTime, TimeZone, Weekday};
@@ -30,6 +30,7 @@ use tokio::{
 };
 
 const MIN_EVERY_MINUTES: u64 = 5;
+const MAX_EVERY_MINUTES: u64 = 366 * 24 * 60;
 const MAX_TRIGGERS: usize = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,6 +196,16 @@ pub enum Observed {
 }
 
 impl Observed {
+    /// Whether RECA did this itself. A trigger that notifies or opens a panel
+    /// would otherwise set itself (or others) off again.
+    fn is_ours(&self) -> bool {
+        match self {
+            Self::Window { class, .. } => class == "reca-panel",
+            Self::Notification { app, .. } => app == media::NOTIFIER,
+            _ => false,
+        }
+    }
+
     fn describe(&self) -> String {
         match self {
             Self::Window {
@@ -329,7 +340,7 @@ impl Trigger {
             ) => {
                 matches(contains, line)
                     && (!failed_only || *status != 0)
-                    && min_duration_seconds.is_none_or(|min| *duration_ms >= min * 1000)
+                    && min_duration_seconds.is_none_or(|min| *duration_ms / 1000 >= min)
             }
             (When::File { .. }, Observed::File { trigger, .. })
             | (When::Screen { .. }, Observed::Screen { trigger, .. }) => trigger == &self.id,
@@ -525,8 +536,8 @@ fn next_time(when: &When, after: DateTime<Local>, anchor: i64) -> Result<Option<
         return Ok(Some(parse_local(at)?.timestamp()));
     }
     if let Some(minutes) = every_minutes {
-        if *minutes < MIN_EVERY_MINUTES {
-            bail!("every_minutes must be at least {MIN_EVERY_MINUTES}");
+        if !(MIN_EVERY_MINUTES..=MAX_EVERY_MINUTES).contains(minutes) {
+            bail!("every_minutes must be between {MIN_EVERY_MINUTES} and {MAX_EVERY_MINUTES}");
         }
         let step = (*minutes * 60) as i64;
         let elapsed = (after.timestamp() - anchor).max(0);
@@ -556,7 +567,8 @@ fn next_time(when: &When, after: DateTime<Local>, anchor: i64) -> Result<Option<
 enum Request {
     Manage(Value, oneshot::Sender<Result<Value>>),
     Observe(Observed),
-    Frame(String, Result<Frame>),
+    /// What the trigger's area (as it was set then) looks like.
+    Frame(String, String, Result<Frame>),
 }
 
 /// A tiny grayscale picture of a watched screen area.
@@ -603,7 +615,7 @@ impl Intuition {
             recent: VecDeque::new(),
             processes: None,
             files: HashMap::new(),
-            notifications: None,
+            notifications: NotificationWatch::default(),
             screens: HashMap::new(),
         };
         tokio::spawn(engine.run(receiver));
@@ -629,7 +641,7 @@ struct Engine {
     recent: VecDeque<i64>,
     processes: Option<HashMap<u32, String>>,
     files: HashMap<String, HashMap<PathBuf, (SystemTime, u64)>>,
-    notifications: Option<Child>,
+    notifications: NotificationWatch,
     screens: HashMap<String, ScreenWatch>,
 }
 
@@ -647,7 +659,7 @@ impl Engine {
                         let _ = reply.send(result);
                     }
                     Some(Request::Observe(observed)) => self.observe(observed),
-                    Some(Request::Frame(id, frame)) => self.screen_frame(id, frame),
+                    Some(Request::Frame(id, region, frame)) => self.screen_frame(id, &region, frame),
                     None => break,
                 },
                 _ = tick.tick() => {
@@ -841,6 +853,9 @@ impl Engine {
     }
 
     fn observe(&mut self, observed: Observed) {
+        if observed.is_ours() {
+            return;
+        }
         let ids: Vec<String> = self
             .triggers
             .iter()
@@ -1029,33 +1044,37 @@ impl Engine {
             let requests = self.requests.clone();
             tokio::spawn(async move {
                 let frame = capture_frame(&region).await;
-                let _ = requests.send(Request::Frame(id, frame));
+                let _ = requests.send(Request::Frame(id, region, frame));
             });
         }
     }
 
-    fn screen_frame(&mut self, id: String, frame: Result<Frame>) {
-        let Some((event, threshold, still)) =
-            self.triggers
-                .iter()
-                .find(|t| t.id == id)
-                .and_then(|t| match &t.when {
-                    When::Screen {
-                        event,
-                        threshold_percent,
-                        still_seconds,
-                        ..
-                    } => Some((
-                        *event,
-                        threshold_percent.unwrap_or(DEFAULT_SCREEN_THRESHOLD),
-                        still_seconds.unwrap_or(DEFAULT_STILL_SECONDS),
-                    )),
-                    _ => None,
-                })
+    fn screen_frame(&mut self, id: String, region: &str, frame: Result<Frame>) {
+        let Some((current, event, threshold, still)) = self
+            .triggers
+            .iter()
+            .find(|t| t.id == id)
+            .and_then(|t| match &t.when {
+                When::Screen {
+                    region,
+                    event,
+                    threshold_percent,
+                    still_seconds,
+                } => Some((
+                    region.clone(),
+                    *event,
+                    threshold_percent.unwrap_or(DEFAULT_SCREEN_THRESHOLD),
+                    still_seconds.unwrap_or(DEFAULT_STILL_SECONDS),
+                )),
+                _ => None,
+            })
         else {
             self.screens.remove(&id);
             return;
         };
+        if current != region {
+            return; // Taken before the trigger was set to watch another area.
+        }
         let watch = self.screens.entry(id.clone()).or_default();
         watch.capturing = false;
         let frame = match frame {
@@ -1117,18 +1136,53 @@ impl Engine {
             .triggers
             .iter()
             .any(|t| matches!(t.when, When::Notification { .. }));
-        if let Some(child) = self.notifications.as_mut()
-            && child.try_wait().ok().flatten().is_some()
-        {
-            self.notifications = None; // It exited; restart below if still wanted.
+        let requests = &self.requests;
+        self.notifications
+            .update(wanted, || watch_notifications(requests.clone()));
+    }
+}
+
+/// Keeps dbus-monitor running while it's wanted. When it can't run, it's
+/// tried again less and less often.
+#[derive(Default)]
+struct NotificationWatch {
+    child: Option<Child>,
+    failures: u32,
+    started: Option<Instant>,
+}
+
+impl NotificationWatch {
+    fn update(&mut self, wanted: bool, start: impl FnOnce() -> Result<Child>) {
+        if !wanted {
+            *self = Self::default(); // kill_on_drop
+            return;
         }
-        match (wanted, self.notifications.is_some()) {
-            (true, false) => match watch_notifications(self.requests.clone()) {
-                Ok(child) => self.notifications = Some(child),
-                Err(error) => eprintln!("reca: can't watch notifications: {error:#}"),
-            },
-            (false, true) => self.notifications = None, // kill_on_drop
-            _ => {}
+        let running_for = self.started.map(|started| started.elapsed());
+        if let Some(child) = self.child.as_mut() {
+            if child.try_wait().ok().flatten().is_none() {
+                return;
+            }
+            self.child = None;
+            if running_for.is_some_and(|time| time > Duration::from_secs(60)) {
+                self.failures = 0;
+            }
+            self.failed("dbus-monitor stopped");
+        }
+        let pause = Duration::from_secs((1 << self.failures.min(9)) - 1);
+        if running_for.is_some_and(|time| time < pause) {
+            return;
+        }
+        self.started = Some(Instant::now());
+        match start() {
+            Ok(child) => self.child = Some(child),
+            Err(error) => self.failed(&format!("{error:#}")),
+        }
+    }
+
+    fn failed(&mut self, reason: &str) {
+        self.failures += 1;
+        if self.failures == 1 {
+            eprintln!("reca: can't watch notifications: {reason}; trying again");
         }
     }
 }
@@ -1274,10 +1328,11 @@ fn parse_ppm(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>)> {
     Ok((width, height, gray))
 }
 
-/// The share of pixels (percent) that clearly differ between two frames of
-/// the same size.
+/// The share of pixels (percent) that clearly differ between two frames.
+/// `None` when they show different things: another size, or the monitor the
+/// user moved on to.
 fn difference(a: &Frame, b: &Frame) -> Option<f64> {
-    if a.width != b.width || a.height != b.height || a.gray.is_empty() {
+    if (a.width, a.height, &a.label) != (b.width, b.height, &b.label) || a.gray.is_empty() {
         return None;
     }
     let changed = a
@@ -1639,7 +1694,7 @@ mod tests {
             recent: VecDeque::new(),
             processes: None,
             files: HashMap::new(),
-            notifications: None,
+            notifications: NotificationWatch::default(),
             screens: HashMap::new(),
         };
         let mut count = || std::iter::from_fn(|| messages.try_recv().ok()).count();
@@ -1658,6 +1713,51 @@ mod tests {
         engine.fire("t1", "too soon".into());
         assert_eq!(count(), 0);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn recas_own_doings_fire_nothing() {
+        let notification = |app: &str| Observed::Notification {
+            app: app.into(),
+            summary: "Tea".into(),
+            body: String::new(),
+        };
+        let window = |class: &str| Observed::Window {
+            event: WindowEvent::Open,
+            class: class.into(),
+            title: String::new(),
+        };
+        assert!(notification(media::NOTIFIER).is_ours() && window("reca-panel").is_ours());
+        assert!(!notification("vesktop").is_ours() && !window("firefox").is_ours());
+    }
+
+    #[tokio::test]
+    async fn a_missing_dbus_monitor_isnt_tried_every_second() {
+        let mut watch = NotificationWatch::default();
+        let tries = std::cell::Cell::new(0);
+        let start = || {
+            tries.set(tries.get() + 1);
+            bail!("not there")
+        };
+        for _ in 0..5 {
+            watch.update(true, start);
+        }
+        assert_eq!(tries.get(), 1);
+        // Later the pauses grow, up to a few minutes.
+        watch.started = Instant::now().checked_sub(Duration::from_secs(2));
+        watch.update(true, start);
+        watch.started = Instant::now().checked_sub(Duration::from_secs(2));
+        watch.update(true, start);
+        assert_eq!((tries.get(), watch.failures), (2, 2));
+        // One that runs is left alone, and stopped when nobody needs it.
+        watch.started = None;
+        watch.update(true, || {
+            Ok(Command::new("sleep").arg("5").kill_on_drop(true).spawn()?)
+        });
+        watch.update(true, start);
+        assert_eq!(tries.get(), 2);
+        watch.update(false, start);
+        assert!(watch.child.is_none() && watch.failures == 0);
     }
 
     #[test]
@@ -1880,6 +1980,11 @@ mod tests {
             difference(&frame(vec![0; 4]), &frame(vec![10; 4])),
             Some(0.0)
         );
+        let elsewhere = Frame {
+            label: "monitor DP-4".into(),
+            ..frame(vec![200; 4])
+        };
+        assert_eq!(difference(&frame(vec![0; 4]), &elsewhere), None);
         assert!(parse_ppm(b"P3\n1 1\n255\n").is_err());
     }
 

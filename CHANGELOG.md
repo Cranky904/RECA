@@ -2,6 +2,14 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.12 — 2026-12-23
+
+### Fixed
+
+- Triggers no longer react to RECA itself. A notification trigger that shows a notification, or a window trigger that opens a panel, could set itself off over and over until the hourly cap.
+- Screen triggers don't mistake moving to another monitor, or being set to watch another area, for a change on the screen.
+- When desktop notifications can't be watched, RECA tries again less and less often instead of every second.
+
 ## 2.9.11 — 2026-12-23
 
 ### Fixed

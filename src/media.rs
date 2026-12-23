@@ -293,6 +293,9 @@ pub async fn volume(arguments: &Value) -> Result<String> {
     ))
 }
 
+/// The name RECA's own notifications carry.
+pub const NOTIFIER: &str = "RECA";
+
 /// Shows a desktop notification; returns its id.
 pub async fn notify(arguments: &Value) -> Result<String> {
     let title = arguments["title"]
@@ -322,7 +325,7 @@ pub async fn notify(arguments: &Value) -> Result<String> {
             "org.freedesktop.Notifications",
             "Notify",
             "susssasa{sv}i",
-            "RECA",
+            NOTIFIER,
             "0",
             icon,
             title,
