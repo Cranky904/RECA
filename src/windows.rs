@@ -271,20 +271,11 @@ pub fn list() -> Result<String> {
     Ok(lines.join("\n"))
 }
 
-/// `active`, `address:0x…`, `class:…`, `title:…`, or text matching either
-/// (case-insensitive substrings).
-pub fn find(selector: &str) -> Result<Value> {
-    let selector = selector.trim();
-    if selector.is_empty() || selector == "active" {
-        let window = json("j/activewindow")?;
-        if text(&window["address"]).is_empty() {
-            bail!("no window is focused");
-        }
-        return Ok(window);
-    }
+/// The windows `selector` stands for, as in [`find`].
+fn matching(selector: &str) -> Result<Vec<Value>> {
     let clients = clients()?;
     let lower = selector.to_lowercase();
-    let matches: Vec<Value> = if let Some(address) = selector.strip_prefix("address:") {
+    Ok(if let Some(address) = selector.strip_prefix("address:") {
         let address = address.trim().trim_start_matches("0x");
         clients
             .into_iter()
@@ -314,7 +305,26 @@ pub fn find(selector: &str) -> Result<Value> {
                     || text(&client["title"]).to_lowercase().contains(&lower)
             })
             .collect()
-    };
+    })
+}
+
+/// Whether `selector` stands for any window at all.
+pub fn any_matches(selector: &str) -> Result<bool> {
+    Ok(!matching(selector.trim())?.is_empty())
+}
+
+/// `active`, `address:0x…`, `class:…`, `title:…`, or text matching either
+/// (case-insensitive substrings).
+pub fn find(selector: &str) -> Result<Value> {
+    let selector = selector.trim();
+    if selector.is_empty() || selector == "active" {
+        let window = json("j/activewindow")?;
+        if text(&window["address"]).is_empty() {
+            bail!("no window is focused");
+        }
+        return Ok(window);
+    }
+    let matches = matching(selector)?;
     match matches.len() {
         0 => bail!("no window matches {selector:?}; list windows to see them"),
         1 => Ok(matches.into_iter().next().unwrap_or_default()),

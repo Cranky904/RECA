@@ -255,6 +255,8 @@ pub enum Observed {
         percent: f64,
         still_seconds: u64,
     },
+    /// The window a trigger watches is gone.
+    WindowGone { trigger: String, region: String },
 }
 
 impl Observed {
@@ -317,6 +319,9 @@ impl Observed {
                 "notification from {app}: {:?} {:?}",
                 clip(summary, 200),
                 clip(body, 600)
+            ),
+            Self::WindowGone { region, .. } => format!(
+                "the window being watched ({region}) is gone: it closed, or its title is another one now"
             ),
             Self::Screen {
                 event: ScreenEvent::Change,
@@ -432,7 +437,10 @@ impl Trigger {
                     && min_duration_seconds.is_none_or(|min| *duration_ms / 1000 >= min)
             }
             (When::File { .. }, Observed::File { trigger, .. })
-            | (When::Screen { .. }, Observed::Screen { trigger, .. }) => trigger == &self.id,
+            | (
+                When::Screen { .. },
+                Observed::Screen { trigger, .. } | Observed::WindowGone { trigger, .. },
+            ) => trigger == &self.id,
             (
                 When::Notification { app, text },
                 Observed::Notification {
@@ -1260,6 +1268,17 @@ impl Engine {
             }
             Err(error) => {
                 let message = format!("{error:#}");
+                // Programs close their windows when they're done. That's news
+                // once, until the window has been there again.
+                if message == WINDOW_GONE && watch.frame.take().is_some() {
+                    watch.changed = None;
+                    let region = region.to_owned();
+                    self.observe(Observed::WindowGone {
+                        trigger: id,
+                        region,
+                    });
+                    return;
+                }
                 if watch.last_error.as_deref() != Some(message.as_str()) {
                     eprintln!("reca: screen trigger {id}: {message}");
                     watch.last_error = Some(message);
@@ -1364,6 +1383,8 @@ impl NotificationWatch {
     }
 }
 
+const WINDOW_GONE: &str = "there is no such window";
+
 /// Where a screen trigger looks: (x, y, width, height) in desktop pixels
 /// and a label, resolved fresh each time because windows move.
 #[derive(Debug, Clone, PartialEq)]
@@ -1415,7 +1436,13 @@ async fn capture_frame(region: &str) -> Result<Frame> {
             )
         }
         ScreenRegion::Window(selector) => {
-            let client = windows::find(&selector)?;
+            let client = match windows::find(&selector) {
+                Ok(client) => client,
+                Err(error) => {
+                    let gone = selector != "active" && !windows::any_matches(&selector)?;
+                    return Err(if gone { anyhow!(WINDOW_GONE) } else { error });
+                }
+            };
             windows::ensure_on_screen(&client)?;
             let at = |i: usize| client["at"][i].as_i64().unwrap_or(0);
             let size = |i: usize| client["size"][i].as_f64().unwrap_or(0.0).max(1.0);
@@ -2846,6 +2873,39 @@ mod tests {
         };
         assert_eq!(difference(&frame(vec![0; 4]), &elsewhere), None);
         assert!(parse_ppm(b"P3\n1 1\n255\n").is_err());
+    }
+
+    #[test]
+    fn a_watched_window_that_closes_is_news() {
+        for event in [ScreenEvent::Still, ScreenEvent::Change] {
+            let mut watch = trigger(When::Screen {
+                region: "window:installer".into(),
+                event,
+                threshold_percent: None,
+                still_seconds: None,
+            });
+            watch.cooldown_seconds = 0;
+            let (mut engine, mut messages) = engine(vec![watch]);
+            let mut seen = |engine: &mut Engine, frame: Result<Frame>| {
+                engine.screen_frame("t1".into(), "window:installer", frame);
+                messages.try_recv().ok().map(|fired| fired.message)
+            };
+            let frame = || Frame {
+                width: 1,
+                height: 1,
+                gray: vec![0],
+                label: "window installer".into(),
+            };
+            let gone = || Err(anyhow!(WINDOW_GONE));
+            // It isn't there yet, then on another workspace, then closed.
+            assert_eq!(seen(&mut engine, gone()), None);
+            assert_eq!(seen(&mut engine, Ok(frame())), None);
+            assert_eq!(seen(&mut engine, Err(anyhow!("not on screen"))), None);
+            let message = seen(&mut engine, gone()).unwrap();
+            assert!(message.contains("(window:installer) is gone"), "{message}");
+            assert_eq!(seen(&mut engine, gone()), None);
+            let _ = std::fs::remove_file(&engine.path);
+        }
     }
 
     #[test]
