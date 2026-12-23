@@ -348,7 +348,7 @@ fn tools() -> Value {
         },
         {
             "name": "panel",
-            "description": "Open or update a floating panel: a window on the user's desktop that shows your HTML (Chromium, so CSS, SVG, canvas and scripts work). Several can be open at once; they always float and don't take focus. An HTML fragment gets RECA's frosted dark style (buttons, .primary, .card, .row, inputs) and its window shrinks to the content's height; a full document keeps its own style and exact size. The panel already is a padded, rounded glass card, so don't wrap everything in another card, border, background or outer padding; use .card only to group parts of a panel. Local images: <img src=\"file:///home/…\">. Draw over images with an absolutely positioned <svg> (arrows, circles, labels). Buttons: data-action=\"name\" runs one of the actions you declare ({run: shell command} | {ask: text sent to you as a request} | {listen: true} starts recording the user's voice | {close: true} | {reply: value}); data-reply=\"value\" answers you; <form> submits its fields as an answer; scripts can call reca.action(name), reca.reply(value), reca.close(). With wait_seconds the call waits for that answer (an ask-the-user dialog); answers arriving later reach you as a new message. Pass an existing id to replace its content, resize, move, pin or change actions; omitted fields keep their values.",
+            "description": "Open or update a floating panel: a window on the user's desktop that shows your HTML (Chromium, so CSS, SVG, canvas and scripts work). Several can be open at once; they always float and don't take focus. An HTML fragment gets RECA's frosted dark style (buttons, .primary, .card, .row, inputs) and its window shrinks to the content's height; a full document keeps its own style and exact size. The panel already is a padded, rounded glass card, so don't wrap everything in another card, border, background or outer padding; use .card only to group parts of a panel. Local images: <img src=\"file:///home/…\">. Draw over images with an absolutely positioned <svg> (arrows, circles, labels). Buttons: data-action=\"name\" runs one of the actions you declare ({run: shell command} | {ask: text sent to you as a request} | {listen: true} starts recording the user's voice | {close: true} | {reply: value}); data-reply=\"value\" answers you; <form> submits its fields and the clicked button as an answer; scripts can call reca.action(name), reca.reply(value), reca.close(). With wait_seconds the call waits for that answer (an ask-the-user dialog); answers arriving later reach you as a new message. Pass an existing id to replace its content, resize, move, pin or change actions; omitted fields keep their values.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -821,6 +821,10 @@ async fn play_music(arguments: &Value) -> Result<Value> {
 
 async fn panel_tool(arguments: &Value) -> Result<Value> {
     let result = desktop_tool("panel_show", arguments).await?;
+    Ok(text(panel_message(&result)))
+}
+
+fn panel_message(result: &Value) -> String {
     let id = result["id"].as_str().unwrap_or_default();
     let mut message = format!(
         "Panel {id:?} {} ({}x{}, {}{}).",
@@ -841,17 +845,18 @@ async fn panel_tool(arguments: &Value) -> Result<Value> {
             ""
         }
     );
-    if !result["answer"].is_null() {
-        if result["answer"]["closed"] == true {
+    // `reca.reply()` without a value is an answer, too.
+    if let Some(answer) = result.get("answer") {
+        if answer["closed"] == true {
             message.push_str(" The user closed it without answering.");
         } else {
-            message.push_str(&format!(" The user answered: {}", result["answer"]));
+            message.push_str(&format!(" The user answered: {answer}"));
         }
     } else if result["timed_out"] == true {
         message
             .push_str(" No answer yet (it stays open; a later answer reaches you as a message).");
     }
-    Ok(text(message))
+    message
 }
 
 async fn desktop_status() -> Result<String> {
@@ -1170,6 +1175,30 @@ mod tests {
         assert!(!call("panel", json!(0)));
         assert!(!call("panel", Value::Null));
         assert!(!call("key", json!(60)));
+    }
+
+    #[test]
+    fn panels_tell_what_was_answered() {
+        let said = |outcome: Value| {
+            let mut result = json!({"id": "p1", "opened": true, "size": [300, 200],
+                "position": "top_right", "pinned": false});
+            for (key, value) in outcome.as_object().unwrap() {
+                result[key] = value.clone();
+            }
+            let message = panel_message(&result);
+            let start = "Panel \"p1\" is open (300x200, top right).";
+            message.strip_prefix(start).unwrap().trim().to_owned()
+        };
+        assert_eq!(said(json!({})), "");
+        assert_eq!(said(json!({"answer": null})), "The user answered: null");
+        let form = json!({"answer": {"button": "Delete", "top": ["ham", "corn"]}});
+        assert_eq!(
+            said(form),
+            r#"The user answered: {"button":"Delete","top":["ham","corn"]}"#
+        );
+        let closed = said(json!({"answer": {"closed": true}}));
+        assert_eq!(closed, "The user closed it without answering.");
+        assert!(said(json!({"timed_out": true})).starts_with("No answer yet"));
     }
 
     #[test]

@@ -2,6 +2,12 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.68 — 2026-12-23
+
+### Fixed
+
+- When you answer in a panel's form, RECA learns which button you clicked and every box you ticked. A form with "Save" and "Delete" looked the same either way, and of several ticked boxes only the last one arrived.
+
 ## 2.9.67 — 2026-12-23
 
 ### Fixed

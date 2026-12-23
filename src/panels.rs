@@ -949,7 +949,8 @@ input, textarea, select { font: inherit; color: var(--ink); background: rgba(0,0
 </style>"#;
 
 /// `window.reca` for the page: buttons with data-action / data-reply /
-/// data-close work without any script, and forms submit as answers.
+/// data-close work without any script, and forms submit as answers, with the
+/// button that was clicked.
 const BRIDGE: &str = r#"<script>
 (() => {
   const send = (message) => console.log("\u0001reca " + JSON.stringify(message));
@@ -974,7 +975,19 @@ const BRIDGE: &str = r#"<script>
   });
   document.addEventListener("submit", (event) => {
     event.preventDefault();
-    reca.reply(Object.fromEntries(new FormData(event.target)));
+    const form = event.target, clicked = event.submitter;
+    const data = new FormData(form, clicked);
+    const answer = {};
+    for (const name of new Set(data.keys())) {
+      // Several ticked boxes may share a name.
+      const values = data.getAll(name).map((v) => v instanceof File ? v.name : v);
+      answer[name] = values.length > 1 ? values : values[0];
+    }
+    // Which of several buttons it was matters, also when they have no name.
+    const buttons = [...form.elements].filter((el) => el.type === "submit");
+    if (clicked && !clicked.name && buttons.length > 1)
+      answer.button = clicked.value || clicked.textContent.trim();
+    reca.reply(answer);
   });
 })();
 </script>"#;
