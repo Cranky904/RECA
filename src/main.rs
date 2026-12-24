@@ -20,6 +20,7 @@ mod mcp;
 mod media;
 mod panels;
 mod popup;
+mod quick;
 mod screenshot;
 mod sound;
 mod transcribe;

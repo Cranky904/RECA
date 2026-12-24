@@ -14,6 +14,12 @@ pub const STRETCH_TEXT_W: f32 = 500.0;
 /// Replies taller than this (four lines) keep the usual width.
 const STRETCH_MAX_H: f32 = 90.0;
 pub const MAX_TEXT_H: f32 = 256.0;
+/// The spark's circle.
+pub const SPARK_W: f32 = 64.0;
+/// What RECA heard is one line at most this wide; the rest fades out.
+pub const MAX_HEARD_W: f32 = 400.0;
+/// Room to its right.
+const HEARD_PAD: f32 = 26.0;
 pub const WAVEFORM_BARS: usize = 19;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -291,6 +297,15 @@ pub struct PopupState {
     /// How well the bubble has fitted the reply so far. Words on show don't
     /// fade again when it has to grow for more.
     fitted: f32,
+    /// What RECA heard, next to the spark; kept while it fades out.
+    pub heard: String,
+    /// Counts what was heard, so each is measured.
+    pub heard_generation: u64,
+    /// How wide that is, once laid out.
+    heard_w: f32,
+    /// How visible it is; the spark moves over to make room for it.
+    pub heard_opacity: f32,
+    hearing: bool,
     pub hands_free: bool,
     /// The hands-free edge, eased in and out (0–1).
     pub hands_free_edge: f32,
@@ -360,6 +375,11 @@ impl PopupState {
             growing: false,
             reply_generation: 0,
             fitted: 0.0,
+            heard: String::new(),
+            heard_generation: 0,
+            heard_w: 0.0,
+            heard_opacity: 0.0,
+            hearing: false,
             hands_free: false,
             hands_free_edge: 0.0,
             hovered: false,
@@ -423,6 +443,12 @@ impl PopupState {
                     && !self.text.is_empty()
                     && text.starts_with(&self.text);
                 self.mode = mode;
+                self.hearing = mode == Mode::Working && !text.is_empty();
+                if self.hearing && self.heard != text {
+                    self.heard = text.clone();
+                    self.heard_generation = self.heard_generation.wrapping_add(1);
+                    self.heard_w = 0.0;
+                }
                 if more {
                     self.more = Some(Rich::parse(&text));
                     self.growing = true;
@@ -609,6 +635,30 @@ impl PopupState {
         changed
     }
 
+    /// Whether what RECA heard is on show and its size is known.
+    fn shows_heard(&self) -> bool {
+        self.hearing && self.heard_w > 0.0
+    }
+
+    pub fn sync_measured_heard(&mut self, w: f32) {
+        // A hair of slack, so that the last letter isn't faded out.
+        let w = (w + 1.0).min(MAX_HEARD_W);
+        if w > 1.0 && (w - self.heard_w).abs() > 0.5 {
+            self.heard_w = w;
+            self.animating = true;
+        }
+    }
+
+    pub fn heard_width(&self) -> f32 {
+        self.heard_w
+    }
+
+    /// Where the spark's circle starts in the pill: in its middle, or at its
+    /// left end next to what RECA heard.
+    pub fn spark_x(&self) -> f32 {
+        ((self.pill_w - SPARK_W) * 0.5 * (1.0 - self.heard_opacity)).max(0.0)
+    }
+
     pub fn target_pill(&self) -> (f32, f32, f32) {
         if self.mode.is_speaking() {
             let w = (self.reply_w + 40.0).clamp(80.0, SURFACE_W - 48.0);
@@ -616,8 +666,10 @@ impl PopupState {
             let cap = if self.overflowing { 32.0 } else { 54.0 };
             let r = (h * 0.5).min(cap);
             (w, h, r)
+        } else if self.shows_heard() {
+            (SPARK_W + self.heard_w + HEARD_PAD, 64.0, 32.0)
         } else if self.mode == Mode::Working {
-            (64.0, 64.0, 32.0)
+            (SPARK_W, 64.0, 32.0)
         } else {
             (176.0, 64.0, 32.0)
         }
@@ -752,6 +804,9 @@ impl PopupState {
             );
         }
 
+        // The pill closes over the words when they go.
+        let heard = if self.shows_heard() { 1.0 } else { 0.0 };
+        moving |= step_exp(&mut self.heard_opacity, heard, 0.09, dt);
         moving |= step_exp(&mut self.smooth_level, self.level, 0.035, dt);
         for i in 0..WAVEFORM_BARS {
             moving |= step_exp(&mut self.smooth_bars[i], self.history[i], 0.03, dt);
@@ -1093,6 +1148,38 @@ mod tests {
         s.apply(piece("Next", true));
         assert!(!s.growing && s.layer_visibility().2 < 0.05);
         assert_eq!(s.reply_generation, generation + 1);
+    }
+
+    #[test]
+    fn what_was_heard_makes_room_next_to_the_spark() {
+        let mut s = PopupState::new("classic".into(), "#3B82F6");
+        s.apply(state(Mode::Working, ""));
+        let t = run(&mut s, 0.0, 1.0);
+        assert_eq!((s.pill_w, s.spark_x()), (64.0, 0.0));
+        s.apply(state(Mode::Working, "Next song."));
+        // Nothing moves before its size is known.
+        assert_eq!(s.target_pill().0, 64.0);
+        s.sync_measured_heard(80.0);
+        let t = run(&mut s, t, 1.0);
+        assert_eq!(s.pill_w, SPARK_W + 81.0 + HEARD_PAD);
+        assert!(s.heard_opacity == 1.0 && s.spark_x() == 0.0);
+        // It never hides the reply's words.
+        assert!(s.text.is_empty());
+        // After a while there's only the spark again, in the middle.
+        s.apply(state(Mode::Working, ""));
+        let t = run(&mut s, t, 0.1);
+        assert_eq!(s.heard, "Next song.");
+        let middle = s.spark_x() + SPARK_W * 0.5;
+        assert!(middle > 32.0 && middle < s.pill_w * 0.5 + 0.1);
+        let t = run(&mut s, t, 1.0);
+        assert_eq!((s.pill_w, s.heard_opacity), (64.0, 0.0));
+        // Long requests are cut.
+        s.apply(state(Mode::Working, "A long story"));
+        s.sync_measured_heard(3000.0);
+        assert!(s.target_pill().0 <= SURFACE_W - 48.0);
+        s.apply(state(Mode::Reply, "Hi"));
+        run(&mut s, t, 1.0);
+        assert_eq!((s.rich.text.as_str(), s.heard_opacity), ("Hi", 0.0));
     }
 
     #[test]

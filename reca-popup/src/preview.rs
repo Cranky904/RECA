@@ -66,6 +66,20 @@ const SCENES: &[Scene] = &[
         let badge = std::env::var("RECA_PREVIEW_BADGE").unwrap_or_else(|_| "web".into());
         s.apply(Incoming::Activity(badge));
     }),
+    ("working-heard", |s| {
+        show(s, Mode::Working, "Move Firefox to workspace 3.", false);
+        s.apply(Incoming::Activity("window".into()));
+    }),
+    ("working-heard-long", |s| {
+        let heard = "Okay, so I have been thinking about the website, and there are a few things";
+        show(s, Mode::Working, heard, false)
+    }),
+    // From listening to the reply, as a spoken request goes.
+    ("request", |s| {
+        show(s, Mode::Listening, "", false);
+        speak(s);
+        REQUEST.store(true, Ordering::Relaxed);
+    }),
     ("reply", |s| {
         show(
             s,
@@ -158,6 +172,20 @@ const SCENES: &[Scene] = &[
     }),
 ];
 
+static REQUEST: AtomicBool = AtomicBool::new(false);
+
+const REQUEST_SCRIPT: &[(f64, fn(&mut PopupState))] = &[
+    (0.4, |s| show(s, Mode::Working, "", false)),
+    (0.42, |s| {
+        show(s, Mode::Working, "How's the weather tomorrow?", false)
+    }),
+    (1.2, |s| {
+        s.apply(Incoming::Activity("web".into()));
+    }),
+    (2.2, |s| show(s, Mode::Working, "", false)),
+    (2.8, |s| show(s, Mode::Reply, "Sunny, up to 12 °C.", false)),
+];
+
 static GROWING: AtomicBool = AtomicBool::new(false);
 const GROWING_REPLY: &str = "Tomorrow will be **sunny** with up to 12 °C, but it rains from \
     six in the evening on. Take an umbrella if you go to the concert.";
@@ -215,9 +243,14 @@ fn poll(s: &mut PopupState, now: f64, tx: &mut Tx) -> bool {
     if GROWING.load(Ordering::Relaxed) {
         grow(s, now);
     }
-    if TOUR.load(Ordering::Relaxed) {
+    let script = if REQUEST.load(Ordering::Relaxed) {
+        REQUEST_SCRIPT
+    } else {
+        TOUR_SCRIPT
+    };
+    if TOUR.load(Ordering::Relaxed) || REQUEST.load(Ordering::Relaxed) {
         let mut step = TOUR_STEP.load(Ordering::Relaxed);
-        while let Some((at, apply)) = TOUR_SCRIPT.get(step)
+        while let Some((at, apply)) = script.get(step)
             && now >= *at
         {
             apply(s);

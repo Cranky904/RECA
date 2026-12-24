@@ -285,6 +285,8 @@ pub struct Popup {
     pub style: String,
     /// `#rrggbb`: the spark, the speaking glow, hands-free edge and badges.
     pub accent: String,
+    /// Shows for a moment what RECA understood.
+    pub show_heard: bool,
 }
 
 impl Default for Popup {
@@ -292,6 +294,7 @@ impl Default for Popup {
         Self {
             style: "classic".into(),
             accent: "#3B82F6".into(),
+            show_heard: true,
         }
     }
 }
@@ -832,6 +835,8 @@ selection_seconds = 120
 style = "classic"
 # The spark, the speaking glow, the hands-free edge and the tool badges.
 accent = "#3B82F6"
+# Show for a moment what RECA heard, while it starts working on it.
+show_heard = true
 
 [discord]
 # Talk to RECA in Discord DMs. Save your bot's token with `reca discord-token`,

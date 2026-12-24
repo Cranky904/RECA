@@ -2,7 +2,7 @@
 
 **Really Efficient Conversational Agent**: a voice-summoned personal computer assistant for Linux (NixOS + Hyprland).
 
-Hold **Right Ctrl** and speak. A small frosted-glass pill listens while you talk. When you let go, it folds into a circle with RECA's twinkling spark while your words are transcribed locally by Whisper and handed to the agent. The agent is **Claude Code** itself, running on your own Claude login. If it has something to say, the answer appears in the same bubble until you click it away.
+Hold **Right Ctrl** and speak. A small frosted-glass pill listens while you talk. Your words are transcribed locally by Whisper, mostly while you still speak. When you let go, RECA's twinkling spark takes over, shows for a moment what it heard, and hands that to the agent. The agent is **Claude Code** itself, running on your own Claude login. If it has something to say, the answer appears in the same bubble, word by word as it's written, and stays until you click it away.
 
 Release notes are in [`CHANGELOG.md`](CHANGELOG.md). RECA 1.x (the terminal chat app and `reca-bs`) is preserved at the `reca-1-tui-final` tag; [`keepsake.md`](keepsake.md) lists what is worth reviving from it.
 
@@ -44,6 +44,8 @@ RECA's first start after a build is slow while Vulkan compiles its shaders; afte
 | Scroll over the bubble | Read the rest of a long reply |
 
 Spoken requests tell the agent which window was focused, and if you highlighted text in the last two minutes, they carry that too. So you can select a paragraph and say "translate this" or "explain this error" without a screenshot. Selections in password managers are never sent, and neither are passwords you copy from one (RECA honours the hint KeePassXC and others put on the clipboard).
+
+A few commands that mean exactly one thing don't need the agent, so they take effect almost at once: "pause", "resume", "next song", "previous song", "mute", "unmute", "mute my mic", "volume up", "volume down" and "volume 40 percent". RECA leaves them to the agent when no player is running, while it works on something, or after it asked you a question.
 
 While RECA works, a small badge on the circle's edge shows which tool it is using: web, shell, files, screenshot, mouse and keyboard, panels, music and so on.
 
@@ -166,6 +168,7 @@ style = "classic"              # classic smoked midnight frost solid graphite ob
                                # liquid clear holo aurora grain starlight tide bubble shimmer
                                # ember retro lava prism fireflies
 accent = "#3B82F6"             # spark, speaking glow, hands-free edge, badges, panel buttons
+show_heard = true              # show for a moment what RECA heard
 ```
 
 Logs go to stderr (or `journalctl --user -u reca -f` for the service), including how long each spoken request took and why. Set `RECA_DEBUG=1` for more timings, Whisper/Vulkan details and per-turn cost.
@@ -189,6 +192,7 @@ nix-shell --run 'RECA_POPUP_PREVIEW=1 RECA_PREVIEW_STYLE=liquid LD_LIBRARY_PATH=
 | `hotkey.rs` | evdev push-to-talk (hold, tap-to-latch, modifier cancel, double tap) |
 | `audio.rs` | Microphone capture (cpal), loudness, resampling |
 | `transcribe.rs` | whisper.cpp (Vulkan), language auto-detection among the configured ones, VAD |
+| `quick.rs` | Exact commands ("next song") that need no agent |
 | `agent.rs` | The Claude Code process, sessions, cancel/resume, idle rotation |
 | `mcp.rs`, `screenshot.rs` | RECA's MCP tools |
 | `computer.rs`, `input.rs`, `cursor.rs` | Computer use: virtual keyboard/pointer, hand-back, blue cursor |

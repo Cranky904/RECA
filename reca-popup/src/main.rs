@@ -19,11 +19,12 @@ use rune::{
     Align, Anim, App, AppSpec, Color, Cursor, Cx, DisplayTarget, El, ElementShader, ExclusiveZone,
     Family, KeyPolicy, NativeDisplayId, OverlayHandle, OverlayInput, OverlayOptions, OverlaySpec,
     RunOptions, ScreenEdge, ScrollPos, ScrollSpec, ShaderSpec, ShaderStatus, ShaderUniforms,
-    TextStyle, Tx, WaylandLayer, WindowSpec, canvas, col, el, row,
+    TextStyle, Tx, WaylandLayer, WindowSpec, canvas, col, el, row, text,
 };
 
 use state::{
-    Incoming, MAX_TEXT_W, Mode, PopupState, STRETCH_TEXT_W, SURFACE_H, SURFACE_W, WAVEFORM_BARS,
+    Incoming, MAX_TEXT_W, Mode, PopupState, SPARK_W, STRETCH_TEXT_W, SURFACE_H, SURFACE_W,
+    WAVEFORM_BARS,
 };
 use styles::{light_rgb, lighter_rgb, mix_rgba, srgb_color};
 
@@ -325,13 +326,41 @@ fn working_content(s: &PopupState, accent: Color, glow_col: Color, visibility: f
 
     row()
         .key("working")
-        .absolute(0.0, 0.0)
-        .size(s.pill_w, s.pill_h)
+        .absolute(s.spark_x(), 0.0)
+        .size(s.pill_w.min(SPARK_W), s.pill_h)
         .center()
         .scale(s.spark_scale)
         .scale_motion(Anim::INSTANT)
         .child(spark)
         .dim(visibility)
+}
+
+/// What RECA heard, so a misunderstanding shows right away.
+fn heard_content(s: &PopupState, ink: Color, visibility: f32) -> El {
+    let words = text(s.heard.clone())
+        .key(format!("heard-text-{}", s.heard_generation))
+        .w(s.heard_width())
+        .truncate_fade()
+        .font(REPLY_FONT)
+        .color(ink.alpha(0.72));
+    // Next to the spark, wherever that is on its way.
+    row()
+        .key("heard")
+        .absolute(s.spark_x() + SPARK_W, 0.0)
+        .size(s.heard_width(), s.pill_h)
+        .center_y()
+        .child(words)
+        .dim(visibility * s.heard_opacity)
+}
+
+fn heard_measure(s: &PopupState) -> El {
+    text(s.heard.clone())
+        .key(format!("heard-measure-{}", s.heard_generation))
+        .absolute(0.0, 0.0)
+        .single_line()
+        .font(REPLY_FONT)
+        .color(Color::TRANSPARENT)
+        .on_layout(|st: &mut PopupState, rect| st.sync_measured_heard(rect[2]))
 }
 
 fn reply_content(s: &PopupState, ink: Color, warning: Color, visibility: f32) -> El {
@@ -433,7 +462,9 @@ fn badge_view(s: &PopupState, pill_x: f32, pill_y: f32) -> Option<El> {
     }
     let glyph_col = srgb_color(light_rgb(s.accent_rgb, 0.2), 1.0);
     let shape = glyphs::badge_shape(&s.badge.drawn, glyph_col)?;
-    let bx = pill_x + s.pill_w * 0.5 + s.pill_w * 0.354 - 12.0;
+    // On the edge of the spark's circle, also when the pill is wider.
+    let circle = s.pill_w + (SPARK_W - s.pill_w) * s.heard_opacity;
+    let bx = pill_x + (s.pill_w - circle) * 0.5 * (1.0 - s.heard_opacity) + circle * 0.854 - 12.0;
     let by = pill_y + s.pill_h * 0.5 + s.pill_h * 0.354 - 12.0;
 
     Some(
@@ -530,6 +561,9 @@ pub fn view(s: &PopupState, cx: &mut Cx<PopupState>) -> El {
     }
     if s.work_opacity > 0.01 {
         pill = pill.child(working_content(s, accent, glow_col, work));
+        if s.heard_opacity > 0.01 {
+            pill = pill.child(heard_content(s, ink, work));
+        }
     }
     if s.reply_opacity > 0.01 {
         pill = pill.child(reply_content(s, ink, warning, reply));
@@ -542,6 +576,9 @@ pub fn view(s: &PopupState, cx: &mut Cx<PopupState>) -> El {
         root = root
             .child(reply_measure(s, false))
             .child(reply_measure(s, true));
+    }
+    if s.mode == Mode::Working && !s.heard.is_empty() {
+        root = root.child(heard_measure(s));
     }
     root = root.child(glass_bg).child(pill.dim(s.glass_opacity));
 

@@ -13,6 +13,7 @@ use crate::{
     intuition::{Fired, Intuition},
     ipc, media,
     popup::{Mode, Popup, View},
+    quick,
     transcribe::{self, Transcriber},
     windows,
 };
@@ -32,6 +33,8 @@ const ERROR_VISIBLE: Duration = Duration::from_secs(8);
 const MAX_UNREAD: usize = 10;
 /// Nobody has seen a message that was on screen for less than this.
 const GLANCE: Duration = Duration::from_millis(400);
+/// How long the popup shows what RECA heard, if the reply takes longer.
+const HEARD_VISIBLE: Duration = Duration::from_millis(2500);
 /// Claude is busy with something else for longer than this, or can't be
 /// reached (Claude Code keeps trying for minutes): RECA itself tells the user
 /// what they wanted to be reminded of.
@@ -55,6 +58,8 @@ struct Draft {
 /// A finished transcription and the context captured when it started.
 struct Heard {
     text: String,
+    /// It was a simple command, which RECA has carried out itself.
+    done: Option<String>,
     context: Option<String>,
     timing: Timing,
 }
@@ -90,7 +95,10 @@ impl Timing {
 
     fn report(&self, replied: Instant) -> String {
         let ms = |from: Instant, to: Instant| to.duration_since(from).as_millis();
-        let signs = [("sign", self.underway), ("words", self.words)]
+        // Usually the words are the first sign.
+        let earlier = |at: &Instant| self.words.is_none_or(|words| *at < words);
+        let sign = self.underway.filter(earlier);
+        let signs = [("sign", sign), ("words", self.words)]
             .into_iter()
             .filter_map(|(what, at)| Some((what, ms(self.transcribed, at?))))
             .map(|(what, after)| format!("first {what} after {after} ms"))
@@ -356,6 +364,12 @@ struct Daemon {
     words: Option<String>,
     /// The chime has announced them.
     chimed: bool,
+    /// What the user just said, while it's shown.
+    heard: Option<(String, Instant)>,
+    /// The last reply asked something, so what's said next may be an answer.
+    asked: bool,
+    /// Simple commands RECA carried out since the agent last heard anything.
+    done: Vec<String>,
     /// Reminders the agent was told about and hasn't answered yet.
     reminders: Vec<Reminder>,
     desktop: Desktop,
@@ -462,6 +476,9 @@ pub async fn run() -> Result<()> {
         bubble: Bubble::default(),
         words: None,
         chimed: false,
+        heard: None,
+        asked: false,
+        done: Vec::new(),
         reminders: Vec::new(),
         desktop,
         discord,
@@ -660,6 +677,9 @@ impl Daemon {
             self.show_error("Speech model missing: run `reca download-models`".into());
             return;
         };
+        // While RECA works on something or has asked something, "pause" may
+        // mean that.
+        let alone = !self.is_busy() && !self.asked;
         let ticket = self.transcribing.started();
         self.render();
         let recorder = self.recorder.clone();
@@ -687,8 +707,23 @@ impl Daemon {
             .await;
             timing.transcribed = Instant::now();
             let context = context.await.ok().flatten();
+            let command = match &result {
+                Ok(text) if alone => quick::parse(text),
+                _ => None,
+            };
+            let done = match command {
+                Some(command) => match command.run().await {
+                    Ok(done) => Some(done),
+                    Err(error) => {
+                        eprintln!("reca: leaving it to the agent: {error:#}");
+                        None
+                    }
+                },
+                None => None,
+            };
             let heard = result.map(|text| Heard {
                 text,
+                done,
                 context,
                 timing,
             });
@@ -702,9 +737,24 @@ impl Daemon {
         }
         match result {
             Ok(heard) if heard.text.trim().is_empty() => {}
+            Ok(Heard {
+                text,
+                done: Some(done),
+                timing,
+                ..
+            }) => {
+                eprintln!("reca: heard: {text}");
+                eprintln!(
+                    "reca: did that without the agent, {} ms after the key was released: {done}",
+                    timing.released.elapsed().as_millis()
+                );
+                self.done.push(text);
+            }
             Ok(heard) => {
                 eprintln!("reca: heard: {}", heard.text);
                 let message = context::compose(&heard.text, heard.context.as_deref());
+                let message = self.with_done(message);
+                self.heard = Some((heard.text, Instant::now()));
                 self.timing = Some(Timing {
                     message: message.clone(),
                     ..heard.timing
@@ -744,7 +794,27 @@ impl Daemon {
         }
     }
 
+    /// Tells the agent what happened without it, or it wouldn't know what
+    /// "undo that" means.
+    fn with_done(&mut self, message: String) -> String {
+        /// Older ones hardly matter any more.
+        const LATEST: usize = 5;
+        let done = std::mem::take(&mut self.done);
+        if done.is_empty() {
+            return message;
+        }
+        let latest: Vec<String> = done[done.len().saturating_sub(LATEST)..]
+            .iter()
+            .map(|said| format!("{said:?}"))
+            .collect();
+        format!(
+            "{message}\nBefore this, the user said, and RECA did it without you: {}.",
+            latest.join(", ")
+        )
+    }
+
     fn request(&mut self, text: String) {
+        self.asked = false;
         self.bubble.clear(Instant::now());
         // Busy right away; the agent confirms shortly.
         self.agent_busy = true;
@@ -776,6 +846,9 @@ impl Daemon {
                 self.set_words(None);
                 self.agent_busy = any;
                 self.working_here = here;
+                if !here {
+                    self.heard = None;
+                }
             }
             agent::Event::Reply(Origin::Discord(user), reply) => {
                 self.discord.replied(user, reply);
@@ -814,6 +887,7 @@ impl Daemon {
             }
             agent::Event::Reply(Origin::Desktop, Some(text)) => {
                 self.reminders.clear();
+                self.asked = text.contains('?');
                 self.chime();
                 // The rest joins the words already on show, until RECA isn't
                 // busy any more and the bubble takes over.
@@ -923,7 +997,10 @@ impl Daemon {
         if self.recording.is_some() {
             self.wake_transcriber();
         }
-        if self.bubble.expire(Instant::now()) {
+        let read = self
+            .heard
+            .take_if(|(_, since)| since.elapsed() >= HEARD_VISIBLE);
+        if self.bubble.expire(Instant::now()) || read.is_some() {
             self.render();
         }
         for text in overdue(&mut self.reminders, Instant::now()) {
@@ -1007,7 +1084,9 @@ impl Daemon {
             }
             ipc::Command::Quit => return true,
             ipc::Command::Ask(text) => {
-                self.request(context::compose(&text, Some(&context::time_only())));
+                let message = context::compose(&text, Some(&context::time_only()));
+                let message = self.with_done(message);
+                self.request(message);
                 self.render();
             }
         }
@@ -1033,8 +1112,13 @@ impl Daemon {
                 ..View::hidden()
             }
         } else if self.is_busy() {
+            let heard = self.heard.as_ref().filter(|_| {
+                // Not while something new is being transcribed.
+                self.config.popup.show_heard && self.transcribing.running == 0
+            });
             View {
                 mode: Mode::Working,
+                text: heard.map(|(text, _)| text.clone()).unwrap_or_default(),
                 ..View::hidden()
             }
         } else if let Some(message) = self.bubble.current() {
@@ -1150,6 +1234,12 @@ mod tests {
             timing
                 .report(after(1500))
                 .ends_with("(first sign after 900 ms, first words after 940 ms)")
+        );
+        timing.underway = Some(after(1490));
+        assert!(
+            timing
+                .report(after(1500))
+                .ends_with("(first words after 940 ms)")
         );
     }
 

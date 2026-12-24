@@ -2,6 +2,13 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.88 — 2026-12-24
+
+### Added
+
+- Commands that mean exactly one thing take effect about 0.2 seconds after you let go, without asking Claude: "pause", "resume", "next song", "previous song", "mute", "unmute", "mute my mic", "volume up", "volume down" and "volume 40 percent". Claude hears about them with your next request. RECA leaves them to Claude when no player is running, while it works on something, or after it asked you a question.
+- The popup shows for a moment what RECA heard, next to the spark, so you notice a misunderstanding right away. `popup.show_heard = false` turns that off.
+
 ## 2.9.87 — 2026-12-24
 
 ### Changed
