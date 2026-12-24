@@ -29,7 +29,7 @@ To use `reca toggle`, `reca triggers` and so on from any terminal, link the buil
 ln -sf "$PWD/target/release/reca" ~/.cargo/bin/reca
 ```
 
-The first transcription after a build is slow while Vulkan compiles its shaders; after that, 10 seconds of speech take about half a second on an RTX 3060.
+RECA's first start after a build is slow while Vulkan compiles its shaders; after that, 10 seconds of speech take about half a second on an RTX 3060.
 
 ## Using it
 

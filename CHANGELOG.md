@@ -2,6 +2,13 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.85 — 2026-12-24
+
+### Changed
+
+- RECA answers another 0.2 to 0.3 seconds sooner. It transcribes what you've said whenever you pause, while you still hold the key. If you say nothing more, the text is ready when you let go. This works for up to 29 seconds of speech; in a loud room, where pauses can't be told apart, RECA transcribes after you let go, as before.
+- The first request after RECA starts is no slower than the others. Whisper prepares for it ahead of time, which takes the graphics driver a second or two.
+
 ## 2.9.84 — 2026-12-24
 
 ### Added

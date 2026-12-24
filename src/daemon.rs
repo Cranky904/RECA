@@ -3,7 +3,7 @@
 
 use crate::{
     agent::{self, Agent, Origin},
-    audio::{Recorder, SAMPLE_RATE},
+    audio::{Pause, Recorder, SAMPLE_RATE},
     computer::Computer,
     config::{self, Config},
     context::{self, Watcher},
@@ -13,7 +13,7 @@ use crate::{
     intuition::{Fired, Intuition},
     ipc, media,
     popup::{Mode, Popup, View},
-    transcribe::Transcriber,
+    transcribe::{self, Transcriber},
     windows,
 };
 use anyhow::{Context, Result};
@@ -25,7 +25,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 const ERROR_VISIBLE: Duration = Duration::from_secs(8);
 /// More covered replies than this are too many to click through.
@@ -42,6 +42,14 @@ struct Recording {
     started: Instant,
     /// What the user was looking at when they started speaking.
     context: tokio::task::JoinHandle<Option<String>>,
+    /// What was said until the latest pause, being transcribed already.
+    draft: Option<Draft>,
+}
+
+struct Draft {
+    /// Which pause.
+    number: u64,
+    text: oneshot::Receiver<Result<String>>,
 }
 
 /// A finished transcription and the context captured when it started.
@@ -56,6 +64,8 @@ struct Heard {
 struct Timing {
     released: Instant,
     recorded: Instant,
+    /// Whisper began before the key was released.
+    ahead: bool,
     transcribed: Instant,
     /// What Claude was told.
     message: String,
@@ -68,6 +78,7 @@ impl Timing {
         Self {
             released,
             recorded: released,
+            ahead: false,
             transcribed: released,
             message: String::new(),
             underway: None,
@@ -81,11 +92,12 @@ impl Timing {
             None => String::new(),
         };
         format!(
-            "answered {} ms after the key was released: recording's end {} ms, Whisper {} ms, \
+            "answered {} ms after the key was released: recording's end {} ms, Whisper {} ms{}, \
              Claude {} ms{first}",
             ms(self.released, replied),
             ms(self.released, self.recorded),
             ms(self.recorded, self.transcribed),
+            if self.ahead { " (begun earlier)" } else { "" },
             ms(self.transcribed, replied),
         )
     }
@@ -338,6 +350,7 @@ struct Daemon {
     discord: Discord,
     context: Watcher,
     levels: mpsc::UnboundedSender<f32>,
+    pauses: mpsc::UnboundedSender<Pause>,
     transcripts: mpsc::UnboundedSender<(u64, Result<Heard>)>,
     shown: View,
 }
@@ -393,6 +406,7 @@ pub async fn run() -> Result<()> {
     ));
 
     let (levels_tx, mut levels) = mpsc::unbounded_channel();
+    let (pauses_tx, mut pauses) = mpsc::unbounded_channel();
     let (transcripts_tx, mut transcripts) = mpsc::unbounded_channel();
     let (ipc_tx, mut ipc_commands) = mpsc::unbounded_channel();
     let (fired_tx, mut fired) = mpsc::unbounded_channel::<Fired>();
@@ -439,6 +453,7 @@ pub async fn run() -> Result<()> {
         discord,
         context,
         levels: levels_tx,
+        pauses: pauses_tx,
         transcripts: transcripts_tx,
         shown: View::hidden(),
     };
@@ -464,6 +479,7 @@ pub async fn run() -> Result<()> {
         tokio::select! {
             Some(action) = actions.recv() => daemon.hotkey_action(action).await,
             Some(level) = levels.recv() => daemon.popup.level(level),
+            Some(pause) = pauses.recv() => daemon.draft(pause),
             Some((ticket, result)) = transcripts.recv() => daemon.transcribed(ticket, result),
             Some(event) = agent_events.recv() => daemon.agent_event(event).await,
             Some(fired) = fired.recv() => daemon.intuition(fired),
@@ -552,6 +568,7 @@ impl Daemon {
             hands_free,
             started: Instant::now(),
             context: tokio::spawn(self.context.clone().capture()),
+            draft: None,
         });
         self.recording_flag.store(true, Ordering::SeqCst);
         self.render();
@@ -562,7 +579,11 @@ impl Daemon {
         self.wake_transcriber();
         if let Err(error) = self
             .recorder
-            .start(&self.config.audio.device, self.levels.clone())
+            .start(
+                &self.config.audio.device,
+                self.levels.clone(),
+                self.pauses.clone(),
+            )
             .await
         {
             self.recording = None;
@@ -575,6 +596,21 @@ impl Daemon {
     fn wake_transcriber(&self) {
         if let Some(transcriber) = &self.transcriber {
             transcriber.wake();
+        }
+    }
+
+    /// The user stopped speaking. Often that's all they have to say, so the
+    /// text can be there by the time they release the key.
+    fn draft(&mut self, pause: Pause) {
+        if let (Some(recording), Some(transcriber)) = (&mut self.recording, &self.transcriber)
+            && pause.audio.len() <= transcribe::LONGEST
+        {
+            // This gives the last one up.
+            recording.draft = None;
+            recording.draft = Some(Draft {
+                number: pause.number,
+                text: transcriber.draft(pause.audio),
+            });
         }
     }
 
@@ -617,15 +653,22 @@ impl Daemon {
         let mut timing = Timing::new(Instant::now());
         let min_samples = (min.as_millis() as usize * SAMPLE_RATE as usize) / 1000;
         let results = self.transcripts.clone();
-        let context = recording.context;
+        let Recording { context, draft, .. } = recording;
         tokio::spawn(async move {
             let result = async {
-                let audio = recorder.stop(tail, min).await?;
+                let recorded = recorder.stop(tail, min).await?;
                 timing.recorded = Instant::now();
-                if audio.len() < min_samples {
+                if recorded.audio.len() < min_samples {
                     return Ok(String::new());
                 }
-                transcriber.transcribe(audio).await
+                let draft = draft.filter(|draft| recorded.pause == Some(draft.number));
+                if let Some(draft) = draft
+                    && let Ok(Ok(text)) = draft.text.await
+                {
+                    timing.ahead = true;
+                    return Ok(text);
+                }
+                transcriber.transcribe(recorded.audio).await
             }
             .await;
             timing.transcribed = Instant::now();
@@ -1039,6 +1082,12 @@ mod tests {
              Whisper 220 ms, Claude 1240 ms"
         );
         timing.underway = Some(after(1160));
+        timing.ahead = true;
+        assert!(
+            timing
+                .report(after(1500))
+                .contains("Whisper 220 ms (begun earlier),")
+        );
         assert!(
             timing
                 .report(after(1500))

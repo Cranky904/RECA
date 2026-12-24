@@ -18,17 +18,35 @@ pub const SAMPLE_RATE: u32 = 16_000;
 const PATIENCE: Duration = Duration::from_secs(4);
 /// Loudness is measured over 1/25 s at a time.
 const WINDOWS_PER_SECOND: u32 = 25;
+/// How often to look whether the user pauses.
+const LOOK: Duration = Duration::from_millis(20);
+
+/// The user stopped speaking, but goes on holding the key.
+pub struct Pause {
+    pub number: u64,
+    /// The recording until here (16 kHz mono).
+    pub audio: Vec<f32>,
+}
+
+pub struct Recorded {
+    /// 16 kHz mono.
+    pub audio: Vec<f32>,
+    /// The number of the pause that lasted until the end, so its audio
+    /// already had everything that was said.
+    pub pause: Option<u64>,
+}
 
 enum Command {
     Start {
         device: String,
         levels: mpsc::UnboundedSender<f32>,
+        pauses: mpsc::UnboundedSender<Pause>,
         reply: oneshot::Sender<Result<()>>,
     },
     Stop {
         tail: Duration,
         least: Duration,
-        reply: oneshot::Sender<Result<Vec<f32>>>,
+        reply: oneshot::Sender<Result<Recorded>>,
     },
     Cancel,
 }
@@ -48,23 +66,30 @@ impl Recorder {
         Ok(Self { commands })
     }
 
-    /// Opens the microphone. `levels` receives loudness (0–1) about 25 times a second.
-    pub async fn start(&self, device: &str, levels: mpsc::UnboundedSender<f32>) -> Result<()> {
+    /// Opens the microphone. `levels` receives loudness (0–1) about 25 times a
+    /// second, `pauses` what was said so far whenever the user stops speaking.
+    pub async fn start(
+        &self,
+        device: &str,
+        levels: mpsc::UnboundedSender<f32>,
+        pauses: mpsc::UnboundedSender<Pause>,
+    ) -> Result<()> {
         let (reply, result) = oneshot::channel();
         self.commands
             .send(Command::Start {
                 device: device.to_owned(),
                 levels,
+                pauses,
                 reply,
             })
             .map_err(|_| anyhow!("the audio thread stopped"))?;
         answer(result, PATIENCE).await
     }
 
-    /// Records for up to `tail` more, closes the microphone and returns 16 kHz
-    /// mono audio. It doesn't wait that long when the user has already
-    /// finished speaking and there's at least `least` of audio.
-    pub async fn stop(&self, tail: Duration, least: Duration) -> Result<Vec<f32>> {
+    /// Records for up to `tail` more and closes the microphone. It doesn't
+    /// wait that long when the user has already finished speaking and there's
+    /// at least `least` of audio.
+    pub async fn stop(&self, tail: Duration, least: Duration) -> Result<Recorded> {
         let (reply, result) = oneshot::channel();
         self.commands
             .send(Command::Stop { tail, least, reply })
@@ -116,25 +141,71 @@ impl Capture {
             .unwrap_or_default();
         is_quiet(&self.windows, unfinished)
     }
+
+    /// Whether nothing was said after the first `windows` windows.
+    fn quiet_since(&self, windows: usize) -> bool {
+        let Some(limit) = quiet_limit(&self.windows) else {
+            return false;
+        };
+        self.is_quiet() && self.windows[windows..].iter().all(|rms| *rms <= limit)
+    }
 }
 
 struct Active {
     stream: Stream,
     capture: Arc<Mutex<Capture>>,
     rate: u32,
+    pauses: mpsc::UnboundedSender<Pause>,
+    /// The latest pause, and how many windows there were by then.
+    pause: Option<(u64, usize)>,
+}
+
+/// Reports a pause, once, if the user makes one right now.
+fn look_for_pause(recording: &mut Active, number: &mut u64) {
+    let Ok(capture) = recording.capture.lock() else {
+        return;
+    };
+    let known = recording
+        .pause
+        .is_some_and(|(_, windows)| capture.quiet_since(windows));
+    if known || !capture.is_quiet() {
+        return;
+    }
+    let samples = capture.samples.clone();
+    *number += 1;
+    recording.pause = Some((*number, capture.windows.len()));
+    // The microphone doesn't have to wait for the rest.
+    drop(capture);
+    let _ = recording.pauses.send(Pause {
+        number: *number,
+        audio: resample(&samples, recording.rate, SAMPLE_RATE),
+    });
 }
 
 fn run(commands: std_mpsc::Receiver<Command>) {
     let mut active: Option<Active> = None;
-    while let Ok(command) = commands.recv() {
+    let mut pauses = 0;
+    loop {
+        let command = match &mut active {
+            None => commands.recv().ok(),
+            Some(recording) => match commands.recv_timeout(LOOK) {
+                Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                    look_for_pause(recording, &mut pauses);
+                    continue;
+                }
+                command => command.ok(),
+            },
+        };
+        let Some(command) = command else { return };
         match command {
             Command::Start {
                 device,
                 levels,
+                pauses,
                 reply,
             } => {
                 active = None;
-                let result = open(&device, levels).map(|opened| {
+                let result = open(&device, levels, pauses).map(|opened| {
                     active = Some(opened);
                 });
                 if reply.send(result).is_err() {
@@ -149,12 +220,21 @@ fn run(commands: std_mpsc::Receiver<Command>) {
                 };
                 record_tail(&recording.capture, recording.rate, tail, least);
                 drop(recording.stream);
-                let samples = recording
+                let (samples, pause) = recording
                     .capture
                     .lock()
-                    .map(|mut capture| std::mem::take(&mut capture.samples))
+                    .map(|mut capture| {
+                        let lasted = recording
+                            .pause
+                            .filter(|(_, windows)| capture.quiet_since(*windows));
+                        let pause = lasted.map(|(number, _)| number);
+                        (std::mem::take(&mut capture.samples), pause)
+                    })
                     .unwrap_or_default();
-                let _ = reply.send(Ok(resample(&samples, recording.rate, SAMPLE_RATE)));
+                let _ = reply.send(Ok(Recorded {
+                    audio: resample(&samples, recording.rate, SAMPLE_RATE),
+                    pause,
+                }));
             }
             Command::Cancel => active = None,
         }
@@ -190,10 +270,20 @@ fn record_tail(capture: &Mutex<Capture>, rate: u32, tail: Duration, least: Durat
 fn is_quiet(windows: &[f32], unfinished: f32) -> bool {
     /// Longer than the silence within a word ("stop", "eight").
     const LAST: usize = 3;
+    let Some(limit) = quiet_limit(windows) else {
+        return false;
+    };
+    let last = windows[windows.len() - LAST..].iter().copied();
+    last.fold(unfinished, f32::max) <= limit
+}
+
+/// How loud a window may be when nobody speaks in it; `None` when it's too
+/// early to tell.
+fn quiet_limit(windows: &[f32]) -> Option<f32> {
     /// Fewer windows say nothing about the background.
     const ENOUGH: usize = 8;
     if windows.len() < ENOUGH {
-        return false;
+        return None;
     }
     let mut sorted = windows.to_vec();
     sorted.sort_by(f32::total_cmp);
@@ -206,11 +296,14 @@ fn is_quiet(windows: &[f32], unfinished: f32) -> bool {
     if background < loudest * 0.05 {
         limit = limit.max(background * 1.5);
     }
-    let last = windows[windows.len() - LAST..].iter().copied();
-    last.fold(unfinished, f32::max) <= limit
+    Some(limit)
 }
 
-fn open(name: &str, levels: mpsc::UnboundedSender<f32>) -> Result<Active> {
+fn open(
+    name: &str,
+    levels: mpsc::UnboundedSender<f32>,
+    pauses: mpsc::UnboundedSender<Pause>,
+) -> Result<Active> {
     let host = cpal::default_host();
     let device = if name.trim().is_empty() {
         host.default_input_device()
@@ -262,6 +355,8 @@ fn open(name: &str, levels: mpsc::UnboundedSender<f32>) -> Result<Active> {
         stream,
         capture,
         rate,
+        pauses,
+        pause: None,
     })
 }
 
@@ -428,6 +523,30 @@ mod tests {
         assert!(!is_quiet(&spoken(0.02, &[0.02; 3]), 0.02));
         // Too short to tell.
         assert!(!is_quiet(&[0.001; 7], 0.001));
+    }
+
+    #[test]
+    fn a_pause_counts_until_something_is_said() {
+        let mut capture = Capture::default();
+        let say = |capture: &mut Capture, loudness: f32, windows: usize| {
+            for _ in 0..windows * 640 {
+                capture.add(loudness, 640);
+            }
+            capture.windows.len()
+        };
+        say(&mut capture, 0.001, 8);
+        let word = say(&mut capture, 0.2, 10);
+        assert!(!capture.is_quiet());
+        let pause = say(&mut capture, 0.001, 4);
+        assert!(capture.is_quiet() && capture.quiet_since(pause));
+        assert!(!capture.quiet_since(word - 1));
+        say(&mut capture, 0.0012, 20);
+        assert!(capture.quiet_since(pause));
+        // One more word, however short, and it's over, also once that ends.
+        say(&mut capture, 0.05, 2);
+        assert!(!capture.quiet_since(pause));
+        let next = say(&mut capture, 0.001, 5);
+        assert!(!capture.quiet_since(pause) && capture.quiet_since(next));
     }
 
     #[test]

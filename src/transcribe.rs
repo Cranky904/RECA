@@ -25,6 +25,8 @@ const AWAKE: Duration = Duration::from_millis(1500);
 /// A GPU wakes up in less than this. Where it takes longer there probably is
 /// none, and the same work would only hold the transcription up.
 const QUICK: Duration = Duration::from_millis(500);
+/// As much as Whisper hears at once, with some room.
+pub const LONGEST: usize = 29 * SAMPLE_RATE as usize;
 
 enum Job {
     /// The user started or goes on speaking: see that the GPU is awake.
@@ -85,6 +87,15 @@ impl Transcriber {
                 // The first time can take longer, while the driver prepares.
                 let mut wakes = || loaded.as_mut().and_then(wake).is_some_and(|t| t < QUICK);
                 let wakes = wakes() || wakes();
+                // The graphics driver prepares each step of the work when it
+                // first comes up; that takes a second or two.
+                if wakes && let Some(speech) = &mut loaded {
+                    let silence = vec![0.0; SAMPLE_RATE as usize];
+                    if let Err(error) = transcribe(speech, &config, None, silence) {
+                        eprintln!("reca: could not warm Whisper up: {error:#}");
+                        speech.state = None;
+                    }
+                }
                 let mut used = Instant::now();
                 for job in receiver {
                     let (mut audio, reply) = match job {
@@ -95,6 +106,8 @@ impl Transcriber {
                             }
                             continue;
                         }
+                        // Nobody waits for it any more.
+                        Job::Transcribe { reply, .. } if reply.is_closed() => continue,
                         Job::Transcribe { audio, reply } => (audio, reply),
                         Job::Stop(stopped) => {
                             drop(loaded);
@@ -135,13 +148,17 @@ impl Transcriber {
     }
 
     pub async fn transcribe(&self, audio: Vec<f32>) -> Result<String> {
-        let (reply, result) = oneshot::channel();
-        self.jobs
-            .send(Job::Transcribe { audio, reply })
-            .map_err(|_| anyhow!("the speech thread stopped"))?;
-        result
+        self.draft(audio)
             .await
             .map_err(|_| anyhow!("the speech thread stopped"))?
+    }
+
+    /// Starts to transcribe right away, though perhaps nobody will want to
+    /// know. Dropping the receiver gives it up if it hasn't begun yet.
+    pub fn draft(&self, audio: Vec<f32>) -> oneshot::Receiver<Result<String>> {
+        let (reply, result) = oneshot::channel();
+        let _ = self.jobs.send(Job::Transcribe { audio, reply });
+        result
     }
 
     /// Frees the model. RECA does this before it exits: the graphics driver
@@ -359,7 +376,6 @@ fn keep(audio: &[f32], ranges: &[Range<usize>]) -> Vec<f32> {
 /// are where it's quietest.
 fn windows(audio: &[f32]) -> Vec<Range<usize>> {
     const RATE: usize = SAMPLE_RATE as usize;
-    const LONGEST: usize = 29 * RATE;
     const SHORTEST: usize = 15 * RATE;
     /// Whisper makes things up when there's hardly anything to hear.
     const SHORTEST_LAST: usize = 5 * RATE;
