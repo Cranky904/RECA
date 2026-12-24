@@ -19,7 +19,16 @@ use whisper_rs::{
     WhisperState, WhisperVadContext, WhisperVadContextParams, WhisperVadParams,
 };
 
+/// How long the GPU stays quick after some work. Then it saves power, and
+/// Whisper takes up to half as long again.
+const AWAKE: Duration = Duration::from_millis(1500);
+/// A GPU wakes up in less than this. Where it takes longer there probably is
+/// none, and the same work would only hold the transcription up.
+const QUICK: Duration = Duration::from_millis(500);
+
 enum Job {
+    /// The user started or goes on speaking: see that the GPU is awake.
+    Wake,
     Transcribe {
         audio: Vec<f32>,
         reply: oneshot::Sender<Result<String>>,
@@ -73,8 +82,19 @@ impl Transcriber {
                     .inspect_err(|error| eprintln!("reca: {error:#}"))
                     .ok();
                 let mut vad = vad.and_then(|path| load_vad(&path.to_string_lossy()));
+                // The first time can take longer, while the driver prepares.
+                let mut wakes = || loaded.as_mut().and_then(wake).is_some_and(|t| t < QUICK);
+                let wakes = wakes() || wakes();
+                let mut used = Instant::now();
                 for job in receiver {
                     let (mut audio, reply) = match job {
+                        Job::Wake => {
+                            if wakes && used.elapsed() > AWAKE {
+                                loaded.as_mut().and_then(wake);
+                                used = Instant::now();
+                            }
+                            continue;
+                        }
                         Job::Transcribe { audio, reply } => (audio, reply),
                         Job::Stop(stopped) => {
                             drop(loaded);
@@ -101,10 +121,17 @@ impl Transcriber {
                         result
                     };
                     let _ = reply.send(result());
+                    used = Instant::now();
                 }
             })
             .context("starting the speech thread")?;
         Ok(Self { jobs })
+    }
+
+    /// Something to transcribe is coming. To be called every now and then
+    /// until it's there.
+    pub fn wake(&self) {
+        let _ = self.jobs.send(Job::Wake);
     }
 
     pub async fn transcribe(&self, audio: Vec<f32>) -> Result<String> {
@@ -156,6 +183,24 @@ fn load(model: &Path, config: &Speech) -> Result<Loaded> {
         }
     };
     Ok(Loaded { state, context })
+}
+
+/// Has Whisper listen to a moment of silence, without looking for words in
+/// it, so the GPU wakes up. Returns how long that took.
+fn wake(Loaded { state, .. }: &mut Loaded) -> Option<Duration> {
+    let started = Instant::now();
+    let listening = state.as_mut()?;
+    let silence = [0.0; SAMPLE_RATE as usize];
+    let result = listening
+        .pcm_to_mel(&silence, 1)
+        .and_then(|()| listening.encode(0, 1));
+    if let Err(error) = result {
+        eprintln!("reca: could not wake the GPU: {error}");
+        // Start the next request from a clean slate.
+        *state = None;
+        return None;
+    }
+    Some(started.elapsed())
 }
 
 /// Transcribes audio that [`normalize`] found something in.

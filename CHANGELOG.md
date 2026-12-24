@@ -2,6 +2,16 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.84 — 2026-12-24
+
+### Added
+
+- The log says how long each spoken request took from releasing the key to the reply, and what the time went into: the end of the recording, Whisper and Claude.
+
+### Changed
+
+- RECA answers up to 0.2 seconds sooner. It stops recording as soon as it hears that you're done, instead of always 0.15 seconds after you release the key (`audio.tail_ms` is now the longest it waits, as in a noisy room). It also keeps the GPU awake while you speak, because Whisper is slower on one that has been idle.
+
 ## 2.9.83 — 2026-12-23
 
 ### Fixed

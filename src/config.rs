@@ -103,7 +103,8 @@ impl Default for Speech {
 pub struct Audio {
     /// Part of the input device's name. Empty: the default microphone.
     pub device: String,
-    /// Keep recording this long after the key is released.
+    /// Keep recording this long after the key is released, unless the user has
+    /// already finished speaking.
     pub tail_ms: u64,
     /// Shorter recordings are discarded.
     pub min_duration_ms: u64,
@@ -764,6 +765,8 @@ flash_attention = true
 [audio]
 # Part of the microphone's name. Empty: the default input.
 device = ""
+# Keep recording this long after the key is released, so the last word isn't
+# cut off. In a quiet room RECA notices when you're done, and stops earlier.
 tail_ms = 150
 min_duration_ms = 250
 max_duration_s = 300

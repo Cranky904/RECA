@@ -168,7 +168,7 @@ style = "classic"              # classic smoked midnight frost solid graphite ob
 accent = "#3B82F6"             # spark, speaking glow, hands-free edge, badges, panel buttons
 ```
 
-Logs go to stderr (or `journalctl --user -u reca -f` for the service). Set `RECA_DEBUG=1` for timings, Whisper/Vulkan details and per-turn cost.
+Logs go to stderr (or `journalctl --user -u reca -f` for the service), including how long each spoken request took and why. Set `RECA_DEBUG=1` for more timings, Whisper/Vulkan details and per-turn cost.
 
 ## Development
 

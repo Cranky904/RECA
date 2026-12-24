@@ -48,6 +48,47 @@ struct Recording {
 struct Heard {
     text: String,
     context: Option<String>,
+    timing: Timing,
+}
+
+/// What the time between releasing the key and seeing the reply went into,
+/// for the log.
+struct Timing {
+    released: Instant,
+    recorded: Instant,
+    transcribed: Instant,
+    /// What Claude was told.
+    message: String,
+    /// When Claude first said or did something.
+    underway: Option<Instant>,
+}
+
+impl Timing {
+    fn new(released: Instant) -> Self {
+        Self {
+            released,
+            recorded: released,
+            transcribed: released,
+            message: String::new(),
+            underway: None,
+        }
+    }
+
+    fn report(&self, replied: Instant) -> String {
+        let ms = |from: Instant, to: Instant| to.duration_since(from).as_millis();
+        let first = match self.underway {
+            Some(at) => format!(" (first sign after {} ms)", ms(self.transcribed, at)),
+            None => String::new(),
+        };
+        format!(
+            "answered {} ms after the key was released: recording's end {} ms, Whisper {} ms, \
+             Claude {} ms{first}",
+            ms(self.released, replied),
+            ms(self.released, self.recorded),
+            ms(self.recorded, self.transcribed),
+            ms(self.transcribed, replied),
+        )
+    }
 }
 
 /// Recordings being transcribed. Cancelling can't stop Whisper, but nothing
@@ -283,6 +324,8 @@ struct Daemon {
     recording_flag: Arc<AtomicBool>,
     recording: Option<Recording>,
     transcribing: Transcriptions,
+    /// The latest spoken request that has no reply yet.
+    timing: Option<Timing>,
     /// The agent is working, for anyone.
     agent_busy: bool,
     /// It's working on something asked at this computer. Requests from
@@ -387,6 +430,7 @@ pub async fn run() -> Result<()> {
         recording_flag,
         recording: None,
         transcribing: Transcriptions::default(),
+        timing: None,
         agent_busy: false,
         working_here: false,
         bubble: Bubble::default(),
@@ -515,6 +559,7 @@ impl Daemon {
             // Perhaps the models were downloaded since; they load meanwhile.
             let _ = self.load_speech_model();
         }
+        self.wake_transcriber();
         if let Err(error) = self
             .recorder
             .start(&self.config.audio.device, self.levels.clone())
@@ -523,6 +568,13 @@ impl Daemon {
             self.recording = None;
             self.recording_flag.store(false, Ordering::SeqCst);
             self.show_error(format!("Microphone: {error:#}"));
+        }
+    }
+
+    /// Whisper is about to be needed.
+    fn wake_transcriber(&self) {
+        if let Some(transcriber) = &self.transcriber {
+            transcriber.wake();
         }
     }
 
@@ -562,20 +614,28 @@ impl Daemon {
         self.render();
         let recorder = self.recorder.clone();
         let tail = Duration::from_millis(self.config.audio.tail_ms);
+        let mut timing = Timing::new(Instant::now());
         let min_samples = (min.as_millis() as usize * SAMPLE_RATE as usize) / 1000;
         let results = self.transcripts.clone();
         let context = recording.context;
         tokio::spawn(async move {
             let result = async {
-                let audio = recorder.stop(tail).await?;
+                let audio = recorder.stop(tail, min).await?;
+                timing.recorded = Instant::now();
                 if audio.len() < min_samples {
                     return Ok(String::new());
                 }
                 transcriber.transcribe(audio).await
             }
             .await;
+            timing.transcribed = Instant::now();
             let context = context.await.ok().flatten();
-            let _ = results.send((ticket, result.map(|text| Heard { text, context })));
+            let heard = result.map(|text| Heard {
+                text,
+                context,
+                timing,
+            });
+            let _ = results.send((ticket, heard));
         });
     }
 
@@ -587,7 +647,12 @@ impl Daemon {
             Ok(heard) if heard.text.trim().is_empty() => {}
             Ok(heard) => {
                 eprintln!("reca: heard: {}", heard.text);
-                self.request(context::compose(&heard.text, heard.context.as_deref()));
+                let message = context::compose(&heard.text, heard.context.as_deref());
+                self.timing = Some(Timing {
+                    message: message.clone(),
+                    ..heard.timing
+                });
+                self.request(message);
             }
             Err(error) => self.show_error(format!("{error:#}")),
         }
@@ -631,6 +696,24 @@ impl Daemon {
     }
 
     async fn agent_event(&mut self, event: agent::Event) {
+        match &event {
+            agent::Event::Reply(Origin::Desktop, _) => {
+                if let Some(timing) = self.timing.take() {
+                    eprintln!("reca: {}", timing.report(Instant::now()));
+                }
+            }
+            agent::Event::Error(Origin::Desktop, _) | agent::Event::Cancelled(Origin::Desktop) => {
+                self.timing = None;
+            }
+            agent::Event::Underway(message) => {
+                if let Some(timing) = &mut self.timing
+                    && timing.message == *message
+                {
+                    timing.underway.get_or_insert_with(Instant::now);
+                }
+            }
+            _ => {}
+        }
         match event {
             agent::Event::Busy { any, here } => {
                 self.agent_busy = any;
@@ -750,6 +833,9 @@ impl Daemon {
             .is_some_and(|recording| recording.started.elapsed() > max)
         {
             self.finish_recording();
+        }
+        if self.recording.is_some() {
+            self.wake_transcriber();
         }
         if self.bubble.expire(Instant::now()) {
             self.render();
@@ -936,6 +1022,28 @@ mod tests {
 
     fn shown(bubble: &mut Bubble) -> &str {
         bubble.current().as_ref().map_or("", |m| m.text.as_str())
+    }
+
+    #[test]
+    fn the_log_says_what_took_how_long() {
+        let released = Instant::now();
+        let after = |ms| released + Duration::from_millis(ms);
+        let mut timing = Timing {
+            recorded: after(40),
+            transcribed: after(260),
+            ..Timing::new(released)
+        };
+        assert_eq!(
+            timing.report(after(1500)),
+            "answered 1500 ms after the key was released: recording's end 40 ms, \
+             Whisper 220 ms, Claude 1240 ms"
+        );
+        timing.underway = Some(after(1160));
+        assert!(
+            timing
+                .report(after(1500))
+                .ends_with("Claude 1240 ms (first sign after 900 ms)")
+        );
     }
 
     #[test]
