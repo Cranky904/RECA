@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     process::Stdio,
     sync::{
@@ -22,6 +22,7 @@ use std::{
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use tokio::time::Instant;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, Command},
@@ -43,6 +44,10 @@ const QUIET_RETRIES: u64 = 3;
 
 /// How often to look whether the conversation has been idle for too long.
 const IDLE_CHECK: Duration = Duration::from_secs(30);
+
+/// How long Claude Code may take to drop what it's doing. It usually takes a
+/// few hundredths of a second.
+const LETTING_GO: Duration = Duration::from_secs(1);
 
 /// Where a request came from, and so where its reply goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +138,9 @@ impl Agent {
             words: String::new(),
             said: None,
             own_turn: false,
+            failed: HashSet::new(),
+            given: None,
+            interrupted: None,
             unreachable: false,
             tasks: HashMap::new(),
             finished_for: None,
@@ -248,6 +256,32 @@ fn message_id() -> String {
 struct Running {
     child: Child,
     stdin: ChildStdin,
+    /// It knows that RECA wants to be asked whether to go on after tools.
+    greeted: bool,
+}
+
+impl Running {
+    async fn tell(&mut self, message: &Value) -> Result<()> {
+        if !std::mem::replace(&mut self.greeted, true) {
+            let hooks = json!({"PostToolBatch": [{"hookCallbackIds": [AFTER_TOOLS]}]});
+            let greeting = control(json!({"subtype": "initialize", "hooks": hooks}));
+            write_line(&mut self.stdin, &greeting).await?;
+        }
+        write_line(&mut self.stdin, message).await
+    }
+}
+
+/// The hook by which Claude Code asks RECA whether to go on after tools.
+const AFTER_TOOLS: &str = "after_tools";
+
+/// Why the turn ended. Claude reads it in the next one, and there it comes
+/// after what the user says: it mustn't sound as if that were done already.
+const FINISHED: &str = "that ended the previous turn, once the user had its reply. The user's \
+    message above this note is a new request: carry it out now.";
+
+/// Something for Claude Code itself instead of the model.
+fn control(request: Value) -> Value {
+    json!({"type": "control_request", "request_id": message_id(), "request": request})
 }
 
 enum Output {
@@ -302,12 +336,19 @@ struct Manager {
     fast_notice_shown: bool,
     /// Tools that started and haven't returned yet (subagents' included),
     /// oldest first, with their icons.
-    tools: Vec<(String, &'static str)>,
+    tools: Vec<(String, Option<&'static str>)>,
     activity: Option<&'static str>,
     /// The text Claude is writing right now.
     words: String,
     /// What of it the user sees already.
     said: Option<String>,
+    /// Tools of this turn that didn't work.
+    failed: HashSet<String>,
+    /// The final message Claude gave along with its last tool.
+    given: Option<String>,
+    /// Claude Code was told to drop a cancelled request, and has until then
+    /// to say that it did. Nothing else reaches it before that.
+    interrupted: Option<Instant>,
     /// A turn is running that nobody asked for: Claude Code goes on by itself
     /// when something it left running in the background is done.
     own_turn: bool,
@@ -330,6 +371,7 @@ impl Manager {
         let mut idle_check = tokio::time::interval(IDLE_CHECK);
         idle_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
+            let patience = self.interrupted.unwrap_or_else(Instant::now);
             tokio::select! {
                 command = commands.recv() => {
                     let Some(command) = command else { break };
@@ -345,12 +387,16 @@ impl Manager {
                     }
                 }
                 Some(line) = output.recv() => self.output(line, &output_tx).await,
+                _ = tokio::time::sleep_until(patience), if self.interrupted.is_some() => {
+                    eprintln!("reca: Claude Code doesn't let go; starting it again");
+                    self.restart(&output_tx).await;
+                }
                 _ = idle_check.tick() => {
                     self.renew_if_idle(&output_tx).await;
                     self.update(&output_tx).await;
                 }
             }
-            while !self.is_working()
+            while self.is_free()
                 && let Some((origin, text)) = self.queue.pop_front()
             {
                 self.deliver(origin, text, &output_tx).await;
@@ -361,6 +407,11 @@ impl Manager {
 
     fn is_working(&self) -> bool {
         self.own_turn || !self.pending.is_empty()
+    }
+
+    /// Whether Claude Code can take a request from anywhere.
+    fn is_free(&self) -> bool {
+        !self.is_working() && self.interrupted.is_none()
     }
 
     fn idle_expired(&self) -> bool {
@@ -379,7 +430,7 @@ impl Manager {
     /// Replaces a conversation that has been idle for too long right away,
     /// so the next request finds Claude Code started instead of waiting.
     async fn renew_if_idle(&mut self, output: &mpsc::UnboundedSender<Output>) {
-        if self.is_working() || !self.needs_new_conversation() {
+        if !self.is_free() || !self.needs_new_conversation() {
             return;
         }
         if self.has_background_work() {
@@ -395,7 +446,7 @@ impl Manager {
     /// Starts Claude Code again if it runs with outdated settings and has
     /// nothing to do.
     async fn update(&mut self, output: &mpsc::UnboundedSender<Output>) {
-        if !self.outdated || self.is_working() || self.has_background_work() {
+        if !self.outdated || !self.is_free() || self.has_background_work() {
             return;
         }
         self.stop().await;
@@ -417,7 +468,8 @@ impl Manager {
     /// Follow-ups from the same place join the running task; a request from
     /// elsewhere waits for its turn.
     async fn send(&mut self, origin: Origin, text: String, output: &mpsc::UnboundedSender<Output>) {
-        if self.is_working() && origin != self.origin {
+        let elsewhere = self.is_working() && origin != self.origin;
+        if elsewhere || self.interrupted.is_some() {
             self.queue.push_back((origin, text));
             self.report_busy();
         } else {
@@ -474,7 +526,7 @@ impl Manager {
                 return;
             }
             let written = match self.child.as_mut() {
-                Some(running) => write_line(&mut running.stdin, &message).await,
+                Some(running) => running.tell(&message).await,
                 None => Err(anyhow::anyhow!("Claude Code is not running")),
             };
             let Err(error) = written else { break };
@@ -536,18 +588,59 @@ impl Manager {
         }
         // Nothing comes of it any more, so say that before Claude Code has
         // shut down, which takes it half a second or more.
+        let interrupt = self.can_interrupt();
         self.pending.clear();
         self.own_turn = false;
         self.reply = None;
         self.clear_tools();
         self.report_busy();
-        // Killing and resuming is deterministic, unlike interrupting a turn
-        // that may have more queued messages behind it.
+        if interrupt && let Some(running) = &mut self.child {
+            let request = control(json!({"subtype": "interrupt"}));
+            if running.tell(&request).await.is_ok() {
+                self.interrupted = Some(Instant::now() + LETTING_GO);
+                let _ = self.events.send(Event::Stopped);
+                self.set_origin(Origin::Desktop);
+                return;
+            }
+        }
         self.stop().await;
         let _ = self.events.send(Event::Stopped);
         self.set_origin(Origin::Desktop);
         if let Err(error) = self.ensure_running(output) {
             eprintln!("reca: {error:#}");
+        }
+    }
+
+    /// Whether telling Claude Code to drop its turn leaves nothing behind, so
+    /// it needn't start again, which takes it over a second: Claude is only
+    /// thinking or writing. Tools (and whatever they started) end reliably
+    /// with Claude Code, and more messages would get turns of their own.
+    fn can_interrupt(&self) -> bool {
+        !self.own_turn
+            && matches!(self.pending.as_slice(), [only] if only.started)
+            && self.tools.is_empty()
+            && !self.has_background_work()
+    }
+
+    async fn restart(&mut self, output: &mpsc::UnboundedSender<Output>) {
+        self.stop().await;
+        if let Err(error) = self.ensure_running(output) {
+            eprintln!("reca: {error:#}");
+        }
+    }
+
+    /// While Claude Code drops a cancelled turn, nothing it says matters
+    /// except that it's done.
+    async fn let_go(&mut self, value: &Value, output: &mpsc::UnboundedSender<Output>) {
+        let tool = content(value)
+            .iter()
+            .any(|block| block["type"] == "tool_use");
+        if value["type"] == "result" {
+            self.interrupted = None;
+            self.update(output).await;
+        } else if value["type"] == "assistant" && tool {
+            // A tool began just before.
+            self.restart(output).await;
         }
     }
 
@@ -604,6 +697,7 @@ impl Manager {
             }
             Output::Exited(generation, detail) if generation == self.generation => {
                 self.child = None;
+                self.interrupted = None;
                 if self.resumed && detail.contains(NO_CONVERSATION) {
                     return self.start_over(sender).await;
                 }
@@ -665,7 +759,7 @@ impl Manager {
         for sent in &mut self.pending {
             sent.started = false;
             if let (Ok(()), Some(running)) = (&result, self.child.as_mut()) {
-                result = write_line(&mut running.stdin, &sent.message).await;
+                result = running.tell(&sent.message).await;
                 self.unused = false;
             }
         }
@@ -691,6 +785,12 @@ impl Manager {
     }
 
     async fn handle(&mut self, value: Value, output: &mpsc::UnboundedSender<Output>) {
+        if value["type"] == "control_request" {
+            return self.answer(&value).await;
+        }
+        if self.interrupted.is_some() {
+            return self.let_go(&value, output).await;
+        }
         match value["type"].as_str() {
             Some("system") if value["subtype"] == "init" => {
                 if let Some(id) = value["session_id"].as_str()
@@ -757,11 +857,9 @@ impl Manager {
                 }
                 for block in content(&value) {
                     if block["type"] == "tool_use"
-                        && let (Some(id), Some(icon)) = (
-                            block["id"].as_str(),
-                            tool_icon(block["name"].as_str().unwrap_or_default()),
-                        )
+                        && let Some(id) = block["id"].as_str()
                     {
+                        let icon = tool_icon(block["name"].as_str().unwrap_or_default());
                         self.tools.push((id.to_owned(), icon));
                     }
                 }
@@ -773,6 +871,9 @@ impl Manager {
                         && let Some(id) = block["tool_use_id"].as_str()
                     {
                         self.tools.retain(|(started, _)| started != id);
+                        if block["is_error"] == true {
+                            self.failed.insert(id.to_owned());
+                        }
                     }
                 }
                 self.update_activity();
@@ -784,7 +885,9 @@ impl Manager {
                 self.own_turn = false;
                 self.settle_answered();
                 self.words.clear();
+                self.failed.clear();
                 let said = self.said.take();
+                let given = self.given.take();
                 let text = value["result"].as_str().unwrap_or_default();
                 if value["is_error"].as_bool() == Some(true) {
                     let message = if text.trim().is_empty() {
@@ -799,9 +902,12 @@ impl Manager {
                         text.trim().to_owned()
                     };
                     let _ = self.events.send(Event::Error(self.origin, message));
-                } else if let Some(reply) = match self.origin {
-                    Origin::Desktop => clean_reply(text),
-                    Origin::Discord(_) => spoken_reply(text).map(str::to_owned),
+                } else if let Some(reply) = {
+                    let text = given.as_deref().unwrap_or(text);
+                    match self.origin {
+                        Origin::Desktop => clean_reply(text),
+                        Origin::Discord(_) => spoken_reply(text).map(str::to_owned),
+                    }
                 } {
                     self.reply = Some(match self.reply.take() {
                         Some(earlier) if earlier != reply => format!("{earlier}\n\n{reply}"),
@@ -831,6 +937,29 @@ impl Manager {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Claude Code asks something and waits for the answer.
+    async fn answer(&mut self, value: &Value) {
+        let request = &value["request"];
+        let mut answer = json!({});
+        if request["callback_id"] == AFTER_TOOLS
+            && self.interrupted.is_none()
+            && let Some(reply) = final_words(&request["input"], &self.failed)
+        {
+            self.given = Some(reply.to_owned());
+            answer = json!({"continue": false, "stopReason": FINISHED});
+        }
+        let response = json!({"type": "control_response", "response": {
+            "subtype": "success",
+            "request_id": value["request_id"],
+            "response": answer,
+        }});
+        if let Some(running) = &mut self.child
+            && let Err(error) = running.tell(&response).await
+        {
+            eprintln!("reca: could not answer Claude Code: {error:#}");
         }
     }
 
@@ -905,7 +1034,7 @@ impl Manager {
     /// Tells the popup which tool is running, when that changes.
     fn update_activity(&mut self) {
         let current = match self.origin {
-            Origin::Desktop => self.tools.last().map(|(_, icon)| *icon),
+            Origin::Desktop => self.tools.iter().rev().find_map(|(_, icon)| *icon),
             Origin::Discord(_) => None,
         };
         if current != self.activity {
@@ -916,6 +1045,8 @@ impl Manager {
 
     fn clear_tools(&mut self) {
         self.tools.clear();
+        self.failed.clear();
+        self.given = None;
         self.words.clear();
         self.said = None;
         self.update_activity();
@@ -1052,7 +1183,11 @@ impl Manager {
         self.outdated = false;
         self.unused = resume.is_none();
         self.resumed = resume.is_some();
-        self.child = Some(Running { child, stdin });
+        self.child = Some(Running {
+            child,
+            stdin,
+            greeted: false,
+        });
         Ok(())
     }
 
@@ -1064,6 +1199,7 @@ impl Manager {
         self.tasks.clear();
         self.unreachable = false;
         self.finished_for = None;
+        self.interrupted = None;
         if let Some(pid) = running.child.id() {
             // The whole group: subagents, shells and MCP servers included.
             unsafe {
@@ -1082,6 +1218,29 @@ impl Manager {
             let _ = running.child.kill().await;
         }
     }
+}
+
+/// The final message Claude gave along with the tools that just returned, if
+/// they all did what they should. Then there's nothing left for it to do.
+fn final_words<'a>(input: &'a Value, failed: &HashSet<String>) -> Option<&'a str> {
+    // Only the main conversation has anything to say to the user.
+    if input["hook_event_name"] != "PostToolBatch" || !input["agent_id"].is_null() {
+        return None;
+    }
+    let calls = input["tool_calls"].as_array()?;
+    let worked = calls.iter().all(|call| {
+        call["tool_use_id"]
+            .as_str()
+            .is_some_and(|id| !failed.contains(id))
+    });
+    let reply = calls.iter().rev().find_map(|call| {
+        // An answer in a panel is something to react to.
+        let waits = call["tool_input"]["wait_seconds"].as_f64() > Some(0.0);
+        let reply = call["tool_input"]["reply"].as_str()?.trim();
+        let ours = call["tool_name"].as_str()?.starts_with("mcp__reca__");
+        (ours && !waits && !reply.is_empty()).then_some(reply)
+    });
+    reply.filter(|_| worked)
 }
 
 /// Whether Claude Code has started anything besides RECA's own MCP server. When that
@@ -1424,6 +1583,9 @@ mod tests {
             words: String::new(),
             said: None,
             own_turn: false,
+            failed: HashSet::new(),
+            given: None,
+            interrupted: None,
             unreachable: false,
             tasks: HashMap::new(),
             finished_for: None,
@@ -1434,7 +1596,7 @@ mod tests {
     fn sent(id: &str) -> Pending {
         Pending {
             id: id.into(),
-            message: json!({"uuid": id}),
+            message: json!({"type": "user", "uuid": id}),
             started: false,
             resent: false,
             underway: false,
@@ -1766,6 +1928,130 @@ mod tests {
         let _ = std::fs::remove_file(claude);
     }
 
+    /// The next line the stand-in got that isn't the greeting.
+    async fn got(lines: &mut mpsc::UnboundedReceiver<Output>) -> Value {
+        loop {
+            let line = tokio::time::timeout(Duration::from_secs(5), lines.recv());
+            let Ok(Some(Output::Line(_, mut line))) = line.await else {
+                panic!("it got nothing");
+            };
+            if line["got"]["request"]["subtype"] != "initialize" {
+                return line["got"].take();
+            }
+        }
+    }
+
+    const ECHO: &str = r#"while read -r line; do echo "{\"type\":\"echo\",\"got\":$line}"; done"#;
+
+    #[tokio::test]
+    async fn a_reply_given_with_the_last_tool_ends_the_turn() {
+        let claude = fake_claude("given", ECHO);
+        let (mut manager, mut received) = manager(claude.to_str().unwrap());
+        let (output, mut lines) = mpsc::unbounded_channel();
+        manager.ensure_running(&output).unwrap();
+        let call = |id: &str, input: Value| {
+            json!({"tool_name": "mcp__reca__window",
+            "tool_use_id": id, "tool_input": input})
+        };
+        let ask = |calls: Value| {
+            json!({"type": "control_request", "request_id": "r1", "request": {
+                "subtype": "hook_callback", "callback_id": AFTER_TOOLS,
+                "input": {"hook_event_name": "PostToolBatch", "tool_calls": calls}}})
+        };
+        let done = || call("2", json!({"reply": " Done. "}));
+        let mut bash = done();
+        bash["tool_name"] = json!("Bash");
+        manager.pending = vec![sent("1")];
+        let failure = json!({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "3", "is_error": true}]}});
+        manager.handle(failure, &output).await;
+        for (calls, ends) in [
+            (json!([call("1", json!({}))]), false),
+            (json!([call("1", json!({"reply": ""}))]), false),
+            (json!([bash]), false),
+            // A question: what the user answers matters.
+            (
+                json!([call("1", json!({"reply": "x", "wait_seconds": 60}))]),
+                false,
+            ),
+            // One of them didn't work.
+            (json!([call("3", json!({})), done()]), false),
+            (json!([done(), call("1", json!({}))]), true),
+        ] {
+            assert_eq!(manager.given, None);
+            manager.handle(ask(calls.clone()), &output).await;
+            let answer = got(&mut lines).await;
+            assert_eq!(answer["type"], "control_response");
+            assert_eq!(answer["response"]["request_id"], "r1");
+            let stops = answer["response"]["response"]["continue"] == false;
+            assert_eq!(stops, ends, "{calls}");
+        }
+        while received.try_recv().is_ok() {}
+        let result = json!({"type": "result", "is_error": false, "result": ""});
+        manager.handle(result, &output).await;
+        let reply = Event::Reply(Origin::Desktop, Some("Done.".into()));
+        assert_eq!(received.try_recv(), Ok(reply));
+        assert!(manager.given.is_none() && manager.failed.is_empty());
+        manager.stop().await;
+        let _ = std::fs::remove_file(claude);
+    }
+
+    #[tokio::test]
+    async fn cancelling_interrupts_claude_when_nothing_else_runs() {
+        let claude = fake_claude("interrupt", ECHO);
+        let (mut manager, mut received) = manager(claude.to_str().unwrap());
+        let (output, mut lines) = mpsc::unbounded_channel();
+        manager.ensure_running(&output).unwrap();
+        let old = pid(&manager);
+        let working = |manager: &mut Manager| {
+            manager.pending = vec![sent("1")];
+            manager.pending[0].started = true;
+        };
+        let result = json!({"type": "result", "is_error": true, "errors": ["interrupted"]});
+
+        working(&mut manager);
+        manager.cancel(None, &output).await;
+        assert_eq!(pid(&manager), old);
+        assert_eq!(got(&mut lines).await["request"]["subtype"], "interrupt");
+        let idle = Event::Busy {
+            any: false,
+            here: false,
+        };
+        for event in [Event::Cancelled(Origin::Desktop), idle, Event::Stopped] {
+            assert_eq!(received.try_recv(), Ok(event));
+        }
+        // What's asked next waits until Claude Code is done with the last.
+        manager.send(Origin::Desktop, "hi".into(), &output).await;
+        assert_eq!((manager.queue.len(), manager.pending.len()), (1, 0));
+        while received.try_recv().is_ok() {}
+        manager.handle(result.clone(), &output).await;
+        assert!(manager.is_free() && received.try_recv().is_err());
+        manager.queue.clear();
+
+        // A tool that began right then, or one that already ran, ends with it.
+        let tool = json!({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "t1", "name": "mcp__reca__windows"}]}});
+        working(&mut manager);
+        manager.cancel(None, &output).await;
+        assert_eq!(pid(&manager), old);
+        manager.handle(tool.clone(), &output).await;
+        let new = pid(&manager);
+        assert!(new.is_some() && new != old && manager.is_free());
+        working(&mut manager);
+        manager.handle(tool, &output).await;
+        manager.cancel(None, &output).await;
+        assert!(manager.is_free() && pid(&manager) != new);
+
+        // So does one with more messages behind it.
+        let new = pid(&manager);
+        working(&mut manager);
+        manager.pending.push(sent("2"));
+        manager.cancel(None, &output).await;
+        assert!(manager.is_free() && pid(&manager) != new);
+        manager.stop().await;
+        let _ = std::fs::remove_file(claude);
+    }
+
     /// As the real one behaves: an error result, the reason on stderr, exit 1.
     #[tokio::test]
     async fn a_lost_conversation_starts_over_with_what_was_asked() {
@@ -1789,6 +2075,7 @@ while read -r line; do echo "{\"type\":\"echo\",\"got\":$line}"; done"#,
             let line = tokio::time::timeout(Duration::from_secs(5), lines.recv());
             let line = line.await.unwrap().unwrap();
             if let Output::Line(_, value) = &line
+                && value["got"]["type"] != "control_request"
                 && value["type"] == "echo"
             {
                 resent.push(value["got"]["uuid"].as_str().unwrap().to_owned());
@@ -1825,10 +2112,14 @@ while read -r line; do echo "{\"type\":\"echo\",\"got\":$line}"; done"#,
         // The second goes to a new one, and RECA stays busy.
         assert!(received.try_recv().is_err());
         assert_eq!(manager.pending.len(), 1);
-        let line = tokio::time::timeout(Duration::from_secs(5), lines.recv());
-        let Ok(Some(Output::Line(_, line))) = line.await else {
-            panic!("nothing was sent again");
-        };
+        let mut line = Value::Null;
+        while line["got"]["type"] != "user" {
+            let next = tokio::time::timeout(Duration::from_secs(5), lines.recv());
+            let Ok(Some(Output::Line(_, next))) = next.await else {
+                panic!("nothing was sent again");
+            };
+            line = next;
+        }
         assert_eq!(line["got"]["uuid"], "2");
         // Only once: it may be what Claude Code dies of.
         manager.tracks_messages = true;

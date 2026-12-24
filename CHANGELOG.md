@@ -2,6 +2,13 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.87 — 2026-12-24
+
+### Changed
+
+- Simple actions ("set the volume to 40", "close that panel", "remind me at six") are done about a second sooner. Claude gives its final message along with the last tool, and RECA shows it once the tool has worked, instead of asking Claude once more only for the message. If the tool fails, Claude goes on as before.
+- After you cancel, RECA is ready for the next request right away while Claude was only thinking or writing. It used to start Claude Code again every time, which takes a second or two; it still does when a tool or something in the background is running, so nothing stays behind.
+
 ## 2.9.86 — 2026-12-24
 
 ### Changed

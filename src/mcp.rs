@@ -115,7 +115,7 @@ async fn handle(request: Value, friend: Option<u64>) -> Option<Value> {
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({"tools": match friend {
             Some(_) => friend_tools(),
-            None => tools(),
+            None => offered_tools(),
         }})),
         "tools/call" => Ok(match friend {
             Some(user) => friend_call(user, &request["params"]).await,
@@ -422,6 +422,42 @@ fn tools() -> Value {
     ])
 }
 
+/// Tools that can be the last step of a task. The others are there for what
+/// they return.
+const FINISHING: [&str; 16] = [
+    "key",
+    "type_text",
+    "mouse",
+    "set_trigger",
+    "delete_trigger",
+    "window",
+    "media",
+    "volume",
+    "clipboard_set",
+    "notify",
+    "discord_send",
+    "play_music",
+    "stop_sound",
+    "panel",
+    "close_panel",
+    "set_appearance",
+];
+
+/// RECA's tools as Claude sees them: some take its final message along, which
+/// saves the round it would need only for that (see `agent::final_words`).
+fn offered_tools() -> Value {
+    let mut tools = tools();
+    for tool in tools.as_array_mut().into_iter().flatten() {
+        if FINISHING.iter().any(|name| tool["name"] == *name) {
+            tool["inputSchema"]["properties"]["reply"] = json!({
+                "type": "string",
+                "description": "Your final message, when this is the last step: see \"Finishing with a tool\"."
+            });
+        }
+    }
+    tools
+}
+
 fn friend_tools() -> Value {
     json!([{
         "name": "send_image",
@@ -454,7 +490,12 @@ async fn friend_call(user: u64, params: &Value) -> Value {
 
 async fn call(params: &Value) -> Value {
     let name = params["name"].as_str().unwrap_or_default();
-    let arguments = &params["arguments"];
+    // The reply is for RECA's daemon, which sees it on its own.
+    let mut arguments = params["arguments"].clone();
+    if let Some(arguments) = arguments.as_object_mut() {
+        arguments.remove("reply");
+    }
+    let arguments = &arguments;
     let result = match name {
         "screenshot" => screenshot_tool(arguments).await,
         "key" => {
@@ -1127,6 +1168,10 @@ mod tests {
             .await
             .is_none()
         );
+
+        let tools = response["result"]["tools"].as_array().unwrap();
+        let takes_reply = |tool: &&Value| !tool["inputSchema"]["properties"]["reply"].is_null();
+        assert_eq!(tools.iter().filter(takes_reply).count(), FINISHING.len());
 
         // A friend's chat has one tool, and can't call the others either.
         let response = handle(list, Some(7)).await.unwrap();
