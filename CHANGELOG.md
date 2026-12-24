@@ -2,6 +2,13 @@
 
 All notable user-facing changes to RECA are recorded here. Releases are listed newest first and grouped by what was added, changed, or fixed.
 
+## 2.9.86 — 2026-12-24
+
+### Changed
+
+- Replies appear while Claude is still writing them, and the bubble grows with the words. That's a few tenths of a second sooner for a short answer and seconds for a long one. Links, formatting and source lists only show once they're complete.
+- The log says when the first words of a reply could be read.
+
 ## 2.9.85 — 2026-12-24
 
 ### Changed

@@ -68,6 +68,9 @@ pub enum Event {
     /// The agent's final words for the latest request; `None` when it chose
     /// to stay silent.
     Reply(Origin, Option<String>),
+    /// What the reply to a request from this computer says so far. `None`
+    /// takes that back: the agent goes on working.
+    Words(Option<String>),
     Error(Origin, String),
     /// A request was dropped before it finished.
     Cancelled(Origin),
@@ -127,6 +130,8 @@ impl Agent {
             fast_notice_shown: false,
             tools: Vec::new(),
             activity: None,
+            words: String::new(),
+            said: None,
             own_turn: false,
             unreachable: false,
             tasks: HashMap::new(),
@@ -299,6 +304,10 @@ struct Manager {
     /// oldest first, with their icons.
     tools: Vec<(String, &'static str)>,
     activity: Option<&'static str>,
+    /// The text Claude is writing right now.
+    words: String,
+    /// What of it the user sees already.
+    said: Option<String>,
     /// A turn is running that nobody asked for: Claude Code goes on by itself
     /// when something it left running in the background is done.
     own_turn: bool,
@@ -738,6 +747,7 @@ impl Manager {
                 }
             }
             Some("rate_limit_event") => usage::save(&value["rate_limit_info"]),
+            Some("stream_event") => self.stream(&value),
             Some("assistant") => {
                 // Subagents may go on in the background after a turn.
                 self.unreachable = false;
@@ -773,6 +783,8 @@ impl Manager {
             Some("result") => {
                 self.own_turn = false;
                 self.settle_answered();
+                self.words.clear();
+                let said = self.said.take();
                 let text = value["result"].as_str().unwrap_or_default();
                 if value["is_error"].as_bool() == Some(true) {
                     let message = if text.trim().is_empty() {
@@ -813,6 +825,43 @@ impl Manager {
                     self.state.last_activity = now();
                     self.state.save();
                     self.update(output).await;
+                } else if said.is_some() {
+                    // It comes with the answer to the rest.
+                    let _ = self.events.send(Event::Words(None));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Shows the reply while Claude is still writing it.
+    fn stream(&mut self, value: &Value) {
+        let shows = self.origin == Origin::Desktop && self.is_working();
+        if !shows || !value["parent_tool_use_id"].is_null() {
+            return;
+        }
+        let event = &value["event"];
+        match event["type"].as_str() {
+            Some("content_block_start") => {
+                self.words.clear();
+                // It wasn't the reply after all, only something said between.
+                if event["content_block"]["type"] == "tool_use" && self.said.take().is_some() {
+                    let _ = self.events.send(Event::Words(None));
+                }
+            }
+            Some("content_block_delta") if event["delta"]["type"] == "text_delta" => {
+                self.words
+                    .push_str(event["delta"]["text"].as_str().unwrap_or_default());
+                let Some(words) = so_far(&self.words) else {
+                    return;
+                };
+                let words = match &self.reply {
+                    Some(earlier) => format!("{earlier}\n\n{words}"),
+                    None => words,
+                };
+                if self.said.as_ref() != Some(&words) {
+                    self.said = Some(words.clone());
+                    let _ = self.events.send(Event::Words(Some(words)));
                 }
             }
             _ => {}
@@ -867,6 +916,8 @@ impl Manager {
 
     fn clear_tools(&mut self) {
         self.tools.clear();
+        self.words.clear();
+        self.said = None;
         self.update_activity();
     }
 
@@ -899,7 +950,7 @@ impl Manager {
                 "--output-format",
                 "stream-json",
             ])
-            .arg("--verbose")
+            .args(["--verbose", "--include-partial-messages"])
             .args(["--model", &config::model_id(&self.config.model)])
             .args(["--permission-mode", &self.config.permission_mode])
             .args(["--setting-sources", "project"])
@@ -1157,6 +1208,84 @@ fn clean_reply(text: &str) -> Option<String> {
     (!shown.is_empty()).then(|| shown.to_owned())
 }
 
+/// As much of an unfinished reply as can be shown already, the way it will
+/// look in the end: whole words, and nothing that may still turn out to be
+/// something else (silence, a link, a list of sources, formatting).
+fn so_far(text: &str) -> Option<String> {
+    let text = text.trim_start();
+    let text = text[..text.rfind(char::is_whitespace)?].trim_end();
+    let mut end = text.len();
+    let fences = text.lines().filter(|l| l.trim_start().starts_with("```"));
+    if fences.count() % 2 == 0 {
+        let start = |line: &str| line.as_ptr() as usize - text.as_ptr() as usize;
+        let mut last = text.lines().rev().filter(|line| !line.trim().is_empty());
+        if let Some(line) = last.next() {
+            if let Some(open) = unclosed(line) {
+                end = start(line) + open;
+            }
+            let before = last.next();
+            // The line after the heading of a source list has the links.
+            for line in [Some(line), before].into_iter().flatten() {
+                if after_source_label(line).is_some() {
+                    end = end.min(start(line));
+                }
+            }
+        }
+        // A table is one only from its second line on.
+        for line in text.lines().rev() {
+            if !line.trim_start().starts_with('|') {
+                break;
+            }
+            end = end.min(start(line));
+        }
+    }
+    let words = clean_reply(&text[..end])?;
+    // An address alone is shown only if that's all there is to say.
+    (!words.split_whitespace().all(is_url)).then_some(words)
+}
+
+/// Where formatting or a link begins that the line doesn't end.
+fn unclosed(line: &str) -> Option<usize> {
+    let mut open: Option<(&str, usize)> = None;
+    let mut at = 0;
+    while let Some(next) = line[at..].chars().next() {
+        let rest = &line[at..];
+        let marker = ["**", "~~", "`", "*", "_"]
+            .into_iter()
+            .find(|marker| rest.starts_with(marker));
+        let Some(marker) = marker else {
+            at += next.len_utf8();
+            continue;
+        };
+        match open {
+            Some((opened, _)) if opened == marker => open = None,
+            Some(_) => {}
+            None => {
+                // Not a bullet, a product or a name_with_underscores.
+                let after = rest[marker.len()..].chars().next();
+                let begins = !line[..at].ends_with(char::is_alphanumeric)
+                    && after.is_none_or(|next| !next.is_whitespace());
+                if marker == "`" || begins {
+                    open = Some((marker, at));
+                }
+            }
+        }
+        at += marker.len();
+    }
+    let link = line.rfind('[').filter(|at| {
+        let rest = &line[*at..];
+        match rest.find(']') {
+            None => true,
+            Some(end) => {
+                let rest = &rest[end + 1..];
+                rest.is_empty() || (rest.starts_with('(') && !rest.contains(')'))
+            }
+        }
+    });
+    let open = open.map(|(_, at)| at);
+    open.into_iter().chain(link).min()
+}
+
 /// Whether a list of sources starts at `line`: it has a link, or it's only a
 /// heading and the next line has one. Answers have such lines, too
 /// ("Reference: XK42", "Source: HDMI 1").
@@ -1292,6 +1421,8 @@ mod tests {
             fast_notice_shown: false,
             tools: Vec::new(),
             activity: None,
+            words: String::new(),
+            said: None,
             own_turn: false,
             unreachable: false,
             tasks: HashMap::new(),
@@ -1864,6 +1995,93 @@ while read -r line; do echo "{\"type\":\"echo\",\"got\":$line}"; done"#,
             clean_reply("Two  things:\n\n\n- one\n  - `main()`\n```sh\nls   -l https://x.y\n```"),
             Some("Two things:\n\n- one\n  - `main()`\n```sh\nls   -l https://x.y\n```".into())
         );
+    }
+
+    /// What's shown while a reply is being written never turns out wrong.
+    #[test]
+    fn unfinished_replies_show_only_what_stays() {
+        let shown = |text: &str| so_far(text).unwrap_or_default();
+        assert_eq!(shown("Hel"), "");
+        assert_eq!(shown("Hello th"), "Hello");
+        assert_eq!(shown("[silent]"), "");
+        assert_eq!(shown("[Silent] "), "");
+        assert_eq!(shown("Done. [sil"), "Done.");
+        assert_eq!(shown("It's **very important to"), "It's");
+        assert_eq!(
+            shown("It's **very important** to s"),
+            "It's **very important** to"
+        );
+        assert_eq!(shown("Run `cargo build an"), "Run");
+        assert_eq!(shown("* one\n* two th"), "* one\n* two");
+        assert_eq!(
+            shown("2 * 3 is 6, and my_file_name is"),
+            "2 * 3 is 6, and my_file_name"
+        );
+        assert_eq!(shown("See [the docs](https://a.b/c d"), "See");
+        assert_eq!(shown("See [the docs](https://a.b/c) f"), "See the docs");
+        assert_eq!(shown("- [ ] milk and"), "- [ ] milk");
+        assert_eq!(shown("https://a.b/c is"), "");
+        assert_eq!(shown("It's 5.\n\nSources: "), "It's 5.");
+        assert_eq!(shown("It's 5.\n\nSources:\n- "), "It's 5.");
+        assert_eq!(shown("Here:\n| a | b |\n|--"), "Here:");
+        assert_eq!(shown("Do:\n```\nls *.t"), "Do:\n```\nls");
+
+        // Growing by a few letters at a time, it only ever gets longer.
+        let replies = [
+            "It's **quite** warm: *21 °C* in Győr, says [the site](https://example.com/a_(b)). \
+             Take `a jacket` with you.\n\n1. One\n2. Two\n\nSources:\n- [Site](https://example.com)",
+            "Two ways:\n\n```sh\necho *a* | cat\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nPick one. [silent]",
+        ];
+        for reply in replies {
+            let all = clean_reply(reply).unwrap();
+            let mut last = String::new();
+            for (end, _) in reply.char_indices() {
+                let Some(words) = so_far(&reply[..end]) else {
+                    continue;
+                };
+                assert!(all.starts_with(&words), "{words:?} isn't in {all:?}");
+                assert!(words.len() >= last.len(), "{last:?} became {words:?}");
+                last = words;
+            }
+            assert!(last.len() > all.len() / 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reply_shows_while_it_is_written() {
+        let (mut manager, mut received) = manager("/nonexistent/claude");
+        let (output, _lines) = mpsc::unbounded_channel();
+        let stream = |event: Value| json!({"type": "stream_event", "event": event});
+        let block = |kind: &str| {
+            stream(json!({"type": "content_block_start", "content_block": {"type": kind}}))
+        };
+        let text = |text: &str| {
+            stream(json!({"type": "content_block_delta",
+                "delta": {"type": "text_delta", "text": text}}))
+        };
+        let words = |text: &str| Ok(Event::Words(Some(text.into())));
+        manager.pending = vec![sent("1")];
+        // Something said before a tool isn't the reply.
+        for value in [block("text"), text("Let me "), block("tool_use")] {
+            manager.handle(value, &output).await;
+        }
+        assert_eq!(received.try_recv(), words("Let me"));
+        assert_eq!(received.try_recv(), Ok(Event::Words(None)));
+        // An earlier turn had its own answer.
+        manager.reply = Some("First.".into());
+        for value in [block("text"), text("It's "), text("don"), text("e now. ")] {
+            manager.handle(value, &output).await;
+        }
+        assert_eq!(received.try_recv(), words("First.\n\nIt's"));
+        assert_eq!(received.try_recv(), words("First.\n\nIt's done now."));
+        assert!(received.try_recv().is_err());
+        // Subagents and Discord have nothing to show here.
+        let mut subagent = text("Hidden words ");
+        subagent["parent_tool_use_id"] = json!("toolu_1");
+        manager.handle(subagent, &output).await;
+        manager.set_origin(Origin::Discord(7));
+        manager.handle(text("on Discord "), &output).await;
+        assert!(received.try_recv().is_err());
     }
 
     #[test]

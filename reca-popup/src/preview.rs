@@ -31,6 +31,7 @@ fn show(s: &mut PopupState, mode: Mode, text: &str, hands_free: bool) {
         mode,
         text: text.into(),
         hands_free,
+        partial: false,
         monitor: None,
     });
 }
@@ -150,7 +151,31 @@ const SCENES: &[Scene] = &[
     }),
     // Plays `TOUR` over time; render it with `--frames`/`--video` to check transitions.
     ("tour", |_| TOUR.store(true, Ordering::Relaxed)),
+    // A reply that shows while it's being written.
+    ("reply-growing", |s| {
+        show(s, Mode::Working, "", false);
+        GROWING.store(true, Ordering::Relaxed);
+    }),
 ];
+
+static GROWING: AtomicBool = AtomicBool::new(false);
+const GROWING_REPLY: &str = "Tomorrow will be **sunny** with up to 12 °C, but it rains from \
+    six in the evening on. Take an umbrella if you go to the concert.";
+
+/// The words written by `now`, a few every 60 ms from half a second on.
+fn grow(s: &mut PopupState, now: f64) {
+    let words: Vec<&str> = GROWING_REPLY.split(' ').collect();
+    let written = ((now - 0.5).max(0.0) / 0.06) as usize;
+    if written > 0 && (s.text != GROWING_REPLY || s.mode != Mode::Reply) {
+        s.apply(Incoming::State {
+            mode: Mode::Reply,
+            text: words[..written.min(words.len())].join(" "),
+            hands_free: false,
+            partial: written <= words.len(),
+            monitor: None,
+        });
+    }
+}
 
 static TOUR: AtomicBool = AtomicBool::new(false);
 static TOUR_STEP: AtomicUsize = AtomicUsize::new(0);
@@ -187,6 +212,9 @@ const TOUR_SCRIPT: &[(f64, fn(&mut PopupState))] = &[
 ];
 
 fn poll(s: &mut PopupState, now: f64, tx: &mut Tx) -> bool {
+    if GROWING.load(Ordering::Relaxed) {
+        grow(s, now);
+    }
     if TOUR.load(Ordering::Relaxed) {
         let mut step = TOUR_STEP.load(Ordering::Relaxed);
         while let Some((at, apply)) = TOUR_SCRIPT.get(step)

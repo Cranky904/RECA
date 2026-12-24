@@ -38,6 +38,8 @@ pub struct View {
     pub mode: Mode,
     pub text: String,
     pub hands_free: bool,
+    /// The text isn't finished yet.
+    pub partial: bool,
 }
 
 impl View {
@@ -46,6 +48,7 @@ impl View {
             mode: Mode::Hidden,
             text: String::new(),
             hands_free: false,
+            partial: false,
         }
     }
 }
@@ -305,8 +308,12 @@ async fn send_view(
     view: &View,
     monitor: Option<String>,
 ) -> std::io::Result<()> {
-    let mut message =
-        json!({"state": view.mode.name(), "text": view.text, "handsFree": view.hands_free});
+    let mut message = json!({
+        "state": view.mode.name(),
+        "text": view.text,
+        "handsFree": view.hands_free,
+        "partial": view.partial,
+    });
     if let Some(monitor) = monitor {
         message["monitor"] = json!(monitor);
     }
@@ -360,7 +367,7 @@ mod tests {
             .send(Message::View(View {
                 mode: Mode::Reply,
                 text: "hi".into(),
-                hands_free: false,
+                ..View::hidden()
             }))
             .unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;

@@ -53,6 +53,8 @@ pub enum Incoming {
         mode: Mode,
         text: String,
         hands_free: bool,
+        /// The reply is still being written.
+        partial: bool,
         /// The focused monitor's connector name, for showing up there.
         monitor: Option<String>,
     },
@@ -94,6 +96,7 @@ impl Incoming {
                 .get("handsFree")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let partial = obj.get("partial").and_then(|v| v.as_bool()) == Some(true);
             let monitor = obj
                 .get("monitor")
                 .and_then(|v| v.as_str())
@@ -103,6 +106,7 @@ impl Incoming {
                 mode: Mode::from_str(state),
                 text,
                 hands_free,
+                partial,
                 monitor,
             });
         }
@@ -274,6 +278,19 @@ pub struct PopupState {
     /// while they fade out into another state.
     pub text_is_error: bool,
     pub text_generation: u64,
+    /// More of the same reply. It shows once its size is known; until then
+    /// the words before it stay as they are.
+    more: Option<Rich>,
+    /// The reply is still being written.
+    partial: bool,
+    /// The reply came in pieces: its words stay in place while the bubble
+    /// grows around them.
+    pub growing: bool,
+    /// Counts replies, not their pieces, so scrolling goes on.
+    pub reply_generation: u64,
+    /// How well the bubble has fitted the reply so far. Words on show don't
+    /// fade again when it has to grow for more.
+    fitted: f32,
     pub hands_free: bool,
     /// The hands-free edge, eased in and out (0–1).
     pub hands_free_edge: f32,
@@ -338,6 +355,11 @@ impl PopupState {
             rich: Rich::default(),
             text_is_error: false,
             text_generation: 0,
+            more: None,
+            partial: false,
+            growing: false,
+            reply_generation: 0,
+            fitted: 0.0,
             hands_free: false,
             hands_free_edge: 0.0,
             hovered: false,
@@ -386,6 +408,7 @@ impl PopupState {
                 mode,
                 text,
                 hands_free,
+                partial,
                 monitor: _,
             } => {
                 let prev_mode = self.mode;
@@ -394,17 +417,39 @@ impl PopupState {
                 let is_error = mode == Mode::Error;
                 let text_changed =
                     mode.is_speaking() && (self.text != text || self.text_is_error != is_error);
+                let more = text_changed
+                    && prev_mode == Mode::Reply
+                    && mode == Mode::Reply
+                    && !self.text.is_empty()
+                    && text.starts_with(&self.text);
                 self.mode = mode;
-                if text_changed {
+                if more {
+                    self.more = Some(Rich::parse(&text));
+                    self.growing = true;
+                    self.text = text;
+                } else if text_changed {
                     self.rich = if is_error {
                         Rich::plain(&text)
                     } else {
                         Rich::parse(&text)
                     };
+                    self.more = None;
+                    self.growing = false;
+                    self.fitted = 0.0;
+                    self.reply_generation = self.reply_generation.wrapping_add(1);
                     self.text = text;
                     self.scroll_offset = 0.0;
                     self.scroll_max = 0.0;
+                } else if !mode.is_speaking()
+                    && let Some(rich) = self.more.take()
+                {
+                    // It fades out before it was laid out.
+                    self.rich = rich;
                 }
+                if !prev_mode.is_speaking() {
+                    self.fitted = 0.0;
+                }
+                let finished = std::mem::replace(&mut self.partial, partial) && !partial;
                 if mode.is_speaking() {
                     self.text_is_error = is_error;
                 }
@@ -412,7 +457,11 @@ impl PopupState {
                 if text_changed {
                     self.text_generation = self.text_generation.wrapping_add(1);
                     self.measured = [None; 2];
-                    self.estimate_reply_box();
+                    if !more {
+                        self.estimate_reply_box();
+                    }
+                } else if finished && mode.is_speaking() {
+                    self.fit_reply();
                 }
                 if mode == Mode::Listening && prev_mode != Mode::Listening {
                     self.voice.reset();
@@ -520,11 +569,16 @@ impl PopupState {
             return false;
         }
         self.measured[stretched as usize] = Some((w, h));
+        self.fit_reply()
+    }
+
+    fn fit_reply(&mut self) -> bool {
         let [Some(usual), Some(wide)] = self.measured else {
             return false;
         };
-        // Lines are about 20 high; less than half of one is rounding.
-        let saves_a_line = usual.1 <= STRETCH_MAX_H && wide.1 < usual.1 - 10.0;
+        // Lines are about 20 high; less than half of one is rounding. More
+        // words would undo it, so an unfinished reply waits with that.
+        let saves_a_line = !self.partial && usual.1 <= STRETCH_MAX_H && wide.1 < usual.1 - 10.0;
         let ((measured_w, measured_h), max_w) = if saves_a_line {
             (wide, STRETCH_TEXT_W)
         } else {
@@ -536,10 +590,15 @@ impl PopupState {
         let overflowing = measured_h > MAX_TEXT_H + 0.5;
         let clamped_h = measured_h.min(MAX_TEXT_H);
         let single_line = measured_h <= 26.0 && measured_w < max_w - 2.0;
-        let changed = (clamped_w - self.reply_w).abs() > 1.0
+        let more = self.more.take();
+        let changed = more.is_some()
+            || (clamped_w - self.reply_w).abs() > 1.0
             || (clamped_h - self.reply_h).abs() > 1.0
             || overflowing != self.overflowing
             || single_line != self.single_line;
+        if let Some(rich) = more {
+            self.rich = rich;
+        }
         if changed {
             self.reply_w = clamped_w;
             self.reply_h = clamped_h;
@@ -575,7 +634,17 @@ impl PopupState {
         let (tw, th, _) = self.target_pill();
         let short = (tw - self.pill_w).max(th - self.pill_h).max(0.0);
         let k = (1.0 - short / 32.0).clamp(0.0, 1.0);
-        k * k * (3.0 - 2.0 * k)
+        let fit = k * k * (3.0 - 2.0 * k);
+        if self.growing {
+            fit.max(self.fitted)
+        } else {
+            fit
+        }
+    }
+
+    /// The reply to lay out for its size: with what isn't on show yet.
+    pub fn to_measure(&self) -> &Rich {
+        self.more.as_ref().unwrap_or(&self.rich)
     }
 
     /// How visible the listening, working and reply layers are right now.
@@ -619,6 +688,13 @@ impl PopupState {
             moving |= step_exp(&mut self.pill_w, tw, 0.09, dt);
             moving |= step_exp(&mut self.pill_h, th, 0.09, dt);
             moving |= step_exp(&mut self.pill_r, tr, 0.09, dt);
+        }
+        if self.mode.is_speaking() {
+            self.fitted = self.fitted.max(self.content_fit());
+            // The bubble may not catch up before the reply is complete.
+            if self.growing {
+                moving |= step_exp(&mut self.fitted, 1.0, 0.075, dt);
+            }
         }
 
         let shown = self.mode.is_shown();
@@ -868,6 +944,7 @@ mod tests {
             mode,
             text: text.into(),
             hands_free: false,
+            partial: false,
             monitor: None,
         }
     }
@@ -957,6 +1034,65 @@ mod tests {
         assert_eq!(tall, (439.0, 200.0, false));
         // The widest bubble and its halo fit the surface.
         assert!(STRETCH_TEXT_W + 40.0 <= SURFACE_W - 48.0);
+    }
+
+    /// A reply that comes in pieces: the bubble grows, and the words in it
+    /// neither fade nor move nor wrap differently meanwhile.
+    #[test]
+    fn a_growing_reply_keeps_its_words_on_show() {
+        let piece = |text: &str, partial| Incoming::State {
+            mode: Mode::Reply,
+            text: text.into(),
+            hands_free: false,
+            partial,
+            monitor: None,
+        };
+        let mut s = PopupState::new("classic".into(), "#3B82F6");
+        s.apply(state(Mode::Working, ""));
+        let t = run(&mut s, 0.0, 1.0);
+        s.apply(piece("It's sunny", true));
+        assert!(!s.growing && s.layer_visibility().2 < 0.05);
+        s.sync_measured_reply(false, 70.0, 20.0);
+        s.sync_measured_reply(true, 70.0, 20.0);
+        let t = run(&mut s, t, 0.6);
+        assert!(s.layer_visibility().2 > 0.99);
+        let generation = s.reply_generation;
+
+        s.apply(piece("It's sunny in Győr and quite warm", true));
+        assert!(s.growing);
+        // The old words stay until the new ones have a size.
+        assert_eq!(s.rich.text, "It's sunny");
+        assert_eq!(s.to_measure().text, "It's sunny in Győr and quite warm");
+        assert_eq!(s.reply_w, 71.0);
+        s.sync_measured_reply(false, 240.0, 20.0);
+        assert_eq!(s.rich.text, "It's sunny");
+        assert!(s.sync_measured_reply(true, 240.0, 20.0));
+        assert_eq!(s.rich.text, "It's sunny in Győr and quite warm");
+        assert_eq!(s.reply_w, 241.0);
+        let t = run(&mut s, t, 1.0 / 60.0);
+        assert!(s.pill_w < 200.0 && s.layer_visibility().2 > 0.99);
+        assert_eq!(s.reply_generation, generation);
+
+        // A wider bubble to save a line has to wait for the last word.
+        s.apply(piece("It's sunny in Győr and quite warm for a day", true));
+        s.sync_measured_reply(false, 430.0, 40.0);
+        s.sync_measured_reply(true, 470.0, 20.0);
+        assert_eq!((s.reply_w, s.reply_h), (431.0, 40.0));
+        s.apply(piece("It's sunny in Győr and quite warm for a day", false));
+        assert_eq!((s.reply_w, s.reply_h), (471.0, 20.0));
+
+        // Hidden before it was laid out, it fades with all its words; the
+        // next reply starts over.
+        s.apply(piece(
+            "It's sunny in Győr and quite warm for a day in May",
+            true,
+        ));
+        s.apply(state(Mode::Working, ""));
+        assert!(s.rich.text.ends_with("in May"));
+        run(&mut s, t, 1.0);
+        s.apply(piece("Next", true));
+        assert!(!s.growing && s.layer_visibility().2 < 0.05);
+        assert_eq!(s.reply_generation, generation + 1);
     }
 
     #[test]

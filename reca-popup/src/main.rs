@@ -352,7 +352,7 @@ fn reply_content(s: &PopupState, ink: Color, warning: Color, visibility: f32) ->
         .color(text_color);
 
     let mut scroller = col()
-        .key(format!("reply-scroll-{}", s.text_generation))
+        .key(format!("reply-scroll-{}", s.reply_generation))
         .size(s.reply_w, s.reply_h)
         .scroll(ScrollSpec::default())
         .on_scroll_offset_state(|st: &mut PopupState, pos: ScrollPos, _tx| {
@@ -365,10 +365,21 @@ fn reply_content(s: &PopupState, ink: Color, warning: Color, visibility: f32) ->
         scroller = scroller.scroll_edge_fade(18.0);
     }
 
+    // The words of a growing reply are where they'll be in the end, and show
+    // as the bubble makes room; other replies come once it has.
+    let ((x, y), (w, h)) = if s.growing {
+        let (w, h, _) = s.target_pill();
+        (
+            ((w - s.reply_w) * 0.5, (h - s.reply_h) * 0.5),
+            (s.reply_w, s.reply_h),
+        )
+    } else {
+        ((0.0, 0.0), (s.pill_w, s.pill_h))
+    };
     row()
         .key("reply-box")
-        .absolute(0.0, 0.0)
-        .size(s.pill_w, s.pill_h)
+        .absolute(x, y)
+        .size(w, h)
         .center()
         .child(scroller)
         .dim(visibility)
@@ -400,7 +411,7 @@ fn scroll_thumb(s: &PopupState, visibility: f32) -> Option<El> {
 /// bubble's usual or `stretched` maximum); the two size the bubble. The visible text has a fixed
 /// width, so measuring it would only echo the estimate back.
 fn reply_measure(s: &PopupState, stretched: bool) -> El {
-    s.rich
+    s.to_measure()
         .invisible()
         .key(format!("reply-measure-{stretched}-{}", s.text_generation))
         .absolute(0.0, 0.0)
@@ -729,6 +740,7 @@ mod tests {
             mode: Mode::Listening,
             text: String::new(),
             hands_free: true,
+            partial: false,
             monitor: None,
         });
         state.apply(Incoming::Level(0.65));
@@ -757,6 +769,7 @@ mod tests {
                 mode: Mode::Working,
                 text: String::new(),
                 hands_free: false,
+                partial: false,
                 monitor: None,
             });
             s.apply(Incoming::Activity("web".into()));
@@ -784,6 +797,7 @@ mod tests {
                 mode: Mode::Reply,
                 text: "Done. Opened Firefox on workspace 2.".into(),
                 hands_free: false,
+                partial: false,
                 monitor: None,
             });
         });

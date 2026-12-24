@@ -71,6 +71,8 @@ struct Timing {
     message: String,
     /// When Claude first said or did something.
     underway: Option<Instant>,
+    /// When the first words of the reply could be read.
+    words: Option<Instant>,
 }
 
 impl Timing {
@@ -82,14 +84,20 @@ impl Timing {
             transcribed: released,
             message: String::new(),
             underway: None,
+            words: None,
         }
     }
 
     fn report(&self, replied: Instant) -> String {
         let ms = |from: Instant, to: Instant| to.duration_since(from).as_millis();
-        let first = match self.underway {
-            Some(at) => format!(" (first sign after {} ms)", ms(self.transcribed, at)),
-            None => String::new(),
+        let signs = [("sign", self.underway), ("words", self.words)]
+            .into_iter()
+            .filter_map(|(what, at)| Some((what, ms(self.transcribed, at?))))
+            .map(|(what, after)| format!("first {what} after {after} ms"))
+            .collect::<Vec<_>>();
+        let first = match signs.as_slice() {
+            [] => String::new(),
+            signs => format!(" ({})", signs.join(", ")),
         };
         format!(
             "answered {} ms after the key was released: recording's end {} ms, Whisper {} ms{}, \
@@ -344,6 +352,10 @@ struct Daemon {
     /// Discord don't show here.
     working_here: bool,
     bubble: Bubble,
+    /// What the reply says so far, while the agent is still writing it.
+    words: Option<String>,
+    /// The chime has announced them.
+    chimed: bool,
     /// Reminders the agent was told about and hasn't answered yet.
     reminders: Vec<Reminder>,
     desktop: Desktop,
@@ -448,6 +460,8 @@ pub async fn run() -> Result<()> {
         agent_busy: false,
         working_here: false,
         bubble: Bubble::default(),
+        words: None,
+        chimed: false,
         reminders: Vec::new(),
         desktop,
         discord,
@@ -759,6 +773,7 @@ impl Daemon {
         }
         match event {
             agent::Event::Busy { any, here } => {
+                self.set_words(None);
                 self.agent_busy = any;
                 self.working_here = here;
             }
@@ -775,7 +790,10 @@ impl Daemon {
                 self.discord.replied(user, Some("Stopped.".into()));
                 return;
             }
-            agent::Event::Cancelled(Origin::Desktop) => self.reminders.clear(),
+            agent::Event::Cancelled(Origin::Desktop) => {
+                self.set_words(None);
+                self.reminders.clear();
+            }
             agent::Event::Unreachable(reason) => {
                 eprintln!("reca: can't reach Claude: {reason}");
                 let text = format!("{reason} RECA keeps trying for a few minutes.");
@@ -796,16 +814,28 @@ impl Daemon {
             }
             agent::Event::Reply(Origin::Desktop, Some(text)) => {
                 self.reminders.clear();
-                // It can't be read yet, and the microphone would hear it.
-                if self.recording.is_none() {
-                    self.desktop.chime();
+                self.chime();
+                // The rest joins the words already on show, until RECA isn't
+                // busy any more and the bubble takes over.
+                if self.words.is_some() {
+                    self.words = Some(text.clone());
                 }
                 self.bubble.say(Message::reply(text), Instant::now());
             }
             // No words, no sound: the chime announces a reply to read.
             agent::Event::Reply(Origin::Desktop, None) => self.reminders.clear(),
+            agent::Event::Words(words) => {
+                if let (Some(_), Some(timing)) = (&words, &mut self.timing) {
+                    timing.words.get_or_insert_with(Instant::now);
+                }
+                self.set_words(words);
+                if self.words.is_some() {
+                    self.chime();
+                }
+            }
             agent::Event::Error(Origin::Desktop, text) => {
                 eprintln!("reca: agent error: {text}");
+                self.set_words(None);
                 if self.reminders.is_empty() {
                     self.show_error(text);
                     return;
@@ -830,6 +860,19 @@ impl Daemon {
             }
         }
         self.render();
+    }
+
+    fn set_words(&mut self, words: Option<String>) {
+        self.chimed &= words.is_some();
+        self.words = words;
+    }
+
+    /// Announces a reply, once: with its first words, or when it's there.
+    fn chime(&mut self) {
+        // It can't be read yet, and the microphone would hear it.
+        if self.recording.is_none() && !std::mem::replace(&mut self.chimed, true) {
+            self.desktop.chime();
+        }
     }
 
     /// Gives control back once the agent is done with the computer: shortly
@@ -976,14 +1019,23 @@ impl Daemon {
         let view = if let Some(recording) = &self.recording {
             View {
                 mode: Mode::Listening,
-                text: String::new(),
                 hands_free: recording.hands_free,
+                ..View::hidden()
             }
-        } else if self.transcribing.running > 0 || self.working_here {
+        } else if self.transcribing.running == 0
+            && self.working_here
+            && let Some(words) = &self.words
+        {
+            View {
+                mode: Mode::Reply,
+                text: words.clone(),
+                partial: true,
+                ..View::hidden()
+            }
+        } else if self.is_busy() {
             View {
                 mode: Mode::Working,
-                text: String::new(),
-                hands_free: false,
+                ..View::hidden()
             }
         } else if let Some(message) = self.bubble.current() {
             View {
@@ -993,7 +1045,7 @@ impl Daemon {
                     Mode::Reply
                 },
                 text: message.text.clone(),
-                hands_free: false,
+                ..View::hidden()
             }
         } else {
             View::hidden()
@@ -1092,6 +1144,12 @@ mod tests {
             timing
                 .report(after(1500))
                 .ends_with("Claude 1240 ms (first sign after 900 ms)")
+        );
+        timing.words = Some(after(1200));
+        assert!(
+            timing
+                .report(after(1500))
+                .ends_with("(first sign after 900 ms, first words after 940 ms)")
         );
     }
 
